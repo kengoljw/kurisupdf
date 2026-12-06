@@ -14,9 +14,9 @@
   <a href="https://github.com/kengoljw/kurisupdf/releases/latest"><img src="https://img.shields.io/badge/%E7%BB%BF%E8%89%B2%E7%89%88-%E5%85%8D%E5%AE%89%E8%A3%85-brightgreen" alt="绿色版，免安装"></a>
 </p>
 
-kurisupdf 是一个看工程图的工具。A0 总图、施工图、装配图丢进窗口，滚轮推到底放大到 1200%，尺寸线上的字还是清楚的；拉一段就能按你设的比例尺量出长度或面积；圈出来、写上字，写完能整份交回 PDF，对方拿 Acrobat、Foxit 或者手机预览都看得见。
+kurisupdf 是一个增强型的 PDF 阅读器。它能快捷地在 PDF 上按任意比例尺标注出长度或面积；把你关心的内容圈出来、写上字，写完还能整份交回 PDF，对方拿 Acrobat、Foxit 或者手机预览都看得见。
 
-它只有一个 exe 和几包依赖：不写注册表、不进 `%APPDATA%`、不装 VC++ 运行库，解压到 U 盘里换台机器照样开。
+工程图纸是它最常处理的场景：A0 总图、施工图、装配图丢进窗口，滚轮推到底放大到 1200%，尺寸线上的字还是清楚的。程序只有一个 exe 和几包依赖：不写注册表、不进 `%APPDATA%`、不装 VC++ 运行库，解压到 U 盘里换台机器照样开。
 
 <p align="center">
   <a href="docs/img/plan.png"><img src="docs/img/plan.png" width="900" alt="在主界面里给一张平面图做审图批注"></a>
