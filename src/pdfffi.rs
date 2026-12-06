@@ -233,6 +233,9 @@ impl PdfFfi {
         let height_px = ((width_px as f32) * ph / pw).round().max(1.0) as i32;
         let mut pixels = vec![egui::Color32::WHITE; (width_px as usize) * (height_px as usize)];
 
+        // 每条带 0.6MP。**别切太碎**：每次 render_region 都会把页面内容走一遍，
+        // 6 条就是 6 倍开销（实测 980 宽的 A2 页：1 条 2.7s，6 条 4.4s）。
+        // "首次放大慢"改用缩放防抖解决（见 `request_single`），不靠切碎条带。
         let strip = ((600_000 / width_px) as i32).max(64);
         let mut y = 0i32;
         while y < height_px {

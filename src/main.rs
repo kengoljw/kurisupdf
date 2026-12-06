@@ -1219,6 +1219,8 @@ struct PdfApp {
     requested: HashMap<usize, i32>,
     /// 整页渲染失败后的退避时间：(page, width) -> 下次允许重试的时刻
     render_retry_at: HashMap<(usize, i32), std::time::Instant>,
+    /// 最近一次改缩放的时刻：正在缩放时不要一路重渲整页（见 request_single）
+    zoom_at: Option<std::time::Instant>,
     /// 上一帧视口尺寸（用于发起渲染请求）
     last_viewport: egui::Rect,
     sidebar: sidebar::Sidebar,
@@ -1440,6 +1442,7 @@ impl PdfApp {
             region_retry_at: None,
             requested: HashMap::new(),
             render_retry_at: HashMap::new(),
+            zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
             show_sidebar: true,
@@ -2332,16 +2335,23 @@ impl PdfApp {
     fn page_width_px(&self, page: usize) -> i32 {
         let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
         let want = w_pts * self.scale;
-        // 两条上限：绝对宽度、以及"总像素"（宽 × 高，按页面长宽比推算）。
-        // 超过就按上限渲、显示时拉伸：有点软，但不会申请几百 MB 或卡几秒。
+        // 三条上限：绝对宽度、总像素（宽 × 高，按页面长宽比推算）、**屏幕的两倍**。
+        // 超过就按上限渲、显示时拉伸；放大到需要更清的时候由区域图接手。
+        //
+        // 为什么还要加"屏幕两倍"这条：一个 1200 宽的窗口去渲 4764 像素宽的整页
+        // （16M 像素），要好几秒，而多出来的分辨率**屏幕上根本显示不出来**——
+        // 用户感觉到的"首次放大很慢"就是它。整页图只要够铺满窗口、放大时不至于糊，
+        // 剩下的清晰度交给区域图。
         let aspect = if w_pts > 0.0 { h_pts / w_pts } else { 1.0 };
         let by_pixels = if aspect > 0.0 {
             (max_render_pixels() / aspect).sqrt()
         } else {
             MAX_RENDER_W as f32
         };
+        let by_screen = (self.last_viewport.width().max(320.0) * 2.0).max(1600.0);
         want.min(MAX_RENDER_W as f32)
             .min(by_pixels)
+            .min(by_screen)
             .max(1.0)
             .round() as i32
     }
@@ -2415,6 +2425,7 @@ impl PdfApp {
             return;
         }
         self.scale = new;
+        self.zoom_at = Some(std::time::Instant::now());
         // 换了个缩放级别 = 换了一块要渲染的区域：之前"太慢"的判断不该跨级别沿用。
         // 硬失败（打不开第二份文档 / 页面带 /Rotate）才继续不试。
         self.retry_region_after_slow();
@@ -2751,7 +2762,14 @@ impl PdfApp {
         let satisfied = have > 0
             && (have as f32) >= need as f32 * REUSE_RATIO
             || (deep && have > 0);
-        if !satisfied {
+        // 正在缩放（250ms 内有缩放动作）就别重渲整页了：滚一格渲一次整页，
+        // 每一步都要等一两秒——这就是"首次放大明显慢"的观感来源。
+        // 旧纹理先拉伸顶着，清晰度交给区域图；停下来之后再补一张整页。
+        let zooming = self
+            .zoom_at
+            .map(|t| t.elapsed().as_millis() < 250)
+            .unwrap_or(false);
+        if !satisfied && !(zooming && have > 0) {
             // 第一次出现：宽度按窗口来（见 first_render_width），别给一张糊的
             let target = if have == 0 {
                 self.first_render_width(need)
@@ -2881,7 +2899,8 @@ impl PdfApp {
                 Some(image) => {
                     if std::env::var("KURISU_TIMING").is_ok() {
                         eprintln!(
-                            "TIMING 区域图 {}×{}（页面区域 {:.0},{:.0} {:.0}×{:.0}）往返 {}ms",
+                            "[{:.2}s] TIMING 区域图 {}×{}（页面区域 {:.0},{:.0} {:.0}×{:.0}）往返 {}ms",
+                            self.opened_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0),
                             result.width_px,
                             image.resolution()[1],
                             region.x,
@@ -4959,7 +4978,11 @@ impl PdfApp {
                     .filter_map(|x| x.trim().parse::<f32>().ok())
                     .collect();
                 let t = TICK.fetch_add(1, Ordering::Relaxed);
-                if t % 40 == 39 {
+                let delay = std::env::var("KURISU_ZOOM_SEQ_DELAY")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or(40);
+                if t >= delay && (t - delay) % 40 == 39 {
                     if let Some(z) = steps.get(STEP.load(Ordering::Relaxed)) {
                         self.set_scale(*z);
                         let vp = self.last_viewport.size();
@@ -5851,6 +5874,7 @@ mod dash_tests {
             region_retry_at: None,
             requested: HashMap::new(),
             render_retry_at: HashMap::new(),
+            zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
             show_sidebar: false,
@@ -6999,23 +7023,38 @@ mod dash_tests {
     #[test]
     fn render_width_is_capped() {
         let mut app = test_app();
+        // 一个 1000 宽（页面区）的窗口：整页图最多渲到屏幕的两倍 = 2000px
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
         app.page_dims = vec![(1684.0, 2384.0)]; // A1，长宽比 1.415
         app.scale = 1.0;
         assert_eq!(app.page_width_px(0), 1684, "正常缩放不裁");
 
-        // 1200%：想要 20208px，但总像素上限把宽度压到 ~4750
+        // 1200%：想要 20208px。先被"总像素"和"绝对宽度"压，再被**屏幕两倍**压到 2000
         app.scale = 12.0;
         let w = app.page_width_px(0) as f32;
         assert!(w < 20208.0, "不能真按 1200% 整页渲：{w}");
+        assert_eq!(w, 2000.0, "整页图不该超过屏幕的两倍（多出来的分辨率显示不出来）");
         let h = app.page_height_px(0);
         assert!(w * h <= max_render_pixels() * 1.02, "总像素超上限：{w}x{h}");
         // 长宽比必须和页面一致（否则画出来会变形）
         assert!((h / w - 2384.0 / 1684.0).abs() < 0.01, "长宽比变了：{w}x{h}");
 
-        // 绝对宽度上限也生效（很窄很长的页面）
+        // 窗口很宽时，"屏幕两倍"就不再是瓶颈，回到总像素/绝对宽度的上限
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(5000.0, 3000.0));
+        let w = app.page_width_px(0) as f32;
+        assert!(w < 20208.0 && w <= 8000.0, "绝对宽度上限也生效：{w}");
+
+        // 很窄很长的页面：总像素上限才是真正起作用的那条
         app.page_dims = vec![(100.0, 5000.0)];
         app.scale = 32.0;
-        assert!(app.page_width_px(0) <= 8000);
+        let w = app.page_width_px(0) as f32;
+        assert!(w <= 8000.0, "绝对宽度上限：{w}");
+        assert!(
+            w * app.page_height_px(0) as f32 <= max_render_pixels() * 1.02,
+            "总像素上限：{w}"
+        );
     }
 
     /// 缩放时不能把已画好的位图清掉：清了就只剩白底，"过了很久还没有清晰结果"。
