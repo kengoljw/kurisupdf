@@ -1,0 +1,44 @@
+kurisupdf
+Copyright 2026 kengoljw
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes the following third-party components. Their full license
+texts are in THIRD-PARTY-NOTICES.md and in the directories named below.
+
+  PDFium
+    https://pdfium.googlesource.com/pdfium/
+    Copyright 2014 The PDFium Authors
+    Licensed under BSD-3-Clause
+
+  pdfium-binaries (prebuilt pdfium.dll for Windows x64)
+    https://github.com/bblanchon/pdfium-binaries
+    Copyright 2014-2025 Benoit Blanchon
+    Licensed under the MIT license
+
+  Noto Sans SC
+    https://github.com/notofonts/noto-cjk
+    Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+    Licensed under the SIL Open Font License, Version 1.1 (fonts/OFL.txt)
+
+  Tabler Icons
+    https://github.com/tabler/tabler-icons
+    Copyright (c) 2020-2026 Paweł Kuna
+    Licensed under the MIT license (assets/TABLER-LICENSE.txt)
+
+  Lucide Icons
+    https://github.com/lucide-icons/lucide
+    Copyright (c) 2013-2023 Cole Bemis, and Lucide Contributors
+    Licensed under the ISC license (assets/LUCIDE-LICENSE.txt)
+
+  Phosphor Icons
+    https://github.com/phosphor-icons/core
+    Copyright (c) 2020 Phosphor Icons
+    Licensed under the MIT license (assets/PHOSPHOR-LICENSE.txt)
+
+  Rust crates linked into kurisupdf.exe
+    eframe / egui, pdfium-render, lyon_path, lyon_tessellation,
+    serde, serde_json, image, winit, glow  —  MIT OR Apache-2.0
+    rfd                                       —  MIT
+    lopdf                                     —  MIT
+    aes, cbc, md-5                            —  MIT OR Apache-2.0
