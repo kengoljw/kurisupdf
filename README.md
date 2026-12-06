@@ -1,9 +1,17 @@
-# kurisupdf
+<p align="center">
+  <img src="docs/img/icon.png" width="120" height="120" alt="kurisupdf 图标">
+</p>
 
-**给工程图纸用的 Windows 绿色版 PDF 阅读 / 批注 / 测量工具。**
-Rust + PDFium + egui，单文件 exe，不写注册表、不装运行库，拷贝即用。
+<h1 align="center">kurisupdf</h1>
 
-![主界面](docs/img/main.png)
+<p align="center">
+  <b>给工程图纸用的 Windows 绿色版 PDF 阅读 / 批注 / 测量工具</b><br>
+  Rust + PDFium + egui，单文件 exe，不写注册表、不装运行库，拷贝即用
+</p>
+
+<p align="center">
+  <a href="docs/img/main.png"><img src="docs/img/main.png" width="900" alt="kurisupdf 主界面：连续滚动、缩略图侧栏、工具栏"></a>
+</p>
 
 工程图（A0/A1 总图、施工图、装配图）跟普通 PDF 不一样：要能放大到 1200% 看清尺寸标注，
 要能量、要能吸准线、要在图上批注完还能写回 PDF 交回甲方。kurisupdf 就是按这个场景做的。
