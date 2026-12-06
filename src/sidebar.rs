@@ -49,6 +49,8 @@ pub struct Sidebar {
     drag_from: Option<usize>,
     /// 拖放结束后的「(从, 到)」，由主程序取走并真正改文件
     pending_move: Option<(usize, usize)>,
+    /// 已经排过队的缩略图页号（避免每帧重复请求）
+    thumb_requested: std::collections::HashSet<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,11 +94,13 @@ impl Sidebar {
             doc_ref: None,
             drag_from: None,
             pending_move: None,
+            thumb_requested: std::collections::HashSet::new(),
         }
     }
 
     pub fn set_document(&mut self, doc: &Arc<PdfDocument<'static>>, _ctx: &egui::Context) {
         self.thumb_textures.clear();
+        self.thumb_requested.clear();
         self.bookmarks.clear();
         self.bookmarks_dirty = true;
         self.doc_ref = Some(doc.clone());
@@ -139,15 +143,25 @@ impl Sidebar {
         let Some(doc) = self.pending_doc.take() else {
             return;
         };
+        // **只排前 3 页**：一张缩略图就是一次整页渲染（密集图纸 ~500ms，还要抢 PDFium 锁），
+        // 50 页的图纸一次排满会把渲染线程占住十几秒，用户想翻页/放大都没反应。
+        // 其余页在侧栏真正画到它（滚到可见区）时再排，见 show_thumbnails。
+        for page in 0..self.page_count.min(3) {
+            self.request_thumb(page, &doc);
+        }
+    }
+
+    /// 排一张缩略图（同一页只排一次）。
+    fn request_thumb(&mut self, page: usize, doc: &Arc<PdfDocument<'static>>) {
+        if !self.thumb_requested.insert(page) {
+            return;
+        }
         if let Some(tx) = &self.req_tx {
-            let page_count = self.page_count;
-            for page in 0..page_count {
-                let _ = tx.send(ThumbRequest {
-                    page,
-                    max_size: 160,
-                    doc: doc.clone(),
-                });
-            }
+            let _ = tx.send(ThumbRequest {
+                page,
+                max_size: 160,
+                doc: doc.clone(),
+            });
         }
     }
 
@@ -273,6 +287,7 @@ impl Sidebar {
             .unwrap_or(1.414);
 
         // 鼠标拖动默认不会滚屏（DragScroll::OnTouch），所以拖拽换页序不会和滚屏抢
+        let mut want_thumb: Option<usize> = None;
         egui::ScrollArea::vertical()
             .id_salt("thumbs")
             .show(ui, |ui| {
@@ -305,6 +320,10 @@ impl Sidebar {
                                     egui::vec2(w, h),
                                     egui::Sense::click_and_drag(),
                                 );
+                                // 真的滚到可见了才去生成（一页 = 一次整页渲染）
+                                if ui.is_rect_visible(rect) {
+                                    want_thumb = Some(page);
+                                }
                                 let painter = ui.painter();
                                 let visuals = ui.visuals();
                                 painter.rect_filled(rect, 3.0, visuals.faint_bg_color);
@@ -355,6 +374,10 @@ impl Sidebar {
                     }
                 });
             });
+
+        if let (Some(page), Some(doc)) = (want_thumb, self.doc_ref.clone()) {
+            self.request_thumb(page, &doc);
+        }
 
         if dragging {
             if let Some(p) = pointer {
@@ -489,6 +512,9 @@ fn thumb_loop(rx: mpsc::Receiver<ThumbRequest>, tx: mpsc::Sender<ThumbResult>) {
         let (w, h) = (rgba.width() as usize, rgba.height() as usize);
         let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba.into_raw());
 
+        if std::env::var("KURISU_TIMING").is_ok() {
+            eprintln!("TIMING 缩略图 第{}页", req.page + 1);
+        }
         let _ = tx.send(ThumbResult {
             page: req.page,
             image: color,

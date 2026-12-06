@@ -41,6 +41,9 @@ enum RenderCmd {
     SetDoc(Arc<PdfDocument<'static>>),
     SetSrc(RegionSrc),
     Batch(Vec<RenderReq>),
+    /// 预热：提前把某一页的 `FPDF_LoadPage` 做掉（不渲染）。
+    /// 密集图纸上一页要 400ms，翻到它时才付这笔钱就是明显一顿。
+    Warm(usize),
 }
 
 /// 一次渲染的结果。
@@ -101,6 +104,11 @@ impl Renderer {
     }
 
     /// 发起一批渲染请求。批内所有页都会被渲染。
+    /// 空闲时预热某一页（只建页面句柄，不渲染）。
+    pub fn warm_page(&self, page: usize) {
+        let _ = self.cmd_tx.send(RenderCmd::Warm(page));
+    }
+
     pub fn request_batch(&self, requests: Vec<RenderReq>) {
         if requests.is_empty() {
             return;
@@ -191,10 +199,12 @@ fn render_loop(
         let mut latest_src: Option<RegionSrc> = None;
         let mut latest_batch: Option<Vec<RenderReq>> = None;
 
+        let mut warm: Option<usize> = None;
         match first {
             RenderCmd::SetDoc(d) => latest_doc = Some(d),
             RenderCmd::SetSrc(s) => latest_src = Some(s),
             RenderCmd::Batch(reqs) => latest_batch = Some(reqs),
+            RenderCmd::Warm(p) => warm = Some(p),
         }
 
         // 清空此刻队列里积压的命令，只保留最新文档和最新批次。
@@ -206,6 +216,33 @@ fn render_loop(
                 RenderCmd::Batch(reqs) => {
                     if let Some(prev) = latest_batch.replace(reqs) {
                         cancel_reqs(&tx, prev);
+                    }
+                }
+                RenderCmd::Warm(p) => warm = Some(p),
+            }
+        }
+
+        // 预热放在批次**之后**处理（先干用户要的活），而且只在后台空闲时做：
+        // 一页的 `FPDF_LoadPage` 要 400ms，正忙着的时候做等于和用户抢锁。
+        if let (Some(p), true) = (warm, latest_batch.is_none()) {
+            // 只在**真的闲着**的时候预热：一页 400~900ms 的锁，用户正在缩放时做就是添堵
+            if crate::pdfguard::background_allowed(1200) {
+                if ffi.is_none() && !ffi_failed {
+                    if let Some(s) = src.as_ref() {
+                        ffi = PdfFfi::open(&s.dll, &s.pdf, s.password.as_deref());
+                        ffi_failed = ffi.is_none();
+                    }
+                }
+                if let Some(f) = ffi.as_ref() {
+                    let t = std::time::Instant::now();
+                    let ok = f.page_size(p).is_some();
+                    if std::env::var("KURISU_TIMING").is_ok() {
+                        eprintln!(
+                            "TIMING 预热第{}页 {}ms（{}）",
+                            p + 1,
+                            t.elapsed().as_millis(),
+                            if ok { "OK" } else { "失败" }
+                        );
                     }
                 }
             }
