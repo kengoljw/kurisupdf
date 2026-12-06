@@ -14,6 +14,9 @@
 
 use eframe::egui;
 
+/// 每个 `PdfFfi` 最多缓存几张页面句柄（连续模式下一屏可能有好几页）。
+const PAGE_CACHE: usize = 4;
+
 /// 页面上一块矩形区域，单位是 PDF 点，**左上角为原点、y 向下**（跟屏幕一致）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Region {
@@ -140,6 +143,15 @@ pub struct PdfFfi {
     doc: sys::FpdfDocument,
     /// `open` 里 `LoadLibraryW` 拿到的模块句柄，`Drop` 时 `FreeLibrary` 还回去
     module: sys::Handle,
+    /// 缓存最近一次 `FPDF_LoadPage` 的页面句柄。
+    ///
+    /// **这一格就是全部性能**：密集图纸上一次 `FPDF_LoadPage` 要 **417ms**
+    /// （实测：A2 那份图纸 `page_size()` 连调 5 次 = 2085ms），而真正的光栅化只有几毫秒
+    /// （同一页渲 0.1MP 和 1.8MP 都是 420ms 上下）。
+    /// 每次渲染都 load + close，等于把 99% 的时间花在"建页面对象"上。
+    ///
+    /// 只在 `pdfguard` 锁内读写，和别处一致；换页时才关旧的。
+    page: std::cell::RefCell<Vec<(usize, sys::FpdfPage)>>,
 }
 
 // 只在渲染线程里用；句柄本身不是线程安全的，交给外层保证。
@@ -191,22 +203,56 @@ impl PdfFfi {
         if doc.is_null() {
             return None;
         }
-        Some(Self { fns, doc, module })
+        Some(Self {
+            fns,
+            doc,
+            module,
+            page: std::cell::RefCell::new(Vec::new()),
+        })
     }
 
-    /// 页面尺寸（点）与自带旋转（0..3）。旋转非 0 时我们不做区域渲染。
+    /// 取某一页的句柄（带缓存，最多留 `PAGE_CACHE` 张）。调用方必须已持有 `pdfguard` 锁。
+    ///
+    /// 连续模式下视口里可能同时有几页，轮流渲；只留一张会来回"关掉再打开"，
+    /// 每次 400ms，等于把缓存的好处全吃掉。留 4 张足够。
+    fn page(&self, page: usize) -> Option<sys::FpdfPage> {
+        let mut cache = self.page.borrow_mut();
+        if let Some(i) = cache.iter().position(|(idx, _)| *idx == page) {
+            let hit = cache.remove(i);
+            let p = hit.1;
+            cache.push(hit); // 记成最近使用
+            return Some(p);
+        }
+        let p = unsafe { (self.fns.load_page)(self.doc, page as i32) };
+        if p.is_null() {
+            return None;
+        }
+        if cache.len() >= PAGE_CACHE {
+            let (_, old) = cache.remove(0);
+            if !old.is_null() {
+                unsafe { (self.fns.close_page)(old) };
+            }
+        }
+        cache.push((page, p));
+        Some(p)
+    }
+
+    /// 只给测试看：当前缓存了几张页面句柄。
+    #[cfg(test)]
+    pub fn cached_page_count(&self) -> usize {
+        self.page.borrow().len()
+    }
+
+    /// 页面尺寸（点）与自带旋转（0..3）。
     pub fn page_size(&self, page: usize) -> Option<(f32, f32, i32)> {
         let _guard = crate::pdfguard::lock();
+        let p = self.page(page)?;
         unsafe {
-            let p = (self.fns.load_page)(self.doc, page as i32);
-            if p.is_null() {
-                return None;
-            }
-            let w = (self.fns.get_page_width)(p);
-            let h = (self.fns.get_page_height)(p);
-            let rot = (self.fns.get_page_rotation)(p);
-            (self.fns.close_page)(p);
-            Some((w, h, rot))
+            Some((
+                (self.fns.get_page_width)(p),
+                (self.fns.get_page_height)(p),
+                (self.fns.get_page_rotation)(p),
+            ))
         }
     }
 
@@ -289,13 +335,7 @@ impl PdfFfi {
         }
         // 与其它线程的 PDFium 调用串行（见 pdfguard）
         let _guard = crate::pdfguard::lock();
-        let page_handle = unsafe {
-            let p = (self.fns.load_page)(self.doc, page as i32);
-            if p.is_null() {
-                return None;
-            }
-            p
-        };
+        let page_handle = self.page(page)?;
 
         let mut buf = vec![0xFFu8; (out_w as usize) * (out_h as usize) * 4];
         let bitmap = unsafe {
@@ -308,7 +348,6 @@ impl PdfFfi {
             )
         };
         if bitmap.is_null() {
-            unsafe { (self.fns.close_page)(page_handle) };
             return None;
         }
 
@@ -341,7 +380,6 @@ impl PdfFfi {
         unsafe {
             (self.fns.render_with_matrix)(bitmap, page_handle, &matrix, &clip, 0);
             (self.fns.bitmap_destroy)(bitmap);
-            (self.fns.close_page)(page_handle);
         }
 
         // BGRA -> RGBA
@@ -358,6 +396,11 @@ impl PdfFfi {
 impl Drop for PdfFfi {
     fn drop(&mut self) {
         let _guard = crate::pdfguard::lock();
+        for (_, p) in std::mem::take(&mut *self.page.borrow_mut()) {
+            if !p.is_null() {
+                unsafe { (self.fns.close_page)(p) };
+            }
+        }
         unsafe { (self.fns.close_document)(self.doc) };
         // 释放 `open` 里 `LoadLibraryW` 多拿的那一次引用计数（否则每次换文档只增不减）
         unsafe { sys::FreeLibrary(self.module) };
@@ -491,6 +534,47 @@ mod tests {
         eprintln!("分块 vs 整页：mean={mean:.2}（有内容的像素）");
         assert!(n > 1000, "这块区域几乎没内容，测不出接缝");
         assert!(mean < 6.0, "分块拼接和整页渲染差别太大：{mean:.2}");
+    }
+
+    /// 同一页反复渲染必须复用页面句柄：`FPDF_LoadPage` 在密集图纸上单次要 400ms，
+    /// 每次渲染都重开就等于把 99% 的时间花在建页面对象上（实测提速 ~20 倍）。
+    #[test]
+    fn page_hands_are_cached_per_document() {
+        let Some(dll) = pdfium_path() else {
+            eprintln!("跳过：没有 pdfium.dll");
+            return;
+        };
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
+        if !fixture.exists() {
+            eprintln!("跳过：没有测试 PDF");
+            return;
+        }
+        let _pdfium = crate::pdfffi::pdfium_shared(&dll);
+        let Some(ffi) = PdfFfi::open(&dll, &fixture, None) else {
+            eprintln!("跳过：FFI 打不开");
+            return;
+        };
+        assert_eq!(ffi.cached_page_count(), 0, "刚打开时不该有页面句柄");
+
+        let region = Region { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
+        assert!(ffi.render_region(0, region, 80, 80).is_some());
+        assert_eq!(ffi.cached_page_count(), 1, "渲一页之后应该缓存一条");
+
+        // 同一页再渲几次：句柄数不变（复用了）
+        for _ in 0..3 {
+            assert!(ffi.render_region(0, region, 80, 80).is_some());
+        }
+        assert_eq!(ffi.cached_page_count(), 1, "同一页不该重复建句柄");
+
+        // 换一页：缓存里变成两条，两页都留着（连续模式要来回渲）
+        assert!(ffi.render_region(1, region, 80, 80).is_some());
+        assert_eq!(ffi.cached_page_count(), 2);
+        assert!(ffi.render_region(0, region, 80, 80).is_some());
+        assert_eq!(ffi.cached_page_count(), 2, "回来渲第 0 页时不该重新建");
+
+        // `page_size` 也走同一份缓存
+        let _ = ffi.page_size(0);
+        assert_eq!(ffi.cached_page_count(), 2);
     }
 
     /// 带 `/Rotate` 的页面：区域渲染必须和 pdfium-render 自动转出来的结果一致。
