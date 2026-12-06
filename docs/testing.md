@@ -138,6 +138,10 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `KURISU_CURSOR=x,y` | 给一个假光标位置（截图里没有真鼠标时用得上） |
 | `KURISU_NO_LOUPE=1` | 关掉标定时的放大镜 |
 | `KURISU_LOUPE_DEBUG=1` | 每帧打印放大镜的 raw/target/uv（核对取图位置） |
+| `KURISU_ZOOM_SEQ=4,8,12` | 逐级放大（每级 40 帧），用来验证"放大后会不会重新渲染区域图"——只设一次 `KURISU_ZOOM` 测不出来 |
+| `KURISU_ZOOM_SEQ_DELAY=<帧>` | `KURISU_ZOOM_SEQ` 第一次之前等多少帧（默认 40；想先让页面加载完就调大） |
+| `KURISU_REGION_LOG=1` | 打印区域渲染的每次超时/失败/请求，以及整页渲染的重试与退避（排查"一直转圈""放大不清晰"） |
+| `KURISU_DEMO=legend\|plan\|symbols` | 铺一批演示标注/符号，用来出 README 的示意图（见 `src/demo.rs`） |
 | `--selftest` | 不开窗口，跑系统边界自检，退出码 0/1 |
 
 示例：
