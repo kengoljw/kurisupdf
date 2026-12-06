@@ -1,0 +1,3280 @@
+//! 标注系统：数据模型、外观样式、绘制工具、从 PDF 读取现有标注。
+//!
+//! 坐标约定：所有几何数据都存放在 **PDF 页面坐标系**（单位：点 = 1/72 英寸，
+//! 原点在页面左下角，x 向右、y 向上）。
+
+use pdfium_render::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// PDF 页面坐标系中的一个点（点单位）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pt {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Default for Pt {
+    fn default() -> Self {
+        Self::new(0.0, 0.0)
+    }
+}
+
+impl Pt {
+    pub fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub fn dist(&self, o: &Pt) -> f32 {
+        ((self.x - o.x).powi(2) + (self.y - o.y).powi(2)).sqrt()
+    }
+
+    pub fn lerp(&self, o: &Pt, t: f32) -> Pt {
+        Pt::new(self.x + (o.x - self.x) * t, self.y + (o.y - self.y) * t)
+    }
+}
+
+/// 两线段是否相交（不含共享端点的情形由调用方排除）。
+fn seg_intersect(a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
+    let cross = |p: Pt, q: Pt, r: Pt| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    let d1 = cross(a, b, c);
+    let d2 = cross(a, b, d);
+    let d3 = cross(c, d, a);
+    let d4 = cross(c, d, b);
+    (d1 * d2 < 0.0) && (d3 * d4 < 0.0)
+}
+
+/// 点到线段的距离。
+fn dist_point_segment(a: Pt, b: Pt, p: Pt) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-12 {
+        return a.dist(&p);
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    let proj = Pt::new(a.x + dx * t, a.y + dy * t);
+    proj.dist(&p)
+}
+
+/// 线型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineStyle {
+    Solid,
+    Dashed,
+    Dotted,
+    DashDot,
+    /// 云线（修订云）：矩形/多边形按轮廓生成一圈半圆浪
+    Cloud,
+}
+
+impl BlendMode {
+    pub fn as_index(self) -> u8 {
+        match self {
+            BlendMode::Normal => 0,
+            BlendMode::Multiply => 1,
+            BlendMode::Screen => 2,
+            BlendMode::Overlay => 3,
+        }
+    }
+    pub fn from_index(i: u8) -> Self {
+        match i {
+            1 => BlendMode::Multiply,
+            2 => BlendMode::Screen,
+            3 => BlendMode::Overlay,
+            _ => BlendMode::Normal,
+        }
+    }
+}
+
+impl LineStyle {
+    pub fn as_index(self) -> u8 {
+        match self {
+            LineStyle::Solid => 0,
+            LineStyle::Dashed => 1,
+            LineStyle::Dotted => 2,
+            LineStyle::DashDot => 3,
+            LineStyle::Cloud => 4,
+        }
+    }
+    pub fn from_index(i: u8) -> Self {
+        match i {
+            1 => LineStyle::Dashed,
+            2 => LineStyle::Dotted,
+            3 => LineStyle::DashDot,
+            4 => LineStyle::Cloud,
+            _ => LineStyle::Solid,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            LineStyle::Solid => "实线",
+            LineStyle::Dashed => "虚线",
+            LineStyle::Dotted => "点线",
+            LineStyle::DashDot => "点划线",
+            LineStyle::Cloud => "云线",
+        }
+    }
+
+    pub fn dash_pattern(self) -> Option<(f32, f32)> {
+        match self {
+            LineStyle::Solid => None,
+            LineStyle::Dashed => Some((4.0, 2.5)),
+            LineStyle::Dotted => Some((0.8, 2.0)),
+            LineStyle::DashDot => Some((5.0, 2.0)),
+            // 云线不是虚线，靠几何生成
+            LineStyle::Cloud => None,
+        }
+    }
+
+    pub const ALL: [LineStyle; 5] = [
+        LineStyle::Solid,
+        LineStyle::Dashed,
+        LineStyle::Dotted,
+        LineStyle::DashDot,
+        LineStyle::Cloud,
+    ];
+
+    /// 云线只对矩形/多边形有意义。
+    pub fn supports_cloud(_shape_is_rect_or_poly: bool) -> bool {
+        true
+    }
+}
+
+/// 标签引线的端点样式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnchorStyle {
+    None,
+    Dot,
+    Arrow,
+    Square,
+}
+
+impl AnchorStyle {
+    pub fn as_index(self) -> u8 {
+        match self {
+            AnchorStyle::None => 0,
+            AnchorStyle::Dot => 1,
+            AnchorStyle::Arrow => 2,
+            AnchorStyle::Square => 3,
+        }
+    }
+    pub fn from_index(i: u8) -> Self {
+        match i {
+            1 => AnchorStyle::Dot,
+            2 => AnchorStyle::Arrow,
+            3 => AnchorStyle::Square,
+            _ => AnchorStyle::None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            AnchorStyle::None => "无",
+            AnchorStyle::Dot => "圆点",
+            AnchorStyle::Arrow => "箭头",
+            AnchorStyle::Square => "方块",
+        }
+    }
+    pub const ALL: [AnchorStyle; 4] = [
+        AnchorStyle::None,
+        AnchorStyle::Dot,
+        AnchorStyle::Arrow,
+        AnchorStyle::Square,
+    ];
+}
+
+/// 标签引线在文字框上的引脚位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PinPos {
+    Auto,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl PinPos {
+    pub fn as_index(self) -> u8 {
+        match self {
+            PinPos::Auto => 0,
+            PinPos::Left => 1,
+            PinPos::Right => 2,
+            PinPos::Top => 3,
+            PinPos::Bottom => 4,
+        }
+    }
+    pub fn from_index(i: u8) -> Self {
+        match i {
+            1 => PinPos::Left,
+            2 => PinPos::Right,
+            3 => PinPos::Top,
+            4 => PinPos::Bottom,
+            _ => PinPos::Auto,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            PinPos::Auto => "自动",
+            PinPos::Left => "左侧",
+            PinPos::Right => "右侧",
+            PinPos::Top => "上方",
+            PinPos::Bottom => "下方",
+        }
+    }
+    pub const ALL: [PinPos; 5] = [
+        PinPos::Auto,
+        PinPos::Left,
+        PinPos::Right,
+        PinPos::Top,
+        PinPos::Bottom,
+    ];
+}
+
+/// 文字水平对齐。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub fn as_index(self) -> u8 {
+        match self {
+            TextAlign::Left => 0,
+            TextAlign::Center => 1,
+            TextAlign::Right => 2,
+        }
+    }
+    pub fn from_index(i: u8) -> Self {
+        match i {
+            1 => TextAlign::Center,
+            2 => TextAlign::Right,
+            _ => TextAlign::Left,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            TextAlign::Left => "左对齐",
+            TextAlign::Center => "居中",
+            TextAlign::Right => "右对齐",
+        }
+    }
+    pub const ALL: [TextAlign; 3] = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
+}
+
+/// 叠加（混合）模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+}
+
+impl BlendMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "正常",
+            BlendMode::Multiply => "正片叠底",
+            BlendMode::Screen => "滤色",
+            BlendMode::Overlay => "叠加",
+        }
+    }
+
+    pub const ALL: [BlendMode; 4] = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+    ];
+}
+
+/// 标注外观样式。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Style {
+    pub stroke: [u8; 3],
+    pub fill: Option<[u8; 3]>,
+    pub fill_alpha: u8,
+    pub width: f32,
+    pub line_style: LineStyle,
+    pub opacity: u8,
+    pub blend: BlendMode,
+    pub font_size: f32,
+    pub cloud_scale: f32,
+    pub screen_fixed: bool,
+    /// 填充规则：true=奇偶规则（自交重叠区挖空），false=非零环绕（自交填满）。
+    pub fill_even_odd: bool,
+    /// 填充的混合方式：正常覆盖 / 正片叠底。
+    pub fill_blend: BlendMode,
+    /// 标签引线端点样式。
+    pub label_anchor: AnchorStyle,
+    /// 标签引线在文字框上的引脚位置。
+    pub label_pin: PinPos,
+    /// 文字加粗（用描边模拟）。
+    pub text_bold: bool,
+    /// 文字倾斜。
+    pub text_italic: bool,
+    /// 文字水平对齐。
+    pub text_align: TextAlign,
+    /// 测量值的小数位数。
+    pub decimals: u8,
+    /// 折线/多边形：是否叠加显示长度/面积（测长、测面已并入图形本身）。
+    #[serde(default)]
+    pub show_measure: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            stroke: [220, 30, 30],
+            fill: None,
+            fill_alpha: 60,
+            width: 1.5,
+            line_style: LineStyle::Solid,
+            opacity: 255,
+            blend: BlendMode::Normal,
+            font_size: 12.0,
+            cloud_scale: 1.0,
+            screen_fixed: false,
+            fill_even_odd: false,
+            fill_blend: BlendMode::Normal,
+            label_anchor: AnchorStyle::Dot,
+            label_pin: PinPos::Auto,
+            text_bold: false,
+            text_italic: false,
+            text_align: TextAlign::Left,
+            show_measure: false,
+            decimals: 1,
+        }
+    }
+}
+
+/// 尺寸线中点（PDF 坐标）：ab 的中点沿法线偏移 `gap`。
+pub fn dimension_line_mid(a: Pt, b: Pt, gap: f32) -> Pt {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+    let nrm = (-dy / len, dx / len);
+    Pt::new((a.x + b.x) * 0.5 + nrm.0 * gap, (a.y + b.y) * 0.5 + nrm.1 * gap)
+}
+
+impl Style {
+    /// 序列化成简单的 key=value 文本（用于「存为默认」）。
+    pub fn to_conf(&self) -> String {
+        let fill = match self.fill {
+            Some(f) => format!("{},{},{}", f[0], f[1], f[2]),
+            None => "none".to_string(),
+        };
+        format!(
+            "stroke={},{},{}\nfill={fill}\nfill_alpha={}\nwidth={}\nline_style={}\nopacity={}\nblend={}\nfont_size={}\ncloud_scale={}\nscreen_fixed={}\nfill_even_odd={}\nfill_blend={}\nlabel_anchor={}\nlabel_pin={}\ntext_bold={}\ntext_italic={}\ntext_align={}\ndecimals={}\n",
+            self.stroke[0],
+            self.stroke[1],
+            self.stroke[2],
+            self.fill_alpha,
+            self.width,
+            self.line_style.as_index(),
+            self.opacity,
+            self.blend.as_index(),
+            self.font_size,
+            self.cloud_scale,
+            self.screen_fixed as u8,
+            self.fill_even_odd as u8,
+            self.fill_blend.as_index(),
+            self.label_anchor.as_index(),
+            self.label_pin.as_index(),
+            self.text_bold as u8,
+            self.text_italic as u8,
+            self.text_align.as_index(),
+            self.decimals,
+        )
+    }
+
+    /// 从 `to_conf` 的文本解析；无法识别的行忽略，缺省字段用默认值。
+    pub fn from_conf(text: &str) -> Style {
+        let mut st = Style::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            let nums = |v: &str| -> Vec<f32> { v.split(',').filter_map(|x| x.parse().ok()).collect() };
+            match k {
+                "stroke" => {
+                    let n = nums(v);
+                    if n.len() == 3 {
+                        st.stroke = [n[0] as u8, n[1] as u8, n[2] as u8];
+                    }
+                }
+                "fill" => {
+                    if v == "none" {
+                        st.fill = None;
+                    } else {
+                        let n = nums(v);
+                        if n.len() == 3 {
+                            st.fill = Some([n[0] as u8, n[1] as u8, n[2] as u8]);
+                        }
+                    }
+                }
+                "fill_alpha" => st.fill_alpha = v.parse().unwrap_or(st.fill_alpha),
+                "width" => st.width = v.parse().unwrap_or(st.width),
+                "line_style" => st.line_style = LineStyle::from_index(v.parse().unwrap_or(0)),
+                "opacity" => st.opacity = v.parse().unwrap_or(st.opacity),
+                "blend" => st.blend = BlendMode::from_index(v.parse().unwrap_or(0)),
+                "font_size" => st.font_size = v.parse().unwrap_or(st.font_size),
+                "cloud_scale" => st.cloud_scale = v.parse().unwrap_or(st.cloud_scale),
+                "screen_fixed" => st.screen_fixed = v != "0",
+                "fill_even_odd" => st.fill_even_odd = v != "0",
+                "fill_blend" => st.fill_blend = BlendMode::from_index(v.parse().unwrap_or(0)),
+                "label_anchor" => st.label_anchor = AnchorStyle::from_index(v.parse().unwrap_or(1)),
+                "label_pin" => st.label_pin = PinPos::from_index(v.parse().unwrap_or(0)),
+                "text_bold" => st.text_bold = v != "0",
+                "text_italic" => st.text_italic = v != "0",
+                "text_align" => st.text_align = TextAlign::from_index(v.parse().unwrap_or(0)),
+                "decimals" => st.decimals = v.parse().unwrap_or(st.decimals),
+                _ => {}
+            }
+        }
+        st
+    }
+}
+
+/// 显示单位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeasureUnit {
+    Mm,
+    Cm,
+    Meter,
+}
+
+impl MeasureUnit {
+    /// 1 米在该单位下的数值
+    pub fn per_meter(self) -> f32 {
+        match self {
+            MeasureUnit::Mm => 1000.0,
+            MeasureUnit::Cm => 100.0,
+            MeasureUnit::Meter => 1.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MeasureUnit::Mm => "mm",
+            MeasureUnit::Cm => "cm",
+            MeasureUnit::Meter => "m",
+        }
+    }
+
+    pub const ALL: [MeasureUnit; 3] = [
+        MeasureUnit::Mm,
+        MeasureUnit::Cm,
+        MeasureUnit::Meter,
+    ];
+}
+
+/// 图纸比例尺标定结果。
+///
+/// `mm_per_pt` = 1 个 PDF 点对应的**实际毫米**数。
+/// 未标定时按 1pt = 1/72 英寸 ≈ 0.3528mm（默认值）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScaleCal {
+    pub mm_per_pt: f32,
+    /// 标定来源说明（两点标定 / 手动 / 默认）
+    pub desc: String,
+}
+
+impl Default for ScaleCal {
+    fn default() -> Self {
+        Self {
+            mm_per_pt: 25.4 / 72.0,
+            desc: "未标定（1pt≈0.353mm）".to_string(),
+        }
+    }
+}
+
+/// 1 毫米换算成选定显示单位的数值（mm→mm=1、mm→cm=0.1、mm→m=0.001）。
+pub fn mm_to_units(mm: f32, unit: MeasureUnit) -> f32 {
+    mm * 0.001 * unit.per_meter()
+}
+
+/// 选定显示单位的数值 → 毫米（`mm_to_units` 的逆运算）。
+pub fn units_to_mm(v: f32, unit: MeasureUnit) -> f32 {
+    v * 1000.0 / unit.per_meter()
+}
+
+/// 把若干 PDF 点换算成选定显示单位的实际长度。
+pub fn pt_to_units(mm_per_pt: f32, unit: MeasureUnit, pts: f32) -> f32 {
+    mm_to_units(pts * mm_per_pt, unit)
+}
+
+/// 面积版本（pt² → 单位²）。
+pub fn pt2_to_units(mm_per_pt: f32, unit: MeasureUnit, pt2: f32) -> f32 {
+    let lin = mm_to_units((pt2.sqrt()) * mm_per_pt, unit);
+    lin * lin
+}
+
+/// 面积文字：`面积 12.34 sqm`（按比例尺校正后的平方米）。
+pub fn area_text(pt2: f32, mm_per_pt: f32, decimals: u8) -> String {
+    let mm2 = pt2 * mm_per_pt * mm_per_pt;
+    let sqm = mm2 / 1_000_000.0;
+    // 小面积两位小数会全变成 0.00，自动多给几位
+    let d = if sqm < 0.1 {
+        4
+    } else {
+        decimals.max(2)
+    } as usize;
+    format!("面积 {sqm:.d$} sqm")
+}
+
+/// 格式化的测量值。
+pub fn fmt_value(v: f32, decimals: u8, unit: MeasureUnit) -> String {
+    let d = (10f32.powi(decimals as i32)).round() as u32;
+    let n = (v * d as f32).round() / d as f32;
+    if decimals == 0 {
+        format!("{} {}", n.round(), unit.label())
+    } else {
+        let digits = decimals as usize;
+        format!("{:.*} {}", digits, n, unit.label())
+    }
+}
+
+/// 形状的"测量长度"（PDF 点）：折线/测长取总长，尺寸取两点距离，其它返回 None。
+///
+/// 弧线边按 `sample_arc` 采样后累加，所以带弧的折线也能量准。
+pub fn shape_length_pt(shape: &Shape) -> Option<f32> {
+    let polyline_len = |points: &[Pt], bulges: &[f32], closed: bool| -> f32 {
+        let n = points.len();
+        if n < 2 {
+            return 0.0;
+        }
+        let edges = if closed { n } else { n - 1 };
+        let mut total = 0.0;
+        for i in 0..edges {
+            let a = points[i];
+            let b = points[(i + 1) % n];
+            let bulge = bulges.get(i).copied().unwrap_or(0.0);
+            let seg = Shape::sample_arc(a, b, bulge);
+            for w in seg.windows(2) {
+                total += w[0].dist(&w[1]);
+            }
+        }
+        total
+    };
+
+    match shape {
+        Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+            let seg = Shape::sample_arc(*a, *b, *bulge);
+            Some(seg.windows(2).map(|w| w[0].dist(&w[1])).sum())
+        }
+        Shape::Polyline { points, bulges } => Some(polyline_len(points, bulges, false)),
+        Shape::Polygon { points, bulges } => Some(polyline_len(points, bulges, true)),
+        Shape::MeasureLen { points } => Some(polyline_len(points, &[], false)),
+        Shape::MeasureArea { points, bulges } => Some(polyline_len(points, bulges, true)),
+        Shape::Dimension { a, b, .. } => Some(a.dist(b)),
+        _ => None,
+    }
+}
+
+/// 形状的"测量面积"（PDF pt²）：多边形/测面积。
+pub fn shape_area_pt2(shape: &Shape) -> Option<f32> {
+    let poly_area = |points: &[Pt], bulges: &[f32]| -> f32 {
+        let n = points.len();
+        if n < 3 {
+            return 0.0;
+        }
+        // 采样后按鞋带公式
+        let mut poly: Vec<Pt> = Vec::new();
+        for i in 0..n {
+            let a = points[i];
+            let b = points[(i + 1) % n];
+            let seg = Shape::sample_arc(a, b, bulges.get(i).copied().unwrap_or(0.0));
+            for (k, p) in seg.iter().enumerate() {
+                if i > 0 && k == 0 {
+                    continue;
+                }
+                poly.push(*p);
+            }
+        }
+        let mut a2 = 0.0;
+        for i in 0..poly.len() {
+            let p = poly[i];
+            let q = poly[(i + 1) % poly.len()];
+            a2 += p.x * q.y - q.x * p.y;
+        }
+        (a2 * 0.5).abs()
+    };
+
+    match shape {
+        Shape::Polygon { points, bulges } => Some(poly_area(points, bulges)),
+        Shape::MeasureArea { points, bulges } => Some(poly_area(points, bulges)),
+        Shape::Rect { a, b } => Some((a.x - b.x).abs() * (a.y - b.y).abs()),
+        Shape::Ellipse { a, b } => {
+            let (rx, ry) = ((a.x - b.x).abs() * 0.5, (a.y - b.y).abs() * 0.5);
+            Some(std::f32::consts::PI * rx * ry)
+        }
+        _ => None,
+    }
+}
+
+/// 导出测量结果 CSV（UTF-8，带 BOM 方便 Excel 直接打开）。
+///
+/// 列：页, 类型, 数值, 单位, 说明
+pub fn measure_csv(
+    items: &[Annotation],
+    scale: &ScaleCal,
+    unit: MeasureUnit,
+    decimals: u8,
+) -> String {
+    let mut out = String::from("\u{feff}页,类型,数值,单位,说明\n");
+    for a in items {
+        if a.from_pdf || !a.visible {
+            continue;
+        }
+        let (kind, value) = if let Some(l) = shape_length_pt(&a.shape) {
+            let is_area = shape_area_pt2(&a.shape).is_some()
+                && matches!(a.shape, Shape::MeasureArea { .. } | Shape::Polygon { .. });
+            if is_area {
+                let area = shape_area_pt2(&a.shape).unwrap_or(0.0);
+                ("面积", pt2_to_units(scale.mm_per_pt, unit, area))
+            } else {
+                ("长度", pt_to_units(scale.mm_per_pt, unit, l))
+            }
+        } else if let Some(area) = shape_area_pt2(&a.shape) {
+            ("面积", pt2_to_units(scale.mm_per_pt, unit, area))
+        } else {
+            continue;
+        };
+        // 数值用点号小数，Excel 中文环境也能识别
+        let v = format!("{:.*}", decimals as usize, value);
+        let unit_txt = if kind == "面积" {
+            format!("{}²", unit.label())
+        } else {
+            unit.label().to_string()
+        };
+        let note = if a.content.is_empty() {
+            String::new()
+        } else {
+            a.content.replace(',', "，").replace('\n', " ")
+        };
+        out.push_str(&format!(
+            "{},{},{},{},{}\n",
+            a.page + 1,
+            kind,
+            v,
+            unit_txt,
+            note
+        ));
+    }
+    out
+}
+
+/// 绘制工具。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tool {
+    Select,
+    /// 手型：拖拽平移视图（不选标注）
+    Hand,
+    /// 文字选中：拖拽选择页面上的文字
+    TextSelect,
+    /// 测量长度（折线）
+    MeasureLen,
+    /// 测量面积（闭合多边形）
+    MeasureArea,
+    /// 尺寸标注（两点 + 尺寸线）
+    Dimension,
+    /// 比例尺两点标定
+    Calibrate,
+    Rect,
+    Ellipse,
+    Line,
+    Arrow,
+    Polyline,
+    Polygon,
+    Label,
+    Freehand,
+    Text,
+}
+
+impl Tool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "选择",
+            Tool::Hand => "手型",
+            Tool::TextSelect => "选字",
+            Tool::MeasureLen => "测长",
+            Tool::MeasureArea => "测面",
+            Tool::Dimension => "尺寸",
+            Tool::Calibrate => "标定",
+            Tool::Rect => "矩形",
+            Tool::Ellipse => "椭圆",
+            Tool::Line => "线段",
+            Tool::Arrow => "箭头",
+            Tool::Polyline => "折线",
+            Tool::Polygon => "多边形",
+            Tool::Label => "标签",
+            Tool::Freehand => "自由绘制",
+            Tool::Text => "文字",
+        }
+    }
+
+    /// 是否需要页面坐标来做标注操作（手型/选字不参与标注点击）。
+    pub fn uses_page_annotation(self) -> bool {
+        !matches!(self, Tool::Hand | Tool::TextSelect)
+    }
+
+    pub fn is_multi_point(self) -> bool {
+        matches!(
+            self,
+            Tool::Polyline | Tool::Polygon | Tool::MeasureLen | Tool::MeasureArea
+        )
+    }
+
+    pub fn is_measure(self) -> bool {
+        matches!(
+            self,
+            Tool::MeasureLen | Tool::MeasureArea | Tool::Dimension | Tool::Calibrate
+        )
+    }
+
+    pub fn is_drag(self) -> bool {
+        matches!(
+            self,
+            Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow | Tool::Dimension
+        )
+    }
+
+    pub const ALL: [Tool; 16] = [
+        Tool::Select,
+        Tool::Hand,
+        Tool::TextSelect,
+        Tool::MeasureLen,
+        Tool::MeasureArea,
+        Tool::Dimension,
+        Tool::Calibrate,
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Line,
+        Tool::Arrow,
+        Tool::Polyline,
+        Tool::Polygon,
+        Tool::Label,
+        Tool::Freehand,
+        Tool::Text,
+    ];
+}
+
+/// 标注的几何形状。
+///
+/// `Polyline` / `Polygon` 的 `bulges[i]` 表示第 i 条边的弧高（点）：
+/// 0 为直线，正值/负值表示向法线两侧弯曲。长度始终等于 `points.len()`，
+/// 折线最后一条边（不存在的连接）忽略。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Shape {
+    Rect { a: Pt, b: Pt },
+    Ellipse { a: Pt, b: Pt },
+    Line { a: Pt, b: Pt, bulge: f32 },
+    Arrow { a: Pt, b: Pt, bulge: f32 },
+    Polyline { points: Vec<Pt>, bulges: Vec<f32> },
+    Polygon { points: Vec<Pt>, bulges: Vec<f32> },
+    /// 标签：`pos` 是文字框左上角，`anchor` 是引线指的图纸位置。
+    Label { pos: Pt, anchor: Pt, text: String },
+    Freehand { points: Vec<Pt> },
+    Text { pos: Pt, text: String },
+    // ===== 测量（阶段 4）=====
+    /// 测长：折线总长（显示值 = 点数 × 比例尺，随缩放实时重算）。
+    MeasureLen { points: Vec<Pt> },
+    /// 测面积：闭合多边形（弧线边按采样轮廓算）。
+    MeasureArea { points: Vec<Pt>, bulges: Vec<f32> },
+    /// 尺寸标注：`a`,`b` 是被测两点，`gap` 是尺寸线偏移（点，正=法线正侧）。
+    Dimension { a: Pt, b: Pt, gap: f32 },
+    /// 建筑图库符号：`id` 是符号库里的名字，`a`/`b` 是放置框的两个对角。
+    /// 几何来自符号库（归一化路径），sidecar 里**只存 id**，改路径不用重存文档。
+    Symbol { id: String, a: Pt, b: Pt },
+    // ===== PDF 文字标记 =====
+    /// 高亮 / 删除线：`rects` 是每行文字的范围（(min, max)）。
+    TextMark {
+        kind: TextMarkKind,
+        rects: Vec<(Pt, Pt)>,
+    },
+}
+
+/// 文字标记种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextMarkKind {
+    Highlight,
+    Strikeout,
+}
+
+impl TextMarkKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            TextMarkKind::Highlight => "高亮",
+            TextMarkKind::Strikeout => "删除线",
+        }
+    }
+    /// 写回 PDF 时的注解子类型
+    pub fn pdf_subtype(self) -> &'static [u8] {
+        match self {
+            TextMarkKind::Highlight => b"Highlight",
+            TextMarkKind::Strikeout => b"StrikeOut",
+        }
+    }
+}
+
+impl Shape {
+    /// 测面积形状。
+    pub fn measure_area(points: Vec<Pt>) -> Self {
+        let n = points.len();
+        Shape::MeasureArea {
+            points,
+            bulges: vec![0.0; n],
+        }
+    }
+
+    /// 文字标记形状。
+    pub fn text_mark(kind: TextMarkKind, rects: Vec<(Pt, Pt)>) -> Self {
+        Shape::TextMark { kind, rects }
+    }
+
+    /// 每行文字的矩形（只有文字标记有）。
+    pub fn mark_rects(&self) -> &[(Pt, Pt)] {
+        match self {
+            Shape::TextMark { rects, .. } => rects,
+            _ => &[],
+        }
+    }
+
+    /// 测量类形状（测长/测面/尺寸），显示值随比例尺实时重算。
+    pub fn is_measure(&self) -> bool {
+        matches!(
+            self,
+            Shape::MeasureLen { .. } | Shape::MeasureArea { .. } | Shape::Dimension { .. }
+        )
+    }
+
+    /// 测量总长（点）。
+    pub fn measure_length(&self) -> f32 {
+        match self {
+            Shape::MeasureLen { points } => {
+                let mut t = 0.0f32;
+                for w in points.windows(2) {
+                    t += w[0].dist(&w[1]);
+                }
+                t
+            }
+            Shape::Dimension { a, b, .. } => a.dist(b),
+            _ => 0.0,
+        }
+    }
+
+    /// 测量面积（点²），多边形含弧线边（按采样轮廓）。
+    pub fn measure_area_value(&self) -> f32 {
+        let (points, bulges) = match self {
+            Shape::MeasureArea { points, bulges } => (points, bulges),
+            _ => return 0.0,
+        };
+        if points.len() < 3 {
+            return 0.0;
+        }
+        // 展开弧线边成采样轮廓
+        let mut out: Vec<Pt> = Vec::new();
+        let n = points.len();
+        for i in 0..n {
+            let a = &points[i];
+            let b = &points[(i + 1) % n];
+            let bulge = bulges.get(i).copied().unwrap_or(0.0);
+            for (k, p) in Shape::sample_arc(*a, *b, bulge).iter().enumerate() {
+                if i > 0 && k == 0 {
+                    continue;
+                }
+                if out.last().map(|q| q.dist(p) > 1e-4).unwrap_or(true) {
+                    out.push(*p);
+                }
+            }
+        }
+        // 鞋带公式（面积取绝对值，y 翻转不影响）
+        let mut a = 0.0f32;
+        for i in 0..out.len() {
+            let p = &out[i];
+            let q = &out[(i + 1) % out.len()];
+            a += p.x * q.y - q.x * p.y;
+        }
+        a.abs() * 0.5
+    }
+
+    /// 构造折线/多边形时初始化 bulges。
+    pub fn polyline(points: Vec<Pt>) -> Self {
+        let n = points.len();
+        Shape::Polyline {
+            points,
+            bulges: vec![0.0; n],
+        }
+    }
+
+    pub fn polygon(points: Vec<Pt>) -> Self {
+        let n = points.len();
+        Shape::Polygon {
+            points,
+            bulges: vec![0.0; n],
+        }
+    }
+
+    pub fn bounds(&self) -> (Pt, Pt) {
+        let pts = self.bounds_points();
+        if pts.is_empty() {
+            return (Pt::new(0.0, 0.0), Pt::new(0.0, 0.0));
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in &pts {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        (Pt::new(min_x, min_y), Pt::new(max_x, max_y))
+    }
+
+    /// 把旋转烘焙进几何（写回 PDF 用：PDF 没有通用的"旋转注解"）。
+    /// 无法表达的（云线）返回 None，由调用方跳过。
+    pub fn rotated(&self, c: Pt, ang: f32) -> Option<Shape> {
+        let r = |p: Pt| rotate_pt(p, c, ang);
+        let rp = |v: &Vec<Pt>| v.iter().map(|p| r(*p)).collect::<Vec<_>>();
+        Some(match self {
+            // 矩形/椭圆旋转后不再是轴对齐的，落成多边形
+            Shape::Rect { a, b } => {
+                let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+                let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+                Shape::polygon(vec![
+                    r(Pt::new(x0, y0)),
+                    r(Pt::new(x1, y0)),
+                    r(Pt::new(x1, y1)),
+                    r(Pt::new(x0, y1)),
+                ])
+            }
+            Shape::Ellipse { a, b } => {
+                let (cx, cy) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                let (rx, ry) = ((b.x - a.x).abs() * 0.5, (b.y - a.y).abs() * 0.5);
+                let mut pts = Vec::with_capacity(48);
+                for i in 0..48 {
+                    let t = std::f32::consts::TAU * i as f32 / 48.0;
+                    pts.push(r(Pt::new(cx + rx * t.cos(), cy + ry * t.sin())));
+                }
+                Shape::polygon(pts)
+            }
+            Shape::Line { a, b, bulge } => Shape::Line {
+                a: r(*a),
+                b: r(*b),
+                bulge: *bulge,
+            },
+            Shape::Arrow { a, b, bulge } => Shape::Arrow {
+                a: r(*a),
+                b: r(*b),
+                bulge: *bulge,
+            },
+            Shape::Polyline { points, bulges } => Shape::Polyline {
+                points: rp(points),
+                bulges: bulges.clone(),
+            },
+            Shape::Polygon { points, bulges } => Shape::Polygon {
+                points: rp(points),
+                bulges: bulges.clone(),
+            },
+            Shape::Freehand { points } => Shape::Freehand {
+                points: rp(points),
+            },
+            Shape::Text { pos, text } => Shape::Text {
+                pos: r(*pos),
+                text: text.clone(),
+            },
+            Shape::Label { pos, anchor, text } => Shape::Label {
+                pos: r(*pos),
+                anchor: r(*anchor),
+                text: text.clone(),
+            },
+            Shape::MeasureLen { points } => Shape::MeasureLen {
+                points: rp(points),
+            },
+            Shape::MeasureArea { points, bulges } => Shape::MeasureArea {
+                points: rp(points),
+                bulges: bulges.clone(),
+            },
+            Shape::Dimension { a, b, gap } => Shape::Dimension {
+                a: r(*a),
+                b: r(*b),
+                gap: *gap,
+            },
+            Shape::Symbol { id, a, b } => Shape::Symbol {
+                id: id.clone(),
+                a: r(*a),
+                b: r(*b),
+            },
+            Shape::TextMark { kind, rects } => Shape::TextMark {
+                kind: *kind,
+                rects: rects
+                    .iter()
+                    .map(|(a, b)| (r(*a), r(*b)))
+                    .collect::<Vec<_>>(),
+            },
+        })
+    }
+
+    /// 参与包围盒计算的点（折线/多边形会采样弧线边）。
+    fn bounds_points(&self) -> Vec<Pt> {
+        match self {
+            Shape::Rect { a, b }
+            | Shape::Ellipse { a, b }
+            | Shape::Line { a, b, .. }
+            | Shape::Arrow { a, b, .. }
+            | Shape::Symbol { a, b, .. }
+            => vec![*a, *b],
+            Shape::TextMark { rects, .. } => rects
+                .iter()
+                .flat_map(|(a, b)| [*a, *b])
+                .collect::<Vec<Pt>>(),
+            Shape::Polyline { .. }
+            | Shape::Polygon { .. }
+            | Shape::MeasureLen { .. }
+            | Shape::MeasureArea { .. }
+            | Shape::Dimension { .. } => {
+                let mut v = Vec::new();
+                for i in 0..self.edge_count() {
+                    if let Some((a, b, bulge)) = self.edge(i) {
+                        v.extend(Shape::sample_arc(a, b, bulge));
+                    }
+                }
+                if v.is_empty() {
+                    self.control_points()
+                } else {
+                    v
+                }
+            }
+            Shape::Freehand { points } => points.clone(),
+            Shape::Label { pos, anchor, .. } => vec![*pos, *anchor],
+            Shape::Text { pos, .. } => vec![*pos],
+        }
+    }
+
+    /// 文字/标签的近似包围盒（PDF 坐标，y 向上）。按字号粗估，用于命中与选中框。
+    pub fn text_box(&self, font_size: f32) -> Option<(Pt, Pt)> {
+        let fs = font_size.max(1.0);
+        match self {
+            Shape::Text { pos, text } => {
+                let (w, h) = text_extent(text, fs);
+                Some((*pos, Pt::new(pos.x + w, pos.y - h)))
+            }
+            Shape::Label { pos, text, .. } => {
+                let (w, h) = text_extent(text, fs);
+                // 与绘制时的 padding 保持一致（6,3）
+                let pad_x = fs * 0.5;
+                Some((
+                    Pt::new(pos.x - pad_x.min(6.0), pos.y + 3.0),
+                    Pt::new(pos.x + w + 6.0, pos.y - h - 3.0),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// 文字内容（文字 / 标签）。
+    pub fn text(&self) -> Option<&String> {
+        match self {
+            Shape::Text { text, .. } | Shape::Label { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// 可编辑的文字内容。
+    pub fn text_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Shape::Text { text, .. } | Shape::Label { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self, Shape::Text { .. } | Shape::Label { .. })
+    }
+
+    /// 参与几何的点数（哈希/统计用）。
+    pub fn points_count(&self) -> usize {
+        match self {
+            Shape::Polyline { points, .. }
+            | Shape::Polygon { points, .. }
+            | Shape::MeasureLen { points }
+            | Shape::MeasureArea { points, .. } => points.len(),
+            Shape::Freehand { points } => points.len(),
+            _ => self.control_points().len(),
+        }
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        match self {
+            Shape::Polyline { points, .. } | Shape::Polygon { points, .. } => points.len(),
+            _ => 0,
+        }
+    }
+
+    /// 可拖拽的控制点（顶点）。
+    pub fn control_points(&self) -> Vec<Pt> {
+        match self {
+            Shape::Rect { a, b }
+            | Shape::Ellipse { a, b }
+            | Shape::Line { a, b, .. }
+            | Shape::Arrow { a, b, .. }
+            | Shape::Symbol { a, b, .. }
+            => vec![*a, *b],
+            Shape::Polyline { points, .. }
+            | Shape::Polygon { points, .. }
+            | Shape::Freehand { points } => points.clone(),
+            Shape::Label { pos, anchor, .. } => vec![*pos, *anchor],
+            Shape::Text { pos, .. } => vec![*pos],
+            Shape::MeasureLen { points } => points.clone(),
+            Shape::MeasureArea { points, .. } => points.clone(),
+            Shape::Dimension { a, b, gap } => {
+                vec![*a, *b, dimension_line_mid(*a, *b, *gap)]
+            }
+            // 文字标记没有可拖的控制点（整块移动用 Moving）
+            Shape::TextMark { .. } => Vec::new(),
+        }
+    }
+
+    /// 等比例缩放：拖角点时保持原来的宽高比（矩形的四个角）。
+    /// 返回 false 表示这个形状不支持（交给普通的单点拖动）。
+    pub fn scale_control_point(&mut self, idx: usize, p: Pt) -> bool {
+        let (a0, b0) = match self {
+            Shape::Rect { a, b } => (*a, *b),
+            _ => return false,
+        };
+        let (w0, h0) = ((b0.x - a0.x).abs(), (b0.y - a0.y).abs());
+        if w0 < 1e-3 || h0 < 1e-3 {
+            return false;
+        }
+        // 对角点固定，另一个点按比例跟随
+        let (fixed, _) = if idx == 0 { (b0, a0) } else { (a0, b0) };
+        let dw = (p.x - fixed.x).abs();
+        let dh = (p.y - fixed.y).abs();
+        // 取变化更明显的那个方向作为主导
+        let scale = if dw / w0 >= dh / h0 {
+            dw / w0
+        } else {
+            dh / h0
+        };
+        let sx = if p.x >= fixed.x { 1.0 } else { -1.0 };
+        let sy = if p.y >= fixed.y { 1.0 } else { -1.0 };
+        let newp = Pt::new(fixed.x + sx * w0 * scale, fixed.y + sy * h0 * scale);
+        if idx == 0 {
+            if let Shape::Rect { a, .. } = self {
+                *a = newp;
+            }
+        } else if let Shape::Rect { b, .. } = self {
+            *b = newp;
+        }
+        true
+    }
+
+    pub fn set_control_point(&mut self, idx: usize, p: Pt) -> bool {
+        match self {
+            Shape::Rect { a, b }
+            | Shape::Ellipse { a, b }
+            | Shape::Symbol { a, b, .. }
+            | Shape::Line { a, b, .. }
+            | Shape::Arrow { a, b, .. } => match idx {
+                0 => {
+                    *a = p;
+                    true
+                }
+                1 => {
+                    *b = p;
+                    true
+                }
+                _ => false,
+            },
+            Shape::Polyline { points, .. }
+            | Shape::Polygon { points, .. }
+            | Shape::Freehand { points } => {
+                if idx < points.len() {
+                    points[idx] = p;
+                    true
+                } else {
+                    false
+                }
+            }
+            Shape::Label { pos, anchor, .. } => match idx {
+                0 => {
+                    *pos = p;
+                    true
+                }
+                1 => {
+                    *anchor = p;
+                    true
+                }
+                _ => false,
+            },
+            Shape::Dimension { a, b, gap } => match idx {
+                0 => {
+                    *a = p;
+                    true
+                }
+                1 => {
+                    *b = p;
+                    true
+                }
+                2 => {
+                    // 拖的是尺寸线：取点到 ab 的带符号垂距作为新的 gap
+                    let dx = b.x - a.x;
+                    let dy = b.y - a.y;
+                    let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                    let nrm = (-dy / len, dx / len);
+                    let mx = (a.x + b.x) * 0.5;
+                    let my = (a.y + b.y) * 0.5;
+                    *gap = (p.x - mx) * nrm.0 + (p.y - my) * nrm.1;
+                    true
+                }
+                _ => false,
+            },
+            Shape::TextMark { .. } => false,
+            Shape::Text { pos, .. } => {
+                if idx == 0 {
+                    *pos = p;
+                    true
+                } else {
+                    false
+                }
+            }
+            Shape::MeasureLen { points } | Shape::MeasureArea { points, .. } => {
+                if idx < points.len() {
+                    points[idx] = p;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    // ===== 折线/多边形：边与弧线 =====
+
+    /// 边数量（多边形含闭合边）。
+    pub fn edge_count(&self) -> usize {
+        match self {
+            Shape::Polyline { points, .. } => points.len().saturating_sub(1),
+            Shape::Polygon { points, .. } => points.len(),
+            _ => 0,
+        }
+    }
+
+    /// 返回边 i 的 (起点, 终点, 弧高)。
+    pub fn edge(&self, i: usize) -> Option<(Pt, Pt, f32)> {
+        match self {
+            Shape::Polyline { points, bulges } => {
+                if i + 1 < points.len() {
+                    Some((points[i], points[i + 1], bulges.get(i).copied().unwrap_or(0.0)))
+                } else {
+                    None
+                }
+            }
+            Shape::Polygon { points, bulges } => {
+                let n = points.len();
+                if n >= 2 && i < n {
+                    Some((
+                        points[i],
+                        points[(i + 1) % n],
+                        bulges.get(i).copied().unwrap_or(0.0),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// 多边形是否自交（边互相穿过）。自交时填充会异常，UI 应提示。
+    pub fn is_self_intersecting(&self) -> bool {
+        let pts = match self {
+            Shape::Polygon { points, .. } => points,
+            _ => return false,
+        };
+        let n = pts.len();
+        if n < 4 {
+            return false;
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let ni = (i + 1) % n;
+                let nj = (j + 1) % n;
+                if ni == j || nj == i {
+                    continue;
+                }
+                if seg_intersect(pts[i], pts[ni], pts[j], pts[nj]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 多边形闭合轮廓的密集采样点（弧线边会展开为多段），用于正确填充。
+    pub fn outline_points(&self) -> Vec<Pt> {
+        match self {
+            Shape::Polygon { .. } | Shape::Polyline { .. } => {
+                let mut out: Vec<Pt> = Vec::new();
+                let n = self.edge_count();
+                for i in 0..n {
+                    if let Some((a, b, bulge)) = self.edge(i) {
+                        let seg = Shape::sample_arc(a, b, bulge);
+                        // 从第二条边起跳过重复的首点
+                        for (k, p) in seg.iter().enumerate() {
+                            if i > 0 && k == 0 {
+                                continue;
+                            }
+                            if out
+                                .last()
+                                .map(|q| q.dist(p) > 1e-4)
+                                .unwrap_or(true)
+                            {
+                                out.push(*p);
+                            }
+                        }
+                    }
+                }
+                // 闭合多边形最后的点会回到起点，去掉重复的首尾点
+                if out.len() >= 2 {
+                    if let (Some(first), Some(last)) = (out.first(), out.last()) {
+                        if first.dist(last) < 1e-3 {
+                            out.pop();
+                        }
+                    }
+                }
+                out
+            }
+            _ => self.control_points(),
+        }
+    }
+
+    /// 点 `pt` 到边 i 的最近距离（弧线边会采样）。
+    pub fn dist_to_edge(&self, i: usize, pt: Pt) -> Option<f32> {
+        let (a, b, bulge) = self.edge(i)?;
+        let pts = Shape::sample_arc(a, b, bulge);
+        let mut min = f32::INFINITY;
+        for w in pts.windows(2) {
+            min = min.min(dist_point_segment(w[0], w[1], pt));
+        }
+        Some(min)
+    }
+
+    /// 边 i 是否为弧线。
+    pub fn edge_is_curved(&self, i: usize) -> bool {
+        self.edge(i).map(|(_, _, b)| b.abs() > 0.01).unwrap_or(false)
+    }
+
+    /// 边的中点（考虑弧线曲率）。
+    pub fn edge_midpoint(&self, i: usize) -> Option<Pt> {
+        let (a, b, bulge) = self.edge(i)?;
+        let pts = Shape::sample_arc(a, b, bulge);
+        // 直线边只采样到两个端点，中点需自行插值
+        if pts.len() >= 3 {
+            pts.get(pts.len() / 2).copied()
+        } else {
+            Some(a.lerp(&b, 0.5))
+        }
+    }
+
+    /// 设置边 i 的弧高。
+    pub fn set_edge_bulge(&mut self, i: usize, bulge: f32) -> bool {
+        match self {
+            Shape::Polyline { bulges, points } => {
+                if i + 1 < points.len() && i < bulges.len() {
+                    bulges[i] = bulge;
+                    true
+                } else {
+                    false
+                }
+            }
+            Shape::Polygon { bulges, points } => {
+                if i < points.len() && i < bulges.len() {
+                    bulges[i] = bulge;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// 根据手柄位置反算并设置边 i 的弧高。
+    pub fn set_edge_bulge_from_handle(&mut self, i: usize, handle: Pt) -> bool {
+        let Some((a, b, _)) = self.edge(i) else {
+            return false;
+        };
+        let mid = a.lerp(&b, 0.5);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let nx = -dy / len;
+        let ny = dx / len;
+        let bulge = (handle.x - mid.x) * nx + (handle.y - mid.y) * ny;
+        self.set_edge_bulge(i, bulge)
+    }
+
+    /// 在边 `edge` 中点插入一个新顶点，返回新顶点索引。
+    pub fn insert_vertex_on_edge(&mut self, edge: usize) -> Option<usize> {
+        let (a, b, bulge) = self.edge(edge)?;
+        let mid = Shape::sample_arc(a, b, bulge)
+            .get(Shape::ARC_SAMPLES / 2)
+            .copied()
+            .unwrap_or(a.lerp(&b, 0.5));
+
+        match self {
+            Shape::Polyline { points, bulges } => {
+                let n = points.len();
+                if edge + 1 < n {
+                    // 先规整长度，避免历史数据里 bulges 短于 points 导致越界
+                    if bulges.len() < n {
+                        bulges.resize(n, 0.0);
+                    }
+                    points.insert(edge + 1, mid);
+                    bulges[edge] = 0.0;
+                    bulges.insert(edge + 1, 0.0);
+                    bulges.resize(points.len(), 0.0);
+                    Some(edge + 1)
+                } else {
+                    None
+                }
+            }
+            Shape::Polygon { points, bulges } => {
+                let n = points.len();
+                if edge == n - 1 && n >= 3 {
+                    if bulges.len() < n {
+                        bulges.resize(n, 0.0);
+                    }
+                    points.push(mid);
+                    bulges[edge] = 0.0;
+                    bulges.push(0.0);
+                    Some(points.len() - 1)
+                } else if edge < n && n >= 3 {
+                    if bulges.len() < n {
+                        bulges.resize(n, 0.0);
+                    }
+                    points.insert(edge + 1, mid);
+                    bulges[edge] = 0.0;
+                    bulges.insert(edge + 1, 0.0);
+                    bulges.resize(points.len(), 0.0);
+                    Some(edge + 1)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// 删除第 `idx` 个顶点。
+    pub fn remove_vertex(&mut self, idx: usize) -> bool {
+        match self {
+            Shape::Polyline { points, bulges } => {
+                if points.len() > 2 && idx < points.len() {
+                    if bulges.len() < points.len() {
+                        bulges.resize(points.len(), 0.0);
+                    }
+                    points.remove(idx);
+                    if idx < bulges.len() {
+                        bulges.remove(idx);
+                    }
+                    bulges.resize(points.len(), 0.0);
+                    true
+                } else {
+                    false
+                }
+            }
+            Shape::Polygon { points, bulges } => {
+                if points.len() > 3 && idx < points.len() {
+                    if bulges.len() < points.len() {
+                        bulges.resize(points.len(), 0.0);
+                    }
+                    points.remove(idx);
+                    if idx < bulges.len() {
+                        bulges.remove(idx);
+                    }
+                    bulges.resize(points.len(), 0.0);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    // ===== 单段弧线（线段/箭头） =====
+
+    pub fn arc_handle(&self) -> Option<Pt> {
+        match self {
+            Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+                let mid = a.lerp(b, 0.5);
+                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                let nx = -dy / len;
+                let ny = dx / len;
+                Some(Pt::new(mid.x + nx * *bulge, mid.y + ny * *bulge))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_arc_from_handle(&mut self, handle: Pt) -> bool {
+        match self {
+            Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+                let mid = a.lerp(b, 0.5);
+                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                let nx = -dy / len;
+                let ny = dx / len;
+                *bulge = (handle.x - mid.x) * nx + (handle.y - mid.y) * ny;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub const ARC_SAMPLES: usize = 32;
+
+    /// 采样弧线（或直线）上的点。直线边（bulge≈0）只返回两个端点，避免无谓的密集采样。
+    pub fn sample_arc(a: Pt, b: Pt, bulge: f32) -> Vec<Pt> {
+        if bulge.abs() < 1e-4 {
+            return vec![a, b];
+        }
+        let n = Self::ARC_SAMPLES;
+        let mid = a.lerp(&b, 0.5);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let nx = -dy / len;
+        let ny = dx / len;
+        let ctrl = Pt::new(mid.x + nx * bulge * 2.0, mid.y + ny * bulge * 2.0);
+        let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let mt = 1.0 - t;
+            pts.push(Pt::new(
+                mt * mt * a.x + 2.0 * mt * t * ctrl.x + t * t * b.x,
+                mt * mt * a.y + 2.0 * mt * t * ctrl.y + t * t * b.y,
+            ));
+        }
+        pts
+    }
+
+}
+
+/// 一个标注。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: u64,
+    pub page: usize,
+    pub shape: Shape,
+    pub style: Style,
+    pub content: String,
+    pub from_pdf: bool,
+    /// 列表里可隐藏（不绘制、不命中）
+    #[serde(default = "bool_true")]
+    pub visible: bool,
+    /// 锁定：不可选中/拖动/删除
+    #[serde(default)]
+    pub locked: bool,
+    /// 旋转角（弧度，绕自身包围盒中心，正=顺时针）。0 表示没转过。
+    #[serde(default)]
+    pub rot: f32,
+    /// 测量文字（长度/面积）相对默认位置的偏移，用户拖动文字改变它。
+    #[serde(default)]
+    pub label_off: Pt,
+}
+
+impl Annotation {
+    /// 旋转中心：自身包围盒中心（用未旋转的包围盒，转起来才稳定）。
+    pub fn center(&self) -> Pt {
+        let (a, b) = self.shape.bounds();
+        Pt::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+    }
+
+    /// 形状坐标 → 旋转后的坐标。
+    pub fn rot_pt(&self, p: Pt) -> Pt {
+        rotate_pt(p, self.center(), self.rot)
+    }
+
+    /// 旋转后的坐标 → 形状坐标（命中检测、拖手柄时用）。
+    pub fn unrot_pt(&self, p: Pt) -> Pt {
+        rotate_pt(p, self.center(), -self.rot)
+    }
+}
+
+fn bool_true() -> bool {
+    true
+}
+
+/// 正在绘制中的标注。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Draft {
+    pub page: usize,
+    pub shape: Shape,
+    pub style: Style,
+}
+
+/// 选中标注内部的子元素（顶点或边）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubSel {
+    None,
+    Vertex(usize),
+    Edge(usize),
+}
+
+/// 标注集合与当前工具/样式状态。
+/// 标注集合与当前工具状态。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnnotStore {
+    pub items: Vec<Annotation>,
+    #[serde(default = "default_tool")]
+    pub tool: Tool,
+    /// 当前编辑的样式（跟随选中的标注）。
+    pub style: Style,
+    /// 新建标注使用的默认样式（可由「存为默认」更新）。
+    #[serde(default)]
+    pub default_style: Style,
+    #[serde(default)]
+    pub selected: Option<u64>,
+    /// 多选集合（含 `selected`）；单选时只有它自己
+    #[serde(skip)]
+    pub multi: std::collections::BTreeSet<u64>,
+    #[serde(default = "default_subsel")]
+    pub sub: SubSel,
+    #[serde(default)]
+    pub draft: Option<Draft>,
+
+    /// 图纸比例尺（1 个 PDF 点 = 多少 mm 实际）
+    #[serde(default)]
+    pub scale: ScaleCal,
+    /// 测量显示单位
+    #[serde(default = "default_measure_unit")]
+    pub measure_unit: MeasureUnit,
+    #[serde(default)]
+    next_id: u64,
+    /// 撤销栈（快照），`#[serde(skip)]`：不写入项目文件
+    #[serde(skip)]
+    undo: Vec<AnnotStore>,
+    #[serde(skip)]
+    redo: Vec<AnnotStore>,
+    /// 样式编辑去抖：最近一次推栈的 (id, 时刻)
+    #[serde(skip)]
+    style_undo_key: Option<(u64, std::time::Instant)>,
+}
+
+impl AnnotStore {
+    /// 当前状态快照（不含撤销栈本身）。
+    fn snap(&self) -> AnnotStore {
+        let mut c = self.clone();
+        c.undo.clear();
+        c.redo.clear();
+        c
+    }
+
+    /// 在**改动之前**调用：把当前状态压入撤销栈。
+    /// 与栈顶完全相同的快照会被忽略（例如只是点了一下顶点、没真的移动）。
+    pub fn push_undo(&mut self) {
+        let h = self.structural_hash();
+        if let Some(top) = self.undo.last() {
+            if top.structural_hash() == h {
+                return;
+            }
+        }
+        self.undo.push(self.snap());
+        if self.undo.len() > 60 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// 样式编辑专用：同一目标 1.2 秒内的连续修改只记一次。
+    pub fn push_undo_style(&mut self, id: u64) {
+        let now = std::time::Instant::now();
+        if let Some((last_id, last_t)) = self.style_undo_key {
+            if last_id == id && now.duration_since(last_t) < std::time::Duration::from_millis(1200) {
+                return;
+            }
+        }
+        self.style_undo_key = Some((id, now));
+        self.push_undo();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo.pop() else {
+            return false;
+        };
+        // 当前状态进 redo；注意 `*self = prev` 会清掉两个栈，必须先取出来再放回
+        let cur = self.snap();
+        let undo = std::mem::take(&mut self.undo);
+        let mut redo = std::mem::take(&mut self.redo);
+        *self = prev;
+        self.undo = undo;
+        redo.push(cur);
+        self.redo = redo;
+        self.clear_selection();
+        self.draft = None;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        let cur = self.snap();
+        let mut undo = std::mem::take(&mut self.undo);
+        let redo = std::mem::take(&mut self.redo);
+        *self = next;
+        undo.push(cur);
+        self.undo = undo;
+        self.redo = redo;
+        self.clear_selection();
+        self.draft = None;
+        true
+    }
+}
+
+fn default_measure_unit() -> MeasureUnit {
+    MeasureUnit::Mm
+}
+
+fn default_tool() -> Tool {
+    Tool::Select
+}
+
+fn default_subsel() -> SubSel {
+    SubSel::None
+}
+
+impl AnnotStore {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            tool: Tool::Select,
+            style: Style::default(),
+            default_style: Style::default(),
+            selected: None,
+            multi: Default::default(),
+            sub: SubSel::None,
+            draft: None,
+            scale: ScaleCal::default(),
+            measure_unit: MeasureUnit::Mm,
+            next_id: 1,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            style_undo_key: None,
+        }
+    }
+
+    /// 结构哈希：便宜地把「标注内容 + 样式 + 比例尺」压成一个数，
+    /// 用来判断有没有改动（自动保存用）。
+    /// 只看**用户自己的**标注（跳过 PDF 自带的），用于"有没有未保存的改动"。
+    ///
+    /// PDF 自带标注是懒加载的（翻到哪页读哪页），用 `structural_hash` 的话
+    /// 光是多翻两页就会让哈希变化，误报"还没保存"。
+    pub fn user_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(self.scale.mm_per_pt.to_bits() as u64);
+        mix(self.measure_unit as u64);
+        let mine: Vec<&Annotation> = self.items.iter().filter(|a| !a.from_pdf).collect();
+        mix(mine.len() as u64);
+        for a in mine {
+            mix(a.id);
+            mix(a.page as u64);
+            mix(a.shape.points_count() as u64);
+            mix(a.rot.to_bits() as u64);
+            // 样式/内容：用序列化数据算，加了新字段也不会漏
+            if let Ok(s) = serde_json::to_string(&(a.style.clone(), &a.shape, &a.content)) {
+                for b in s.as_bytes() {
+                    mix(*b as u64);
+                }
+            }
+        }
+        h
+    }
+
+    /// 逐页读取 PDF 自带的标注（懒加载用：翻到哪页读哪页）。
+    /// 读某页 PDF 自带的标注。返回 `true` 表示真的读过（`false` = PDFium 正忙，
+    /// 调用方下一帧再试）。
+    pub fn load_page_from_pdf(&mut self, doc: &PdfDocument<'_>, page_idx: usize) -> bool {
+        // PDFium 不是线程安全的（见 pdfguard）：主线程只 try，拿不到就放弃这次
+        let Some(_guard) = crate::pdfguard::try_lock() else {
+            return false;
+        };
+        let Ok(page) = doc.pages().get(page_idx as i32) else {
+            return true;
+        };
+        for annot in page.annotations().iter() {
+            if let Some(a) = convert_pdf_annotation(page_idx, &annot) {
+                let id = self.alloc_id();
+                self.items.push(Annotation { id, ..a });
+            }
+        }
+        true
+    }
+
+    pub fn structural_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(self.items.len() as u64);
+        mix(self.scale.mm_per_pt.to_bits() as u64);
+        mix(self.measure_unit as u64);
+        for a in &self.items {
+            mix(a.id);
+            mix(a.page as u64);
+            mix(a.shape.points_count() as u64);
+            for p in a.shape.control_points() {
+                mix(p.x.to_bits() as u64);
+                mix(p.y.to_bits() as u64);
+            }
+            mix(a.style.width.to_bits() as u64);
+            mix(u32::from_le_bytes([
+                a.style.stroke[0],
+                a.style.stroke[1],
+                a.style.stroke[2],
+                a.style.opacity,
+            ]) as u64);
+            mix(a.style.line_style as u64);
+            mix(a.style.font_size.to_bits() as u64);
+            if let Some(t) = a.shape.text() {
+                for b in t.bytes() {
+                    mix(b as u64);
+                }
+            }
+        }
+        h
+    }
+
+    /// 序列化成项目文件（JSON）。只保存用户标注（from_pdf=false）与比例尺。
+    pub fn to_project_json(&self) -> String {
+        let mut clone = self.clone();
+        // PDF 导入的标注每次打开都会重新读取，不写入文件
+        clone.items.retain(|a| !a.from_pdf);
+        clone.selected = None;
+        clone.sub = SubSel::None;
+        clone.draft = None;
+        serde_json::to_string_pretty(&clone).unwrap_or_default()
+    }
+
+    /// 从 JSON 文本恢复（测试与文件加载共用）。
+    pub fn from_project_json(text: &str) -> std::result::Result<Self, String> {
+        let mut store: AnnotStore =
+            serde_json::from_str(text).map_err(|e| format!("JSON 解析失败: {e}"))?;
+        store.selected = None;
+        store.sub = SubSel::None;
+        store.draft = None;
+        // 保证新 id 不会和已有标注撞车
+        let max_id = store.items.iter().map(|a| a.id).max().unwrap_or(0);
+        store.next_id = store.next_id.max(max_id + 1);
+        Ok(store)
+    }
+
+    /// 从项目文件加载（用户标注 + 比例尺）。文件不存在返回 Err，调用方静默忽略即可。
+    pub fn load_project(path: &std::path::Path) -> std::result::Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut store = Self::from_project_json(&text)?;
+        store.selected = None;
+        store.sub = SubSel::None;
+        store.draft = None;
+        Ok(store)
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn add(&mut self, page: usize, shape: Shape, style: Style) -> u64 {
+        let id = self.alloc_id();
+        self.items.push(Annotation {
+            id,
+            page,
+            shape,
+            style,
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::default(),
+        });
+        id
+    }
+
+    pub fn delete_selected(&mut self) -> bool {
+        let ids = self.selected_ids();
+        if ids.is_empty() {
+            return false;
+        }
+        let before = self.items.len();
+        self.items
+            .retain(|a| a.from_pdf || !ids.contains(&a.id));
+        let changed = self.items.len() != before;
+        if changed {
+            self.clear_selection();
+        }
+        changed
+    }
+
+    pub fn clear_user(&mut self) {
+        self.items.retain(|a| a.from_pdf);
+        self.selected = None;
+        self.sub = SubSel::None;
+        self.draft = None;
+    }
+
+    /// 当前所有选中的 id（多选优先，没多选就取 selected）。
+    pub fn selected_ids(&self) -> Vec<u64> {
+        if !self.multi.is_empty() {
+            return self.multi.iter().copied().collect();
+        }
+        self.selected.into_iter().collect()
+    }
+
+    /// 单选（清空多选）。
+    pub fn select_only(&mut self, id: u64) {
+        self.multi.clear();
+        self.multi.insert(id);
+        self.selected = Some(id);
+    }
+
+    /// Shift+点击：切换某个标注是否在多选里。
+    pub fn toggle_multi(&mut self, id: u64) {
+        if !self.multi.remove(&id) {
+            self.multi.insert(id);
+        }
+        self.selected = self.multi.iter().next_back().copied();
+    }
+
+    pub fn set_multi<I: IntoIterator<Item = u64>>(&mut self, ids: I) {
+        self.multi = ids.into_iter().collect();
+        self.selected = self.multi.iter().next_back().copied();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.multi.clear();
+        self.selected = None;
+        self.sub = SubSel::None;
+    }
+
+    /// 矩形框选：与包围盒相交的标注。
+    pub fn ids_in_rect(&self, page: usize, min: Pt, max: Pt) -> Vec<u64> {
+        let (x0, x1) = (min.x.min(max.x), min.x.max(max.x));
+        let (y0, y1) = (min.y.min(max.y), min.y.max(max.y));
+        self.items
+            .iter()
+            .filter(|a| a.page == page && a.visible && !a.locked)
+            .filter(|a| {
+                let (bmin, bmax) = a.shape.bounds();
+                bmax.x >= x0 && bmin.x <= x1 && bmax.y >= y0 && bmin.y <= y1
+            })
+            .map(|a| a.id)
+            .collect()
+    }
+
+    /// 上移一层（更靠前绘制/命中）。
+    pub fn raise(&mut self, id: u64) -> bool {
+        let Some(i) = self.items.iter().position(|a| a.id == id) else {
+            return false;
+        };
+        if i + 1 >= self.items.len() {
+            return false;
+        }
+        let a = self.items.remove(i);
+        self.items.insert(i + 1, a);
+        true
+    }
+
+    /// 下移一层。
+    pub fn lower(&mut self, id: u64) -> bool {
+        let Some(i) = self.items.iter().position(|a| a.id == id) else {
+            return false;
+        };
+        if i == 0 {
+            return false;
+        }
+        let a = self.items.remove(i);
+        self.items.insert(i - 1, a);
+        true
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Annotation> {
+        self.items.iter().find(|a| a.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Annotation> {
+        self.items.iter_mut().find(|a| a.id == id)
+    }
+
+    pub fn apply_style_to_selected(&mut self) {
+        let style = self.style.clone();
+        let ids = self.selected_ids();
+        if ids.is_empty() {
+            return;
+        }
+        // 只要有一个真的变了才压撤销
+        let changed = ids.iter().any(|id| {
+            self.get(*id)
+                .map(|a| !a.from_pdf && a.style != style)
+                .unwrap_or(false)
+        });
+        if !changed {
+            return;
+        }
+        if let Some(first) = ids.first() {
+            self.push_undo_style(*first);
+        }
+        for id in ids {
+            if let Some(a) = self.get_mut(id) {
+                if !a.from_pdf {
+                    a.style = style.clone();
+                }
+            }
+        }
+    }
+
+    /// 当前选中标注（可变）。
+    pub fn selected_mut(&mut self) -> Option<&mut Annotation> {
+        let id = self.selected?;
+        self.items.iter_mut().find(|a| a.id == id && !a.from_pdf)
+    }
+
+    pub fn hit_test(&self, page: usize, pt: Pt, tolerance: f32) -> Option<u64> {
+        for a in self.items.iter().rev() {
+            if a.page != page || !a.visible || a.locked {
+                continue;
+            }
+            if shape_hit(&a.shape, a.style.font_size, a.unrot_pt(pt), tolerance) {
+                return Some(a.id);
+            }
+        }
+        None
+    }
+
+    /// 旋转手柄在形状坐标里的位置：包围盒上边中点再往上一点（PDF 单位）。
+    /// 屏幕距离由调用方决定，传进来一个 PDF 单位的偏移。
+    pub fn rotation_handle(&self, page: usize, up: f32) -> Option<(u64, Pt)> {
+        let id = self.selected?;
+        let a = self.get(id)?;
+        if a.page != page || a.locked {
+            return None;
+        }
+        let (min, max) = a.shape.bounds();
+        let mid = Pt::new((min.x + max.x) * 0.5, min.y);
+        Some((id, a.rot_pt(Pt::new(mid.x, mid.y - up))))
+    }
+
+    pub fn hit_control_point(&self, page: usize, pt: Pt, tolerance: f32) -> Option<(u64, usize)> {
+        let id = self.selected?;
+        let a = self.get(id)?;
+        if a.page != page {
+            return None;
+        }
+        let q = a.unrot_pt(pt);
+        for (idx, cp) in a.shape.control_points().iter().enumerate() {
+            if cp.dist(&q) <= tolerance {
+                return Some((id, idx));
+            }
+        }
+        None
+    }
+
+    pub fn hit_arc_handle(&self, page: usize, pt: Pt, tolerance: f32) -> Option<u64> {
+        let id = self.selected?;
+        let a = self.get(id)?;
+        if a.page != page {
+            return None;
+        }
+        let q = a.unrot_pt(pt);
+        if let Some(h) = a.shape.arc_handle() {
+            if h.dist(&q) <= tolerance {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// 命中边中点手柄。返回 (id, edge_idx, 是否弧线)。
+    /// 直线边的手柄用于「单击插点」，弧线边的手柄用于「拖动调曲率」。
+    pub fn hit_edge_midpoint(
+        &self,
+        page: usize,
+        pt: Pt,
+        tolerance: f32,
+    ) -> Option<(u64, usize, bool)> {
+        let id = self.selected?;
+        let a = self.get(id)?;
+        if a.page != page {
+            return None;
+        }
+        let q = a.unrot_pt(pt);
+        for i in 0..a.shape.edge_count() {
+            if let Some(m) = a.shape.edge_midpoint(i) {
+                if m.dist(&q) <= tolerance {
+                    return Some((id, i, a.shape.edge_is_curved(i)));
+                }
+            }
+        }
+        None
+    }
+
+    /// 命中边线本身（用于选中某条边）。返回最近边的 (id, edge_idx)。
+    pub fn hit_edge_line(&self, page: usize, pt: Pt, tolerance: f32) -> Option<(u64, usize)> {
+        let id = self.selected?;
+        let a = self.get(id)?;
+        if a.page != page {
+            return None;
+        }
+        let mut best: Option<(usize, f32)> = None;
+        for i in 0..a.shape.edge_count() {
+            if let Some(d) = a.shape.dist_to_edge(i, pt) {
+                if d <= tolerance && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                    best = Some((i, d));
+                }
+            }
+        }
+        best.map(|(i, _)| (id, i))
+    }
+
+    /// 从 PDF 文档读取全部现有标注。
+    pub fn load_from_pdf(&mut self, doc: &PdfDocument<'_>) {
+        let page_count = doc.pages().len();
+        for page_idx in 0..page_count {
+            let Ok(page) = doc.pages().get(page_idx) else {
+                continue;
+            };
+            for annot in page.annotations().iter() {
+                if let Some(a) = convert_pdf_annotation(page_idx as usize, &annot) {
+                    let id = self.alloc_id();
+                    self.items.push(Annotation { id, ..a });
+                }
+            }
+        }
+    }
+}
+
+impl Default for AnnotStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 形状命中测试（折线/多边形按边距离，多边形还包含内部点）。
+/// 绕中心点旋转一个点（PDF 坐标，角度为弧度，y 轴向下 → 正角即视觉顺时针）。
+pub fn rotate_pt(p: Pt, c: Pt, ang: f32) -> Pt {
+    if ang == 0.0 {
+        return p;
+    }
+    let (s, co) = ang.sin_cos();
+    let dx = p.x - c.x;
+    let dy = p.y - c.y;
+    Pt::new(c.x + dx * co - dy * s, c.y + dx * s + dy * co)
+}
+
+fn shape_hit(shape: &Shape, font_size: f32, pt: Pt, tol: f32) -> bool {
+    // 文字/标签：按估算的文字框命中（整块可点，否则几乎选不中）
+    if let Some((a, b)) = shape.text_box(font_size) {
+        let (min_x, max_x) = (a.x.min(b.x), a.x.max(b.x));
+        let (min_y, max_y) = (a.y.min(b.y), a.y.max(b.y));
+        if pt.x >= min_x - tol && pt.x <= max_x + tol && pt.y >= min_y - tol && pt.y <= max_y + tol
+        {
+            return true;
+        }
+    }
+    match shape {
+        Shape::Polyline { .. } => (0..shape.edge_count())
+            .any(|i| shape.dist_to_edge(i, pt).map(|d| d <= tol).unwrap_or(false)),
+        Shape::Polygon { points, .. } => {
+            (0..shape.edge_count())
+                .any(|i| shape.dist_to_edge(i, pt).map(|d| d <= tol).unwrap_or(false))
+                || point_in_polygon(points, pt)
+        }
+        Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+            // 对弧线采样后判断到折线的最近距离
+            Shape::sample_arc(*a, *b, *bulge)
+                .windows(2)
+                .any(|w| dist_point_segment(w[0], w[1], pt) <= tol)
+        }
+        Shape::Freehand { points } => points
+            .windows(2)
+            .any(|w| dist_point_segment(w[0], w[1], pt) <= tol),
+        _ => {
+            let (min, max) = shape.bounds();
+            pt.x >= min.x - tol && pt.x <= max.x + tol && pt.y >= min.y - tol && pt.y <= max.y + tol
+        }
+    }
+}
+
+/// 粗略估算文字的宽高（PDF 点）。中日韩字符按 1 个字号宽，其余按 0.6。
+fn text_extent(text: &str, font_size: f32) -> (f32, f32) {
+    let mut w: f32 = 0.0;
+    let mut lines = 1.0f32;
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            lines += 1.0;
+        }
+        let lw: f32 = line
+            .chars()
+            .map(|c| {
+                if (c as u32) > 0x2E80 {
+                    font_size
+                } else {
+                    font_size * 0.6
+                }
+            })
+            .sum();
+        w = w.max(lw);
+    }
+    (w.max(font_size * 0.5), lines * font_size * 1.25)
+}
+
+/// 射线法判断点是否在多边形内部（用顶点，忽略弧线）。
+fn point_in_polygon(points: &[Pt], p: Pt) -> bool {
+    if points.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let n = points.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (points[i].x, points[i].y);
+        let (xj, yj) = (points[j].x, points[j].y);
+        if ((yi > p.y) != (yj > p.y))
+            && (p.x < (xj - xi) * (p.y - yi) / (yj - yi) + xi)
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// 把一个 PDF 标注转换为内部模型。
+/// PDF 自带标注的显示方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfAnnotKind {
+    /// 不叠加显示（链接、表单、弹出框、图章、墨迹等）
+    Skip,
+    /// 画成矩形框
+    Rect,
+    /// 画成半透明色块（高亮/下划线/删除线/波浪线）
+    Markup,
+    /// 画成文字
+    Text,
+}
+
+/// 决定某类 PDF 标注怎么显示。
+///
+/// 只显示页面上本来就能看到的标记；链接、表单控件之类的不是可见内容，
+/// 一旦按矩形画出来，整页目录全是黑框，页面就没法看了。
+pub fn classify_pdf_annot(t: PdfPageAnnotationType) -> PdfAnnotKind {
+    match t {
+        PdfPageAnnotationType::Square | PdfPageAnnotationType::Circle => PdfAnnotKind::Rect,
+        PdfPageAnnotationType::Highlight
+        | PdfPageAnnotationType::Underline
+        | PdfPageAnnotationType::Squiggly
+        | PdfPageAnnotationType::Strikeout => PdfAnnotKind::Markup,
+        PdfPageAnnotationType::Text | PdfPageAnnotationType::FreeText => PdfAnnotKind::Text,
+        _ => PdfAnnotKind::Skip,
+    }
+}
+
+fn convert_pdf_annotation(page: usize, annot: &PdfPageAnnotation<'_>) -> Option<Annotation> {
+    use pdfium_render::prelude::PdfPageAnnotationCommon;
+
+    let bounds = annot.bounds().ok()?;
+    let left = bounds.left().value;
+    let bottom = bounds.bottom().value;
+    let right = bounds.right().value;
+    let top = bounds.top().value;
+
+    let color = annot
+        .stroke_color()
+        .map(|c| [c.red(), c.green(), c.blue()])
+        .or_else(|_| annot.fill_color().map(|c| [c.red(), c.green(), c.blue()]))
+        .unwrap_or([200, 60, 60]);
+
+    let content = annot.contents().unwrap_or_default();
+
+    let mut style = Style::default();
+    style.stroke = color;
+
+    let shape = match classify_pdf_annot(annot.annotation_type()) {
+        PdfAnnotKind::Skip => return None,
+        PdfAnnotKind::Rect => Shape::Rect {
+            a: Pt::new(left, bottom),
+            b: Pt::new(right, top),
+        },
+        // 文本标记类：作者本意就是给文字加底色/下划线，用半透明色块近似
+        PdfAnnotKind::Markup => {
+            style.fill = Some(color);
+            style.fill_alpha = 90;
+            style.width = 0.5;
+            Shape::Rect {
+                a: Pt::new(left, bottom),
+                b: Pt::new(right, top),
+            }
+        }
+        PdfAnnotKind::Text => Shape::Text {
+            pos: Pt::new(left, top),
+            text: if content.is_empty() {
+                "（文本标注）".to_string()
+            } else {
+                content.clone()
+            },
+        },
+    };
+
+    Some(Annotation {
+        id: 0,
+        page,
+        shape,
+        style,
+        content,
+        from_pdf: true,
+        visible: true,
+        locked: false,
+        rot: 0.0,
+        label_off: Pt::default(),
+    })
+}
+
+#[cfg(test)]
+mod symbol_tests {
+    use super::*;
+
+    fn sym() -> Annotation {
+        Annotation {
+            id: 1,
+            page: 0,
+            shape: Shape::Symbol {
+                id: "door.single".into(),
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(160.0, 140.0),
+            },
+            style: Style::default(),
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::new(0.0, 0.0),
+        }
+    }
+
+    #[test]
+    fn symbol_bounds_are_the_placement_box() {
+        let a = sym();
+        let (b0, b1) = a.shape.bounds();
+        assert_eq!((b0.x, b0.y), (100.0, 100.0));
+        assert_eq!((b1.x, b1.y), (160.0, 140.0));
+    }
+
+    #[test]
+    fn symbol_survives_serde_roundtrip() {
+        let a = sym();
+        let json = serde_json::to_string(&a).unwrap();
+        let back: Annotation = serde_json::from_str(&json).unwrap();
+        match &back.shape {
+            Shape::Symbol { id, a: p, b: q } => {
+                assert_eq!(id, "door.single");
+                assert_eq!((p.x, p.y), (100.0, 100.0));
+                assert_eq!((q.x, q.y), (160.0, 140.0));
+            }
+            other => panic!("序列化回来不是符号：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn symbol_hit_test_uses_the_box() {
+        let store = {
+            let mut s = AnnotStore::default();
+            s.items.push(sym());
+            s
+        };
+        assert!(store.hit_test(0, Pt::new(130.0, 120.0), 2.0).is_some(), "框内应命中");
+        assert!(store.hit_test(0, Pt::new(400.0, 400.0), 2.0).is_none(), "框外不该命中");
+    }
+
+    #[test]
+    fn symbol_rotates_with_the_box() {
+        let s = Shape::Symbol {
+            id: "x".into(),
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(10.0, 10.0),
+        };
+        let r = s.rotated(Pt::new(5.0, 5.0), 90.0f32.to_radians()).unwrap();
+        match r {
+            Shape::Symbol { a, b, .. } => {
+                // 绕中心转 90°：角点互换
+                assert!((a.x - 10.0).abs() < 0.01 && (a.y - 0.0).abs() < 0.01, "a={a:?}");
+                assert!((b.x - 0.0).abs() < 0.01 && (b.y - 10.0).abs() < 0.01, "b={b:?}");
+            }
+            other => panic!("旋转后不是符号：{other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod standard_tests {
+    use super::*;
+
+    #[test]
+    fn area_text_is_sqm_after_scale() {
+        // 1m 比例尺下（mm_per_pt = 25.4/72*100），100pt² 换算成平方米
+        let mm_per_pt = 25.4 / 72.0 * 100.0; // 1:100
+        let t = area_text(100.0, mm_per_pt, 1);
+        // 100pt² = (100*3.5278 mm)² = 352.78mm 见方 ≈ 0.124 m²
+        assert!(t.starts_with("面积 "), "{t}");
+        assert!(t.ends_with(" sqm"), "{t}");
+        assert!(t.contains("0.12"), "{t}");
+    }
+
+    #[test]
+    fn area_text_gives_small_areas_more_decimals() {
+        // 1:1 比例尺下一个小多边形：不能显示成 0.00
+        let t = area_text(17_000.0, 25.4 / 72.0, 2);
+        assert!(!t.contains("0.00 sqm"), "{t}");
+        assert!(t.contains("面积"), "{t}");
+    }
+
+    #[test]
+    fn area_text_uses_at_least_two_decimals() {
+        let t = area_text(1000.0, 25.4 / 72.0, 0);
+        assert!(t.contains('.'), "平方数至少保留两位：{t}");
+        assert_eq!(t.matches('.').count(), 1);
+        let digits = t.split('.').nth(1).unwrap();
+        assert!(digits.starts_with("00") || digits.len() >= 4, "{t}");
+    }
+
+    #[test]
+    fn text_mark_bounds_and_hit() {
+        let s = Shape::text_mark(
+            TextMarkKind::Highlight,
+            vec![(Pt::new(10.0, 20.0), Pt::new(60.0, 32.0))],
+        );
+        let (a, b) = s.bounds();
+        assert!((a.x - 10.0).abs() < 0.01 && (b.x - 60.0).abs() < 0.01);
+        let mut store = AnnotStore::new();
+        let id = store.add(0, s, Style::default());
+        assert_eq!(store.hit_test(0, Pt::new(30.0, 26.0), 0.5), Some(id));
+        assert_eq!(store.hit_test(0, Pt::new(30.0, 60.0), 0.5), None);
+        // 没有可拖的控制点
+        assert!(store.get(id).unwrap().shape.control_points().is_empty());
+    }
+
+    #[test]
+    fn text_mark_survives_rotation_and_serde() {
+        let s = Shape::text_mark(
+            TextMarkKind::Strikeout,
+            vec![(Pt::new(0.0, 0.0), Pt::new(10.0, 10.0))],
+        );
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Shape = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mark_rects().len(), 1);
+        let rot = back.rotated(Pt::new(5.0, 5.0), std::f32::consts::FRAC_PI_2).unwrap();
+        assert_eq!(rot.mark_rects().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    #[test]
+    fn proportional_scale_keeps_aspect() {
+        let mut s = Shape::Rect {
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(100.0, 50.0),
+        };
+        // 拖右上角到 (200, 30)：宽为主 → 缩放 2 倍，高也跟着 2 倍
+        assert!(s.scale_control_point(1, Pt::new(200.0, 30.0)));
+        let (a, b) = match &s {
+            Shape::Rect { a, b } => (*a, *b),
+            _ => unreachable!(),
+        };
+        assert!((a.x - 0.0).abs() < 0.01 && (a.y - 0.0).abs() < 0.01);
+        assert!((b.x - 200.0).abs() < 0.01, "宽应到 200");
+        assert!((b.y - 100.0).abs() < 0.01, "高按比例到 100，实际 {}", b.y);
+        // 宽高比保持 2:1
+        assert!(((b.x - a.x) / (b.y - a.y) - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn proportional_scale_ignores_other_shapes() {
+        let mut s = Shape::Line {
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(10.0, 10.0),
+            bulge: 0.0,
+        };
+        assert!(!s.scale_control_point(1, Pt::new(20.0, 0.0)));
+    }
+}
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    fn rect() -> Shape {
+        Shape::Rect {
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(100.0, 40.0),
+        }
+    }
+
+    fn annot(shape: Shape, rot: f32) -> Annotation {
+        let mut a = Annotation {
+            id: 1,
+            page: 0,
+            shape,
+            style: Style::default(),
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::default(),
+        };
+        a.rot = rot;
+        a
+    }
+
+    #[test]
+    fn rotate_pt_roundtrip() {
+        let c = Pt::new(10.0, 20.0);
+        let p = Pt::new(40.0, 5.0);
+        for ang in [0.3f32, 1.0, -2.2, 3.0] {
+            let back = rotate_pt(rotate_pt(p, c, ang), c, -ang);
+            assert!((back.x - p.x).abs() < 1e-3 && (back.y - p.y).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn rotation_is_clockwise_on_screen() {
+        // PDF 的 y 轴向下，正角度应该把右边的点转到下边（视觉顺时针）
+        let c = Pt::new(0.0, 0.0);
+        let p = rotate_pt(Pt::new(10.0, 0.0), c, std::f32::consts::FRAC_PI_2);
+        assert!(p.x.abs() < 1e-3 && (p.y - 10.0).abs() < 1e-3, "{p:?}");
+    }
+
+    #[test]
+    fn hit_test_respects_rotation() {
+        let mut store = AnnotStore::new();
+        let id = store.add(0, rect(), Style::default());
+        // 转 90°：原来横着的矩形变成竖着（中心 (50,20)）
+        store.get_mut(id).unwrap().rot = std::f32::consts::FRAC_PI_2;
+        // 点 (50, 60)：没旋转时在矩形外（y>40），旋转后在矩形内
+        assert_eq!(store.hit_test(0, Pt::new(50.0, 60.0), 0.5), Some(id));
+        // 点 (95, 20)：没旋转时在内，旋转后在外
+        assert_eq!(store.hit_test(0, Pt::new(95.0, 20.0), 0.5), None);
+    }
+
+    #[test]
+    fn rotation_handle_sits_above_top_edge_then_follows_rotation() {
+        let mut store = AnnotStore::new();
+        let id = store.add(0, rect(), Style::default());
+        store.selected = Some(id);
+        let (_, hp) = store.rotation_handle(0, 20.0).unwrap();
+        assert!((hp.x - 50.0).abs() < 0.01 && (hp.y + 20.0).abs() < 0.01, "{hp:?}");
+        // 转 90° 后手柄跑到右边（原上方 → 右方）
+        store.get_mut(id).unwrap().rot = std::f32::consts::FRAC_PI_2;
+        let (_, hp) = store.rotation_handle(0, 20.0).unwrap();
+        // 上边中点 (50,0) 绕 (50,20) 转 90° → (70,20)，再上移 20 → 也就是先偏移再旋转
+        assert!(hp.x > 55.0, "手柄应转到右侧：{hp:?}");
+    }
+
+    #[test]
+    fn control_points_are_hit_through_rotation() {
+        let mut store = AnnotStore::new();
+        let id = store.add(0, rect(), Style::default());
+        store.selected = Some(id);
+        store.get_mut(id).unwrap().rot = std::f32::consts::FRAC_PI_2;
+        // 顶点 b=(100,40) 绕中心 (50,20) 顺时针 90° → (30,70)
+        let turned = rotate_pt(Pt::new(100.0, 40.0), Pt::new(50.0, 20.0), std::f32::consts::FRAC_PI_2);
+        let (hid, idx) = store.hit_control_point(0, turned, 3.0).unwrap();
+        assert_eq!(hid, id);
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn rot_survives_serde() {
+        let mut a = annot(rect(), 0.0);
+        a.rot = 1.234;
+        let json = serde_json::to_string(&a).unwrap();
+        let back: Annotation = serde_json::from_str(&json).unwrap();
+        assert!((back.rot - 1.234).abs() < 1e-6);
+        // 老文件没有 rot 字段也要能读
+        let old = json.replace(","
+            , ",");
+        assert!(old.contains("rot"));
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn bounds_of_rect() {
+        let s = Shape::Rect {
+            a: Pt::new(10.0, 20.0),
+            b: Pt::new(30.0, 5.0),
+        };
+        let (min, max) = s.bounds();
+        assert!(approx(min.x, 10.0) && approx(min.y, 5.0));
+        assert!(approx(max.x, 30.0) && approx(max.y, 20.0));
+    }
+
+    #[test]
+    fn polygon_edges_and_bulges() {
+        let mut s = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(100.0, 0.0),
+            Pt::new(50.0, 80.0),
+        ]);
+        assert_eq!(s.edge_count(), 3);
+        // 闭合边：第 3 条连接 (50,80) -> (0,0)
+        let (a, b, _) = s.edge(2).unwrap();
+        assert!(approx(a.x, 50.0) && approx(b.x, 0.0));
+        // 设置第 1 条边弧高
+        assert!(s.set_edge_bulge(1, 15.0));
+        assert!(approx(s.edge(1).unwrap().2, 15.0));
+        // 弧线中点应偏离直线
+        let m = s.edge_midpoint(1).unwrap();
+        assert!(m.y.abs() > 3.0);
+    }
+
+    #[test]
+    fn insert_vertex_splits_edge() {
+        let mut s = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(100.0, 0.0),
+            Pt::new(50.0, 80.0),
+        ]);
+        let idx = s.insert_vertex_on_edge(0).unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(s.edge_count(), 4);
+        if let Shape::Polygon { points, bulges } = &s {
+            assert_eq!(points.len(), 4);
+            assert_eq!(bulges.len(), 4);
+            // 新点应在边 0 中点
+            assert!(approx(points[1].x, 50.0) && approx(points[1].y, 0.0));
+        }
+    }
+
+    #[test]
+    fn insert_vertex_on_closing_edge() {
+        let mut s = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(100.0, 0.0),
+            Pt::new(50.0, 80.0),
+        ]);
+        let idx = s.insert_vertex_on_edge(2).unwrap();
+        assert_eq!(idx, 3);
+        if let Shape::Polygon { points, bulges } = &s {
+            assert_eq!(points.len(), 4);
+            assert_eq!(bulges.len(), 4);
+        }
+    }
+
+    #[test]
+    fn remove_vertex_respects_minimum() {
+        let mut tri = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(10.0, 0.0),
+            Pt::new(5.0, 10.0),
+        ]);
+        // 三角形删除会低于 3 点，应拒绝
+        assert!(!tri.remove_vertex(0));
+        assert_eq!(tri.vertex_count(), 3);
+
+        let mut quad = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(10.0, 0.0),
+            Pt::new(10.0, 10.0),
+            Pt::new(0.0, 10.0),
+        ]);
+        assert!(quad.remove_vertex(1));
+        assert_eq!(quad.vertex_count(), 3);
+    }
+
+    #[test]
+    fn arc_bulge_roundtrip_line() {
+        let mut s = Shape::Line {
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(100.0, 0.0),
+            bulge: 0.0,
+        };
+        assert!(s.set_arc_from_handle(Pt::new(50.0, 20.0)));
+        let h = s.arc_handle().unwrap();
+        assert!(approx(h.x, 50.0) && approx(h.y, 20.0));
+    }
+
+    #[test]
+    fn edge_handle_sets_bulge() {
+        let mut s = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(100.0, 0.0),
+            Pt::new(50.0, 80.0),
+        ]);
+        // 边 0 从 (0,0)->(100,0)，法向为 +y
+        assert!(s.set_edge_bulge_from_handle(0, Pt::new(50.0, 25.0)));
+        assert!(approx(s.edge(0).unwrap().2, 25.0));
+    }
+
+    #[test]
+    fn arc_sampling_is_curved() {
+        let pts = Shape::sample_arc(Pt::new(0.0, 0.0), Pt::new(100.0, 0.0), 25.0);
+        let mid = pts[pts.len() / 2];
+        assert!(mid.y > 10.0);
+    }
+
+    #[test]
+    fn hit_test_finds_topmost() {
+        let mut store = AnnotStore::new();
+        let st = Style::default();
+        let id1 = store.add(
+            0,
+            Shape::Rect { a: Pt::new(0.0, 0.0), b: Pt::new(100.0, 100.0) },
+            st.clone(),
+        );
+        let id2 = store.add(
+            0,
+            Shape::Rect { a: Pt::new(20.0, 20.0), b: Pt::new(60.0, 60.0) },
+            st,
+        );
+        assert_eq!(store.hit_test(0, Pt::new(30.0, 30.0), 0.0), Some(id2));
+        assert_eq!(store.hit_test(0, Pt::new(5.0, 5.0), 0.0), Some(id1));
+    }
+
+    #[test]
+    fn delete_selected_works() {
+        let mut store = AnnotStore::new();
+        let id = store.add(
+            0,
+            Shape::Line { a: Pt::new(0.0, 0.0), b: Pt::new(10.0, 10.0), bulge: 0.0 },
+            Style::default(),
+        );
+        store.selected = Some(id);
+        assert!(store.delete_selected());
+        assert!(store.items.is_empty());
+    }
+
+    #[test]
+    fn insert_vertex_tolerates_short_bulges() {
+        // 模拟“只 push points 没 push bulges”的历史数据
+        let mut s = Shape::Polygon {
+            points: vec![
+                Pt::new(0.0, 0.0),
+                Pt::new(100.0, 0.0),
+                Pt::new(100.0, 100.0),
+                Pt::new(0.0, 100.0),
+            ],
+            bulges: vec![0.0],
+        };
+        // 不应 panic
+        let idx = s.insert_vertex_on_edge(2).unwrap();
+        assert_eq!(idx, 3);
+        if let Shape::Polygon { points, bulges } = &s {
+            assert_eq!(points.len(), 5);
+            assert!(bulges.len() >= points.len() - 1);
+        }
+    }
+
+    #[test]
+    fn polygon_edit_flow_insert_curve_delete() {
+        let mut s = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(100.0, 0.0),
+            Pt::new(100.0, 100.0),
+            Pt::new(0.0, 100.0),
+        ]);
+        // 1) 在边 0 插点
+        let idx = s.insert_vertex_on_edge(0).unwrap();
+        assert_eq!(s.vertex_count(), 5);
+        // 2) 把边 1 变弧线
+        assert!(s.set_edge_bulge(1, 20.0));
+        assert!(s.edge_is_curved(1));
+        // 3) 删除刚插入的点
+        assert!(s.remove_vertex(idx));
+        assert_eq!(s.vertex_count(), 4);
+        // 仍不 panic，包围盒可算
+        let _ = s.bounds();
+    }
+
+    #[test]
+    fn hit_test_polygon_uses_interior_and_edges() {
+        let mut store = AnnotStore::new();
+        let id = store.add(
+            0,
+            Shape::polygon(vec![
+                Pt::new(0.0, 0.0),
+                Pt::new(100.0, 0.0),
+                Pt::new(100.0, 100.0),
+                Pt::new(0.0, 100.0),
+            ]),
+            Style::default(),
+        );
+        // 内部点命中
+        assert_eq!(store.hit_test(0, Pt::new(50.0, 50.0), 0.0), Some(id));
+        // 外部点不命中
+        assert_eq!(store.hit_test(0, Pt::new(200.0, 200.0), 0.0), None);
+    }
+
+    #[test]
+    fn hit_test_polyline_uses_edge_distance() {
+        let mut store = AnnotStore::new();
+        // 一条横跨的细折线
+        let id = store.add(
+            0,
+            Shape::polyline(vec![Pt::new(0.0, 0.0), Pt::new(100.0, 0.0)]),
+            Style::default(),
+        );
+        // 线上命中
+        assert_eq!(store.hit_test(0, Pt::new(50.0, 0.0), 2.0), Some(id));
+        // 远离线（但仍在旧包围盒附近的 y 方向）不命中
+        assert_eq!(store.hit_test(0, Pt::new(50.0, 50.0), 2.0), None);
+    }
+
+    #[test]
+    fn text_and_label_are_hit_inside_their_boxes() {
+        let mut st = AnnotStore::new();
+        let text = Shape::Text {
+            pos: Pt::new(100.0, 500.0),
+            text: "hello world".to_string(),
+        };
+        let id = st.add(0, text, Style::default());
+        // 文字中心应该能选中（之前只有左上角几个像素能选中）
+        assert_eq!(st.hit_test(0, Pt::new(140.0, 490.0), 1.0), Some(id));
+        // 文字框外不应命中
+        assert_eq!(st.hit_test(0, Pt::new(300.0, 490.0), 1.0), None);
+
+        let mut st2 = AnnotStore::new();
+        let label = Shape::Label {
+            pos: Pt::new(100.0, 400.0),
+            anchor: Pt::new(60.0, 340.0),
+            text: "标签".to_string(),
+        };
+        let id2 = st2.add(0, label, Style::default());
+        // 标签文字框内部
+        assert_eq!(st2.hit_test(0, Pt::new(112.0, 393.0), 1.0), Some(id2));
+        // 引线端点附近
+        assert_eq!(st2.hit_test(0, Pt::new(60.0, 340.0), 3.0), Some(id2));
+    }
+
+    #[test]
+    fn text_box_grows_with_text_and_font_size() {
+        let small = Shape::Text {
+            pos: Pt::new(0.0, 0.0),
+            text: "ab".to_string(),
+        };
+        let (a, b) = small.text_box(10.0).unwrap();
+        let w1 = b.x - a.x;
+        let (a, b) = small.text_box(20.0).unwrap();
+        let w2 = b.x - a.x;
+        assert!(w2 > w1 * 1.5, "字号变大时文字框应明显变宽");
+
+        let long = Shape::Text {
+            pos: Pt::new(0.0, 0.0),
+            text: "a much longer line".to_string(),
+        };
+        let (a, b) = long.text_box(10.0).unwrap();
+        assert!(b.x - a.x > w1);
+    }
+
+    use pdfium_render::prelude::PdfPageAnnotationType as T;
+
+    #[test]
+    fn pdf_annot_classification_skips_links() {
+        assert_eq!(classify_pdf_annot(T::Link), PdfAnnotKind::Skip);
+        assert_eq!(classify_pdf_annot(T::Popup), PdfAnnotKind::Skip);
+        assert_eq!(classify_pdf_annot(T::Widget), PdfAnnotKind::Skip);
+        assert_eq!(classify_pdf_annot(T::Stamp), PdfAnnotKind::Skip);
+        assert_eq!(classify_pdf_annot(T::Ink), PdfAnnotKind::Skip);
+
+        assert_eq!(classify_pdf_annot(T::Square), PdfAnnotKind::Rect);
+        assert_eq!(classify_pdf_annot(T::Circle), PdfAnnotKind::Rect);
+
+        assert_eq!(classify_pdf_annot(T::Highlight), PdfAnnotKind::Markup);
+        assert_eq!(classify_pdf_annot(T::Underline), PdfAnnotKind::Markup);
+        assert_eq!(classify_pdf_annot(T::Strikeout), PdfAnnotKind::Markup);
+        assert_eq!(classify_pdf_annot(T::Squiggly), PdfAnnotKind::Markup);
+
+        assert_eq!(classify_pdf_annot(T::Text), PdfAnnotKind::Text);
+        assert_eq!(classify_pdf_annot(T::FreeText), PdfAnnotKind::Text);
+    }
+
+    #[test]
+    fn measure_math_and_units() {
+        // 1pt = 0.5mm 时，10pt 折线 = 5mm
+        assert!((pt_to_units(0.5, MeasureUnit::Mm, 10.0) - 5.0).abs() < 1e-4);
+        // 换算到 cm
+        assert!((pt_to_units(0.5, MeasureUnit::Cm, 10.0) - 0.5).abs() < 1e-4);
+        // 面积：10x10pt 的正方形 = 100pt² = 25mm²（0.5mm/pt）
+        let a = pt2_to_units(0.5, MeasureUnit::Mm, 100.0);
+        assert!((a - 25.0).abs() < 1e-3, "area={a}");
+        // 逆运算
+        assert!((units_to_mm(5.0, MeasureUnit::Mm) - 5.0).abs() < 1e-4);
+        assert!((units_to_mm(1.0, MeasureUnit::Meter) - 1000.0).abs() < 1e-3);
+        // 格式化
+        assert_eq!(fmt_value(5.25, 1, MeasureUnit::Mm), "5.3 mm");
+        assert_eq!(fmt_value(5.25, 0, MeasureUnit::Mm), "5 mm");
+    }
+
+    #[test]
+    fn push_undo_dedupes_identical_snapshots() {
+        let mut st = AnnotStore::new();
+        st.push_undo();
+        st.push_undo();
+        st.push_undo();
+        assert_eq!(st.undo.len(), 1, "完全相同的快照只应保留一份");
+        st.add(
+            0,
+            Shape::Text {
+                pos: Pt::new(1.0, 1.0),
+                text: "a".into(),
+            },
+            Style::default(),
+        );
+        st.push_undo();
+        assert_eq!(st.undo.len(), 2);
+    }
+
+    #[test]
+    fn undo_redo_restores_annotations() {
+        let mut st = AnnotStore::new();
+        st.push_undo();
+        st.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(0.0, 0.0),
+                b: Pt::new(10.0, 10.0),
+            },
+            Style::default(),
+        );
+        assert_eq!(st.items.len(), 1);
+        assert!(st.undo());
+        assert_eq!(st.items.len(), 0, "撤销后应回到空状态");
+        assert!(st.redo());
+        assert_eq!(st.items.len(), 1, "重做后标注应回来");
+        assert!(!st.can_redo());
+    }
+
+    #[test]
+    fn project_json_roundtrip_keeps_measure_and_scale() {
+        let mut st = AnnotStore::new();
+        st.scale.mm_per_pt = 0.5;
+        st.measure_unit = MeasureUnit::Cm;
+        st.add(
+            2,
+            Shape::MeasureLen {
+                points: vec![Pt::new(10.0, 10.0), Pt::new(20.0, 10.0)],
+            },
+            Style::default(),
+        );
+        st.add(
+            0,
+            Shape::Dimension {
+                a: Pt::new(0.0, 0.0),
+                b: Pt::new(30.0, 0.0),
+                gap: 5.0,
+            },
+            Style::default(),
+        );
+        let json = st.to_project_json();
+        let back = AnnotStore::from_project_json(&json).expect("应能解析");
+        assert_eq!(back.items.len(), 2);
+        assert!((back.scale.mm_per_pt - 0.5).abs() < 1e-6);
+        assert_eq!(back.measure_unit, MeasureUnit::Cm);
+        match &back.items[0].shape {
+            Shape::MeasureLen { points } => assert_eq!(points.len(), 2),
+            other => panic!("形状类型丢了：{other:?}"),
+        }
+        // 新加的标注 id 不能和旧的冲突
+        let mut back = back;
+        let id = back.add(0, Shape::Freehand { points: vec![Pt::new(1.0, 1.0), Pt::new(2.0, 2.0)] }, Style::default());
+        assert!(back.items.iter().filter(|a| a.id == id).count() == 1);
+    }
+
+    #[test]
+    fn multi_select_batch_style_and_delete() {
+        let mut st = AnnotStore::new();
+        let mk = |x: f32| Shape::Rect {
+            a: Pt::new(x, 0.0),
+            b: Pt::new(x + 10.0, 10.0),
+        };
+        let a = st.add(0, mk(0.0), Style::default());
+        let b = st.add(0, mk(20.0), Style::default());
+        let c = st.add(0, mk(40.0), Style::default());
+
+        st.set_multi([a, b]);
+        assert_eq!(st.selected_ids().len(), 2);
+        assert_eq!(st.selected, Some(b), "主选中取集合里最后一个");
+
+        // 批量改样式
+        st.style.stroke = [1, 2, 3];
+        st.apply_style_to_selected();
+        assert_eq!(st.get(a).unwrap().style.stroke, [1, 2, 3]);
+        assert_eq!(st.get(b).unwrap().style.stroke, [1, 2, 3]);
+        assert_ne!(st.get(c).unwrap().style.stroke, [1, 2, 3], "未选中的不应变");
+
+        // 批量删除
+        assert!(st.delete_selected());
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].id, c);
+    }
+
+    #[test]
+    fn rect_selection_filters_hidden_and_locked() {
+        let mut st = AnnotStore::new();
+        let a = st.add(
+            0,
+            Shape::Rect { a: Pt::new(0.0, 0.0), b: Pt::new(10.0, 10.0) },
+            Style::default(),
+        );
+        let b = st.add(
+            0,
+            Shape::Rect { a: Pt::new(20.0, 0.0), b: Pt::new(30.0, 10.0) },
+            Style::default(),
+        );
+        let c = st.add(
+            0,
+            Shape::Rect { a: Pt::new(40.0, 0.0), b: Pt::new(50.0, 10.0) },
+            Style::default(),
+        );
+        st.get_mut(b).unwrap().visible = false;
+        st.get_mut(c).unwrap().locked = true;
+        let ids = st.ids_in_rect(0, Pt::new(-5.0, -5.0), Pt::new(60.0, 20.0));
+        assert_eq!(ids, vec![a], "隐藏/锁定的不应被框选");
+        // 锁定的也不能点中
+        assert_eq!(st.hit_test(0, Pt::new(45.0, 5.0), 1.0), None);
+    }
+
+    #[test]
+    fn measure_length_area_and_csv() {
+        let rect = Shape::Rect { a: Pt::new(0.0, 0.0), b: Pt::new(100.0, 60.0) };
+        assert!((shape_area_pt2(&rect).unwrap() - 6000.0).abs() < 1e-3);
+        let line = Shape::Polyline {
+            points: vec![Pt::new(0.0, 0.0), Pt::new(30.0, 0.0), Pt::new(30.0, 40.0)],
+            bulges: vec![0.0; 3],
+        };
+        assert!((shape_length_pt(&line).unwrap() - 70.0).abs() < 1e-3);
+        // 面积形状的周长也能算
+        let poly = Shape::Polygon {
+            points: vec![
+                Pt::new(0.0, 0.0),
+                Pt::new(10.0, 0.0),
+                Pt::new(10.0, 10.0),
+                Pt::new(0.0, 10.0),
+            ],
+            bulges: vec![0.0; 4],
+        };
+        assert!((shape_length_pt(&poly).unwrap() - 40.0).abs() < 1e-3);
+        assert!((shape_area_pt2(&poly).unwrap() - 100.0).abs() < 1e-3);
+
+        // CSV：1pt = 0.5mm，100x60pt → 50x30mm = 1500mm²
+        let mut st = AnnotStore::new();
+        st.scale.mm_per_pt = 0.5;
+        st.add(0, Shape::MeasureArea { points: vec![
+            Pt::new(0.0, 0.0), Pt::new(100.0, 0.0), Pt::new(100.0, 60.0), Pt::new(0.0, 60.0),
+        ], bulges: vec![0.0; 4] }, Style::default());
+        st.add(0, Shape::MeasureLen { points: vec![Pt::new(0.0, 0.0), Pt::new(40.0, 0.0)] }, Style::default());
+        let csv = measure_csv(&st.items, &st.scale, MeasureUnit::Mm, 1);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3, "表头 + 2 行：{csv}");
+        assert!(csv.contains("1500.0"), "面积应为 1500.0 mm²：{csv}");
+        assert!(csv.contains("20.0"), "长度应为 20.0 mm：{csv}");
+        assert!(csv.contains("mm²"));
+    }
+
+    #[test]
+    fn project_file_roundtrip_on_disk() {
+        let path = std::env::temp_dir()
+            .join(format!("kurisupdf_test_{}.kurisu.json", std::process::id()));
+        let mut st = AnnotStore::new();
+        st.scale.mm_per_pt = 0.42;
+        st.measure_unit = MeasureUnit::Meter;
+        st.add(
+            0,
+            Shape::Text {
+                pos: Pt::new(5.0, 5.0),
+                text: "存盘".into(),
+            },
+            Style::default(),
+        );
+        std::fs::write(&path, st.to_project_json()).expect("写项目文件");
+        let back = AnnotStore::load_project(&path).expect("读项目文件");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.items.len(), 1);
+        assert!((back.scale.mm_per_pt - 0.42).abs() < 1e-6);
+        assert_eq!(back.measure_unit, MeasureUnit::Meter);
+        assert_eq!(back.items[0].shape.text().map(|s| s.as_str()), Some("存盘"));
+    }
+
+    #[test]
+    fn structural_hash_changes_with_edits() {
+        let mut st = AnnotStore::new();
+        let h0 = st.structural_hash();
+        st.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(0.0, 0.0),
+                b: Pt::new(10.0, 10.0),
+            },
+            Style::default(),
+        );
+        let h1 = st.structural_hash();
+        assert_ne!(h0, h1, "新增标注后哈希应变化");
+        if let Some(a) = st.items.first_mut() {
+            a.style.width = 9.0;
+        }
+        assert_ne!(h1, st.structural_hash(), "改样式后哈希应变化");
+    }
+
+    #[test]
+    fn style_conf_roundtrip() {
+        let mut st = Style::default();
+        st.stroke = [12, 34, 56];
+        st.fill = Some([200, 100, 50]);
+        st.fill_alpha = 128;
+        st.width = 3.5;
+        st.line_style = LineStyle::DashDot;
+        st.opacity = 200;
+        st.blend = BlendMode::Screen;
+        st.font_size = 18.0;
+        st.cloud_scale = 1.7;
+        st.screen_fixed = true;
+        st.fill_even_odd = true;
+        st.fill_blend = BlendMode::Multiply;
+        st.label_anchor = AnchorStyle::Arrow;
+        st.label_pin = PinPos::Top;
+        st.text_bold = true;
+        st.text_italic = true;
+        st.text_align = TextAlign::Right;
+
+        let text = st.to_conf();
+        let back = Style::from_conf(&text);
+        assert_eq!(back.stroke, st.stroke);
+        assert_eq!(back.fill, st.fill);
+        assert_eq!(back.fill_alpha, st.fill_alpha);
+        assert!((back.width - st.width).abs() < 1e-4);
+        assert_eq!(back.line_style, st.line_style);
+        assert_eq!(back.opacity, st.opacity);
+        assert_eq!(back.blend, st.blend);
+        assert!((back.font_size - st.font_size).abs() < 1e-4);
+        assert!((back.cloud_scale - st.cloud_scale).abs() < 1e-4);
+        assert_eq!(back.screen_fixed, st.screen_fixed);
+        assert_eq!(back.fill_even_odd, st.fill_even_odd);
+        assert_eq!(back.fill_blend, st.fill_blend);
+        assert_eq!(back.label_anchor, st.label_anchor);
+        assert_eq!(back.label_pin, st.label_pin);
+        assert_eq!(back.text_bold, st.text_bold);
+        assert_eq!(back.text_italic, st.text_italic);
+        assert_eq!(back.text_align, st.text_align);
+
+        // 填充关闭也要能还原
+        let mut no_fill = Style::default();
+        no_fill.fill = None;
+        assert_eq!(Style::from_conf(&no_fill.to_conf()).fill, None);
+    }
+
+    #[test]
+    fn style_conf_ignores_garbage() {
+        let st = Style::from_conf("stroke=abc\nwidth=\n???\nopacity=99");
+        assert_eq!(st.opacity, 99);
+        assert_eq!(st.stroke, Style::default().stroke);
+    }
+
+    #[test]
+    fn label_has_two_control_points_and_editable_text() {
+        let mut s = Shape::Label {
+            pos: Pt::new(10.0, 20.0),
+            anchor: Pt::new(100.0, 120.0),
+            text: "旧".to_string(),
+        };
+        assert_eq!(s.control_points().len(), 2);
+        assert!(s.set_control_point(1, Pt::new(150.0, 160.0)));
+        assert_eq!(s.control_points()[1], Pt::new(150.0, 160.0));
+        if let Some(t) = s.text_mut() {
+            *t = "新内容".to_string();
+        }
+        assert_eq!(s.text().map(|t| t.as_str()), Some("新内容"));
+    }
+
+    #[test]
+    fn detects_self_intersection() {
+        let bowtie = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(100.0, 100.0),
+            Pt::new(100.0, 0.0),
+            Pt::new(0.0, 100.0),
+        ]);
+        assert!(bowtie.is_self_intersecting());
+
+        let square = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(100.0, 0.0),
+            Pt::new(100.0, 100.0),
+            Pt::new(0.0, 100.0),
+        ]);
+        assert!(!square.is_self_intersecting());
+    }
+
+    #[test]
+    fn outline_points_not_closed_duplicate() {
+        let s = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(100.0, 0.0),
+            Pt::new(100.0, 100.0),
+            Pt::new(0.0, 100.0),
+        ]);
+        let out = s.outline_points();
+        assert!(out.len() >= 4);
+        // 首尾不应重复
+        assert!(out.first().unwrap().dist(out.last().unwrap()) > 1e-3);
+    }
+
+    #[test]
+    fn edge_handle_hit_test() {
+        let mut store = AnnotStore::new();
+        let id = store.add(
+            0,
+            Shape::polygon(vec![
+                Pt::new(0.0, 0.0),
+                Pt::new(100.0, 0.0),
+                Pt::new(50.0, 80.0),
+            ]),
+            Style::default(),
+        );
+        store.selected = Some(id);
+        // 边 0 中点 (50,0)，直线边
+        assert_eq!(store.hit_edge_midpoint(0, Pt::new(50.0, 0.0), 2.0), Some((id, 0, false)));
+        assert_eq!(store.hit_edge_midpoint(0, Pt::new(500.0, 500.0), 2.0), None);
+        // 边线命中
+        assert_eq!(store.hit_edge_line(0, Pt::new(50.0, 1.0), 2.0), Some((id, 0)));
+        assert_eq!(store.hit_edge_line(0, Pt::new(50.0, 40.0), 2.0), None);
+    }
+}

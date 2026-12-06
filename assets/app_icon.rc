@@ -1,0 +1,3 @@
+// 应用图标资源：build.rs 会用 Windows SDK 的 rc.exe 把它编成 .res 再交给链接器。
+// 编号 1 是 Explorer / 任务栏取的主图标。
+1 ICON "icon.ico"

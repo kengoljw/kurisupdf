@@ -1,0 +1,614 @@
+//! 标注的鼠标/键盘交互状态机（按下、拖动、松开、双击）。
+//!
+//! 从 `main.rs` 搬出来的第三阶段：它是**唯一**会改交互状态的一大块，
+//! 所以单独一个文件；绘制层在 `app_view.rs`，两边都不碰彼此。
+
+use crate::{
+    is_degenerate, normalize_angle, shape_kind_label, translate_shape, DragKind, DragState,
+    PickTarget, TextEditor,
+};
+use eframe::egui;
+use kurisupdf::annotations::{
+    self, Shape, SubSel, Tool,
+};
+use kurisupdf::annotations::Pt;
+
+use crate::PdfApp;
+
+impl PdfApp {
+    // ===== 标注交互 =====
+
+    /// 处理标注相关的鼠标输入。返回 true 表示本次左键被标注吸收（不应平移视图）。
+    pub(crate) fn handle_annotation_input(
+        &mut self,
+        avail: egui::Rect,
+        mouse: Option<egui::Pos2>,
+        pressed: bool,
+        double_clicked: bool,
+        down: bool,
+        released: bool,
+    ) -> bool {
+        // 文字编辑框开着的时候，点画布 = 确定（画图软件的通用习惯）
+        if self.text_editor.is_some() && pressed {
+            self.commit_text_editor();
+            return true;
+        }
+        let Some(raw) = mouse else {
+            if released {
+                self.drag = None;
+            }
+            return false;
+        };
+        // 正在拖拽时，指针即使移到画布外（属性条、工具栏、窗口外）也要继续跟随，
+        // 否则图形会在边界卡住，等指针回来时又按旧锚点跳一大段，看起来就是一卡一跳。
+        let dragging = self.drag.is_some();
+        if !avail.contains(raw) && !dragging {
+            if released {
+                self.drag = None;
+            }
+            return false;
+        }
+        // 拖拽时把坐标夹到画布内，图形跟到边缘就停
+        let pos = egui::pos2(
+            raw.x.clamp(avail.left(), avail.right()),
+            raw.y.clamp(avail.top(), avail.bottom()),
+        );
+        let Some(page) = self.page_at_screen(pos, avail) else {
+            return false;
+        };
+        let Some(pt) = self.screen_to_pdf(page, pos, avail) else {
+            return false;
+        };
+        // 图库里选了符号：这一次点按就是在图上落一个（保持选中，方便连续放）
+        if pressed {
+            if let Some(id) = self.pending_symbol.clone() {
+                if self.symbols.get(&id).is_some() {
+                    // 默认放置框：48pt 见方，跟着吸附走
+                    let size = 48.0f32;
+                    let c = Pt::new(pt.x, pt.y);
+                    self.begin_edit();
+                    let shape = Shape::Symbol {
+                        id,
+                        a: Pt::new(c.x - size * 0.5, c.y - size * 0.5),
+                        b: Pt::new(c.x + size * 0.5, c.y + size * 0.5),
+                    };
+                    let style = self.annot.style.clone();
+                    let new_id = self.annot.add(page, shape, style);
+                    self.annot.select_only(new_id);
+                    self.annot.sub = SubSel::None;
+                    self.toast("已放置符号（Esc 结束）");
+                }
+                return true;
+            }
+        }
+
+        // 6 屏幕像素对应的 PDF 点数
+        let tol = 6.0 / self.scale.max(0.05);
+
+        // ---- 吸附（顶点优先、其次页面像素；Alt 关闭、Shift 正交）----
+        let want_snap = matches!(
+            self.drag.as_ref().map(|d| d.kind.clone()),
+            Some(DragKind::Vertex { .. })
+                | Some(DragKind::EdgeBulge { .. })
+                | Some(DragKind::Arc { .. })
+                | Some(DragKind::Drawing)
+        ) || self.annot.tool.is_drag()
+            || self.annot.tool.is_multi_point()
+            || matches!(
+                self.annot.tool,
+                Tool::Dimension | Tool::Calibrate | Tool::Freehand | Tool::Text | Tool::Label
+            );
+        let ortho_anchor = self
+            .annot
+            .draft
+            .as_ref()
+            .and_then(|d| match &d.shape {
+                Shape::Polyline { points, .. }
+                | Shape::Polygon { points, .. }
+                | Shape::MeasureArea { points, .. }
+                | Shape::MeasureLen { points } => points.last().copied(),
+                Shape::Freehand { points } => points.last().copied(),
+                Shape::Rect { a, .. }
+                | Shape::Ellipse { a, .. }
+                | Shape::Line { a, .. }
+                | Shape::Arrow { a, .. }
+                => Some(*a),
+                _ => None,
+            })
+            .or_else(|| self.dim_first.map(|(_, a)| a))
+            .or_else(|| self.calib_first.map(|(_, a)| a));
+        let (pt, snap_hit) = if want_snap {
+            self.snap_point(page, pt, ortho_anchor)
+        } else {
+            (pt, None)
+        };
+        self.snap_hint = snap_hit.map(|p| (page, p));
+
+        // 手柄编辑：**任何工具下**都优先于绘制与加点。
+        if pressed {
+            // 吸管：点哪儿取哪儿的颜色
+            if let Some(target) = self.pick_color {
+                let sampled = self
+                    .pdf_to_screen(page, pt, avail)
+                    .and_then(|sp| self.pick_color_at(page, sp, avail));
+                if let Some(c) = sampled {
+                    match target {
+                        PickTarget::Stroke => self.annot.style.stroke = [c.r(), c.g(), c.b()],
+                        PickTarget::Fill => {
+                            self.annot.style.fill = Some([c.r(), c.g(), c.b()]);
+                        }
+                    }
+                    self.annot.apply_style_to_selected();
+                    self.pick_color = None;
+                    self.toast(format!("已取色 #{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()));
+                    return true;
+                }
+            }
+            // 0) 测量文字可以拖到别处（点在文字上才生效）
+            let label_hit = self.annot.selected.and_then(|id| {
+                let a = self.annot.get(id)?;
+                if a.page != page {
+                    return None;
+                }
+                let (c, px) = self.measure_label_box(a, avail)?;
+                let box_r =
+                    egui::Rect::from_center_size(c, egui::vec2((px * 8.0).max(40.0), px * 1.4));
+                let sp = self.pdf_to_screen(page, pt, avail)?;
+                box_r.contains(sp).then_some((id, a.label_off))
+            });
+            if let Some((id, start_off)) = label_hit {
+                self.begin_edit();
+                self.drag = Some(DragState {
+                    kind: DragKind::LabelMove {
+                        id,
+                        start_off,
+                        start_pt: pt,
+                    },
+                });
+                return true;
+            }
+            // 0.5) 旋转手柄（最外层，优先级最高）
+            let up = 26.0 / self.scale.max(1e-6);
+            if let Some((id, hp)) = self.annot.rotation_handle(page, up) {
+                if hp.dist(&pt) <= tol * 1.6 {
+                    self.begin_edit();
+                    let (base_ang, base_rot) = match self.annot.get(id) {
+                        Some(a) => {
+                            let c = a.center();
+                            ((pt.y - c.y).atan2(pt.x - c.x), a.rot)
+                        }
+                        None => (0.0, 0.0),
+                    };
+                    self.drag = Some(DragState {
+                        kind: DragKind::Rotate {
+                            id,
+                            base_ang,
+                            base_rot,
+                        },
+                    });
+                    return true;
+                }
+            }
+            // 1) 顶点手柄（优先级最高）
+            if let Some((id, idx)) = self.annot.hit_control_point(page, pt, tol) {
+                self.begin_edit();
+                self.annot.sub = SubSel::Vertex(idx);
+                self.drag = Some(DragState {
+                    kind: DragKind::Vertex { id, idx },
+                });
+                return true;
+            }
+            // 2) 边中点手柄：直线边=单击插点，弧线边=拖动调曲率
+            if let Some((id, edge, curved)) = self.annot.hit_edge_midpoint(page, pt, tol) {
+                self.annot.selected = Some(id);
+                self.annot.sub = SubSel::Edge(edge);
+                if curved {
+                    self.begin_edit();
+                    self.drag = Some(DragState {
+                        kind: DragKind::EdgeBulge { id, edge },
+                    });
+                } else {
+                    // 直线边：单击在该边中点插入一个顶点
+                    self.begin_edit();
+                    if let Some(a) = self.annot.get_mut(id) {
+                        if let Some(new_idx) = a.shape.insert_vertex_on_edge(edge) {
+                            self.annot.sub = SubSel::Vertex(new_idx);
+                        }
+                    }
+                }
+                return true;
+            }
+            // 3) 线段/箭头的单弧线手柄
+            if let Some(id) = self.annot.hit_arc_handle(page, pt, tol) {
+                self.begin_edit();
+                self.drag = Some(DragState {
+                    kind: DragKind::Arc { id },
+                });
+                return true;
+            }
+            // 4) 边线：选中该边（可再用命令变弧线）
+            if let Some((id, edge)) = self.annot.hit_edge_line(page, pt, tol) {
+                self.annot.selected = Some(id);
+                self.annot.sub = SubSel::Edge(edge);
+                return true;
+            }
+        }
+        if down {
+            if let Some(drag) = &self.drag {
+                match drag.kind {
+                    DragKind::Rotate {
+                        id,
+                        base_ang,
+                        base_rot,
+                    } => {
+                        if let Some(a) = self.annot.get_mut(id) {
+                            let c = a.center();
+                            let ang = (pt.y - c.y).atan2(pt.x - c.x);
+                            let mut rot = base_rot + (ang - base_ang);
+                            // Shift 吸附到 15°
+                            if self.last_modifiers.shift {
+                                let step = std::f32::consts::PI / 12.0;
+                                rot = (rot / step).round() * step;
+                            }
+                            rot = normalize_angle(rot);
+                            a.rot = rot;
+                        }
+                        return true;
+                    }
+                    DragKind::LabelMove {
+                        id,
+                        start_off,
+                        start_pt,
+                    } => {
+                        if let Some(a) = self.annot.get_mut(id) {
+                            a.label_off = Pt::new(
+                                start_off.x + (pt.x - start_pt.x),
+                                start_off.y + (pt.y - start_pt.y),
+                            );
+                        }
+                        return true;
+                    }
+                    DragKind::Vertex { id, idx } => {
+                        let shift = self.last_modifiers.shift;
+                        if let Some(a) = self.annot.get_mut(id) {
+                            // 拖的是旋转坐标系里的点：先换回形状坐标
+                            let local = {
+                                let c = a.center();
+                                annotations::rotate_pt(pt, c, -a.rot)
+                            };
+                            // 按住 Shift 拖角点 = 等比例缩放（宽高比保持不变）
+                            if shift && a.shape.scale_control_point(idx, local) {
+                                return true;
+                            }
+                            a.shape.set_control_point(idx, local);
+                        }
+                        return true;
+                    }
+                    DragKind::Arc { id } => {
+                        if let Some(a) = self.annot.get_mut(id) {
+                            let c = a.center();
+                            a.shape
+                                .set_arc_from_handle(annotations::rotate_pt(pt, c, -a.rot));
+                        }
+                        return true;
+                    }
+                    DragKind::EdgeBulge { id, edge } => {
+                        if let Some(a) = self.annot.get_mut(id) {
+                            let c = a.center();
+                            let local = annotations::rotate_pt(pt, c, -a.rot);
+                            if a.shape.set_edge_bulge_from_handle(edge, local) {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 多点工具（折线/多边形）：单击加点，双击结束
+        if self.annot.tool.is_multi_point() {
+            if double_clicked {
+                self.finish_multi_point();
+                return true;
+            }
+            if pressed {
+                match &mut self.annot.draft {
+                    Some(draft) if draft.page == page => match &mut draft.shape {
+                        Shape::Polyline { points, bulges }
+                        | Shape::Polygon { points, bulges }
+                        | Shape::MeasureArea { points, bulges } => {
+                            points.push(pt);
+                            bulges.push(0.0);
+                        }
+                        Shape::MeasureLen { points } => points.push(pt),
+                        _ => {}
+                    },
+                    _ => {
+                        let shape = match self.annot.tool {
+                            Tool::Polygon => Shape::polygon(vec![pt]),
+                            Tool::MeasureArea => Shape::MeasureArea {
+                                points: vec![pt],
+                                bulges: vec![0.0],
+                            },
+                            Tool::MeasureLen => Shape::MeasureLen { points: vec![pt] },
+                            _ => Shape::polyline(vec![pt]),
+                        };
+                        // 开始新草稿时清空旧选中，避免旧手柄与新草稿混淆
+                        self.annot.selected = None;
+                        self.annot.draft = Some(annotations::Draft {
+                            page,
+                            shape,
+                            style: self.annot.style.clone(),
+                        });
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+
+        if pressed {
+            match self.annot.tool {
+                Tool::Select => {
+                    if let Some(id) = self.annot.hit_test(page, pt, tol) {
+                        if self.last_modifiers.shift {
+                            self.annot.toggle_multi(id);
+                        } else {
+                            self.annot.select_only(id);
+                        }
+                        self.annot.selected = Some(id);
+                        // 同步选中标注的样式到当前样式面板
+                        let (style, kind, from_pdf) = match self.annot.get(id) {
+                            Some(a) => (a.style.clone(), shape_kind_label(&a.shape), a.from_pdf),
+                            None => (self.annot.style.clone(), "", true),
+                        };
+                        if !from_pdf {
+                            self.annot.style = style;
+                        }
+                        if !kind.is_empty() {
+                            self.status = format!("已选中：{kind}");
+                        }
+                        // 双击文字/标签：进入文字编辑
+                        if double_clicked {
+                            let text = self.annot.get(id).and_then(|a| a.shape.text().cloned());
+                            if let Some(text) = text {
+                                self.text_editor = Some(TextEditor { id, text });
+                                self.annot.sub = SubSel::None;
+                                self.drag = None;
+                                return true;
+                            }
+                        }
+                        self.begin_edit();
+                        let ids = self.annot.selected_ids();
+                        self.drag = Some(DragState {
+                            kind: DragKind::Moving { ids, last: pt },
+                        });
+                        return true;
+                    }
+                    // 点空白：开始框选（左键拖 = 框选；平移用中键或手型模式）
+                    if !self.last_modifiers.shift {
+                        self.annot.clear_selection();
+                        self.annot.style = self.annot.default_style.clone();
+                    }
+                    self.annot.sub = SubSel::None;
+                    self.drag = Some(DragState {
+                        kind: DragKind::Band { page, start: pt, cur: pt },
+                    });
+                    return true;
+                }
+                Tool::Text | Tool::Label => {
+                    let shape = if self.annot.tool == Tool::Label {
+                        // 点击位置是引线要指的图纸位置，文字框放在右上方一点
+                        Shape::Label {
+                            pos: Pt::new(pt.x + 18.0, pt.y + 12.0),
+                            anchor: pt,
+                            text: "标签".to_string(),
+                        }
+                    } else {
+                        Shape::Text {
+                            pos: pt,
+                            text: "文字".to_string(),
+                        }
+                    };
+                    let id = self.annot.add(page, shape, self.annot.style.clone());
+                    self.annot.selected = Some(id);
+                    // 新建后直接进入文字编辑，省一次双击
+                    if let Some(text) = self.annot.get(id).and_then(|a| a.shape.text().cloned()) {
+                        self.text_editor = Some(TextEditor { id, text });
+                    }
+                    return true;
+                }
+                tool if tool.is_drag() => {
+                    let shape = match tool {
+                        Tool::Rect => Shape::Rect { a: pt, b: pt },
+                        Tool::Ellipse => Shape::Ellipse { a: pt, b: pt },
+                        Tool::Line => Shape::Line {
+                            a: pt,
+                            b: pt,
+                            bulge: 0.0,
+                        },
+                        Tool::Arrow => Shape::Arrow {
+                            a: pt,
+                            b: pt,
+                            bulge: 0.0,
+                        },
+
+                        _ => return false,
+                    };
+                    self.annot.draft = Some(annotations::Draft {
+                        page,
+                        shape,
+                        style: self.annot.style.clone(),
+                    });
+                    self.drag = Some(DragState {
+                        kind: DragKind::Drawing,
+                    });
+                    return true;
+                }
+                Tool::Dimension => {
+                    match self.dim_first {
+                        None => self.dim_first = Some((page, pt)),
+                        Some((pg, a)) if pg == page => {
+                            if a.dist(&pt) > 1.0 {
+                                self.begin_edit();
+                                let style = self.annot.style.clone();
+                                // 尺寸线默认偏离被测点 24 屏幕像素
+                                let gap = (24.0 / self.scale.max(0.05)).max(2.0);
+                                let id = self.annot.add(
+                                    page,
+                                    Shape::Dimension { a, b: pt, gap },
+                                    style,
+                                );
+                                self.annot.selected = Some(id);
+                            }
+                            self.dim_first = None;
+                            self.annot.tool = Tool::Select;
+                        }
+                        Some(_) => self.dim_first = Some((page, pt)),
+                    }
+                    return true;
+                }
+                Tool::Calibrate => {
+                    match self.calib_first {
+                        None => self.calib_first = Some((page, pt)),
+                        Some((pg, a)) if pg == page => {
+                            if a.dist(&pt) > 0.5 {
+                                self.calib_dialog =
+                                    Some((page, a, pt, "100".to_string()));
+                            }
+                            self.calib_first = None;
+                        }
+                        Some(_) => self.calib_first = Some((page, pt)),
+                    }
+                    return true;
+                }
+                Tool::Freehand => {
+                    self.annot.draft = Some(annotations::Draft {
+                        page,
+                        shape: Shape::Freehand { points: vec![pt] },
+                        style: self.annot.style.clone(),
+                    });
+                    self.drag = Some(DragState {
+                        kind: DragKind::Drawing,
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if down {
+            if let Some(drag) = &self.drag {
+                if matches!(drag.kind, DragKind::Drawing) {
+                    if let Some(draft) = &mut self.annot.draft {
+                        match &mut draft.shape {
+                            Shape::Rect { b, .. }
+                            | Shape::Ellipse { b, .. }
+                            | Shape::Line { b, .. }
+                            | Shape::Arrow { b, .. }
+                            => *b = pt,
+                            Shape::Freehand { points } => {
+                                let min_step = 1.0 / self.scale.max(0.05);
+                                if points.last().map(|p| p.dist(&pt) > min_step).unwrap_or(true) {
+                                    points.push(pt);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return true;
+                }
+            }
+            if let Some(DragKind::Moving { ids, last }) =
+                self.drag.as_ref().map(|d| d.kind.clone())
+            {
+                let (dx, dy) = (pt.x - last.x, pt.y - last.y);
+                for id in &ids {
+                    if let Some(a) = self.annot.get_mut(*id) {
+                        translate_shape(&mut a.shape, dx, dy);
+                    }
+                }
+                self.drag = Some(DragState {
+                    kind: DragKind::Moving { ids, last: pt },
+                });
+                return true;
+            }
+            if let Some(DragKind::Band { page, start, .. }) = self.drag.as_ref().map(|d| d.kind.clone())
+            {
+                self.drag = Some(DragState {
+                    kind: DragKind::Band { page, start, cur: pt },
+                });
+                return true;
+            }
+        }
+
+        if released {
+            if let Some(DragKind::Band { page: bpage, start, cur }) =
+                self.drag.as_ref().map(|d| d.kind.clone())
+            {
+                let ids = self.annot.ids_in_rect(bpage, start, cur);
+                if !ids.is_empty() {
+                    let n = ids.len();
+                    self.annot.set_multi(ids);
+                    self.toast(format!("已框选 {n} 个"));
+                    if let Some(id) = self.annot.selected {
+                        if let Some(a) = self.annot.get(id) {
+                            if !a.from_pdf {
+                                self.annot.style = a.style.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            self.finish_draft();
+            self.drag = None;
+        }
+        false
+    }
+
+    pub(crate) fn finish_draft(&mut self) {
+        if let Some(draft) = self.annot.draft.take() {
+            if !is_degenerate(&draft.shape) {
+                self.begin_edit();
+                let id = self.annot.add(draft.page, draft.shape, draft.style);
+                // 完成即选中，方便立刻拖动节点/调整样式
+                self.annot.selected = Some(id);
+                self.annot.sub = SubSel::None;
+            }
+        }
+    }
+
+    pub(crate) fn finish_multi_point(&mut self) {
+        if let Some(draft) = self.annot.draft.take() {
+            // 不变量：bulges 与 points 等长
+            debug_assert!(
+                match &draft.shape {
+                    Shape::Polyline { points, bulges } | Shape::Polygon { points, bulges } => {
+                        bulges.len() <= points.len()
+                    }
+                    _ => true,
+                },
+                "bulges 长度超过 points"
+            );
+            let ok = match &draft.shape {
+                Shape::Polyline { points, .. } => points.len() >= 2,
+                Shape::Polygon { points, .. } => points.len() >= 3,
+                Shape::MeasureLen { points } => points.len() >= 2,
+                Shape::MeasureArea { points, .. } => points.len() >= 3,
+                _ => false,
+            };
+            if ok {
+                self.begin_edit();
+                let id = self.annot.add(draft.page, draft.shape, draft.style);
+                self.annot.selected = Some(id);
+                self.annot.sub = SubSel::None;
+                // 画完切回选择工具，便于立刻点选/编辑这条多段线
+                self.annot.tool = Tool::Select;
+            }
+        }
+    }
+
+
+
+}

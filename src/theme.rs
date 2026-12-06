@@ -1,0 +1,250 @@
+//! 配色：浅栗色主题（默认）+ 深栗色（夜间）。
+//!
+//! - **浅栗色（默认）**：旧纸／栗壳的暖褐。面板浅栗，画布略深一档，
+//!   强调色是赭栗（liver chestnut），文字深褐。适合白天看图纸。
+//! - **深栗色**：同样的栗色系压暗，强调色提亮成浅栗，夜里不刺眼。
+//!
+//! 只在 `apply()` 里改，界面代码不出现任何具体色值。
+
+use eframe::egui;
+
+/// 浅栗底色（画布）：原色朝白混 50%
+const LIGHT_CANVAS: egui::Color32 = paler(egui::Color32::from_rgb(0xD9, 0xC3, 0xAC), PALE);
+/// 浅栗面板
+const LIGHT_PANEL: egui::Color32 = paler(egui::Color32::from_rgb(0xE7, 0xD3, 0xBE), PALE);
+/// 浅栗弹窗
+const LIGHT_WINDOW: egui::Color32 = paler(egui::Color32::from_rgb(0xF3, 0xE6, 0xD8), PALE);
+/// 赭栗强调色（浅色主题，不调淡，保证图标/选中够醒目）
+const CHESTNUT_DEEP: egui::Color32 = egui::Color32::from_rgb(0x9C, 0x4A, 0x28);
+const CHESTNUT_LINK: egui::Color32 = egui::Color32::from_rgb(0x86, 0x5A, 0x2C);
+
+/// 深栗底色（画布）
+const DARK_CANVAS: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x13, 0x10);
+/// 深栗强调色（深色主题里提亮，保证在暗底上看得清）
+const CHESTNUT_BRIGHT: egui::Color32 = egui::Color32::from_rgb(0xC8, 0x7A, 0x4E);
+const CHESTNUT_AMBER: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xA0, 0x6A);
+
+/// 单通道朝白色混 `n/8`。
+const fn mix_white(v: u8, n: u32) -> u8 {
+    (((v as u32) * (8 - n) + 255 * n) / 8) as u8
+}
+
+/// 把颜色整体调淡：`n = 4` 就是"再淡 50%"。
+const fn paler(c: egui::Color32, n: u32) -> egui::Color32 {
+    egui::Color32::from_rgb(mix_white(c.r(), n), mix_white(c.g(), n), mix_white(c.b(), n))
+}
+
+/// 浅栗色要整体调淡的档位（0 = 原样，4 = 淡 50%，8 = 纯白）。
+const PALE: u32 = 4;
+
+pub fn apply(ctx: &egui::Context, dark: bool) {
+    let mut v = if dark {
+        visuals_dark()
+    } else {
+        visuals_light()
+    };
+    v.text_cursor.stroke.color = v.selection.bg_fill;
+    v.selection.stroke.color = v.selection.bg_fill;
+
+    ctx.set_visuals(v);
+    let mut style = (*ctx.style_of(egui::Theme::from_dark_mode(dark))).clone();
+    style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+    style.spacing.button_padding = egui::vec2(7.0, 3.0);
+    style.spacing.window_margin = egui::Margin::same(8);
+    style.spacing.menu_margin = egui::Margin::same(6);
+    style.spacing.interact_size.y = 22.0;
+    ctx.set_style_of(egui::Theme::from_dark_mode(dark), style);
+}
+
+fn visuals_light() -> egui::Visuals {
+    let mut v = egui::Visuals::light();
+    v.panel_fill = LIGHT_PANEL;
+    v.window_fill = LIGHT_WINDOW;
+    v.extreme_bg_color = LIGHT_CANVAS;
+    v.faint_bg_color = paler(egui::Color32::from_rgb(0xF0, 0xDF, 0xCB), PALE);
+    // 文字不调淡：底色变浅后对比度本来就更好
+    v.override_text_color = Some(egui::Color32::from_rgb(0x33, 0x24, 0x1A));
+    v.hyperlink_color = CHESTNUT_LINK;
+    v.warn_fg_color = CHESTNUT_LINK;
+    v.error_fg_color = CHESTNUT_DEEP;
+
+    v.widgets.noninteractive.bg_fill = LIGHT_PANEL;
+    v.widgets.noninteractive.weak_bg_fill = LIGHT_PANEL;
+    v.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, paler(egui::Color32::from_rgb(0xBD, 0xA1, 0x84), PALE));
+    v.widgets.noninteractive.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x6B, 0x52, 0x3C));
+
+    v.widgets.inactive.bg_fill = paler(egui::Color32::from_rgb(0xE0, 0xCB, 0xB4), PALE);
+    v.widgets.inactive.weak_bg_fill = paler(egui::Color32::from_rgb(0xEA, 0xD8, 0xC4), PALE);
+    v.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0, paler(egui::Color32::from_rgb(0xD0, 0xB8, 0x9E), PALE));
+    v.widgets.inactive.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x3D, 0x2B, 0x1E));
+
+    v.widgets.hovered.bg_fill = paler(egui::Color32::from_rgb(0xD3, 0xB7, 0x9C), PALE);
+    v.widgets.hovered.weak_bg_fill = paler(egui::Color32::from_rgb(0xDD, 0xC4, 0xA9), PALE);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, CHESTNUT_DEEP);
+    v.widgets.hovered.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x24, 0x18, 0x10));
+
+    v.widgets.active.bg_fill = paler(egui::Color32::from_rgb(0xE3, 0xC0, 0xA2), PALE);
+    v.widgets.active.weak_bg_fill = paler(egui::Color32::from_rgb(0xE9, 0xC9, 0xAE), PALE);
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, CHESTNUT_DEEP);
+    v.widgets.active.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1F, 0x14, 0x0D));
+
+    v.widgets.open.bg_fill = paler(egui::Color32::from_rgb(0xE0, 0xCB, 0xB4), PALE);
+    v.widgets.open.weak_bg_fill = paler(egui::Color32::from_rgb(0xEA, 0xD8, 0xC4), PALE);
+    v.widgets.open.fg_stroke = egui::Stroke::new(1.0, CHESTNUT_DEEP);
+
+    v.selection.bg_fill = CHESTNUT_DEEP;
+    v.selection.stroke = egui::Stroke::new(1.0, CHESTNUT_DEEP);
+    v.window_stroke = egui::Stroke::new(1.0, paler(egui::Color32::from_rgb(0xBD, 0xA1, 0x84), PALE));
+    v.menu_corner_radius = 6.into();
+    v.window_corner_radius = 8.into();
+    v
+}
+
+fn visuals_dark() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = egui::Color32::from_rgb(0x25, 0x1B, 0x16);
+    v.window_fill = egui::Color32::from_rgb(0x2C, 0x20, 0x1A);
+    v.extreme_bg_color = DARK_CANVAS;
+    v.faint_bg_color = egui::Color32::from_rgb(0x30, 0x24, 0x1D);
+    v.override_text_color = Some(egui::Color32::from_rgb(0xF1, 0xE3, 0xD4));
+    v.hyperlink_color = CHESTNUT_AMBER;
+    v.warn_fg_color = CHESTNUT_AMBER;
+    v.error_fg_color = CHESTNUT_BRIGHT;
+
+    v.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(0x25, 0x1B, 0x16);
+    v.widgets.noninteractive.weak_bg_fill = egui::Color32::from_rgb(0x25, 0x1B, 0x16);
+    v.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x45, 0x33, 0x27));
+    v.widgets.noninteractive.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0xC2, 0xA8, 0x90));
+
+    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(0x38, 0x29, 0x1F);
+    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(0x33, 0x25, 0x1C);
+    v.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x43, 0x31, 0x26));
+    v.widgets.inactive.fg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE4, 0xD3, 0xC1));
+
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x46, 0x32, 0x27);
+    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x40, 0x2E, 0x23);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, CHESTNUT_BRIGHT);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+
+    v.widgets.active.bg_fill = egui::Color32::from_rgb(0x5C, 0x40, 0x2F);
+    v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(0x54, 0x3A, 0x2B);
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, CHESTNUT_BRIGHT);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+
+    v.widgets.open.bg_fill = egui::Color32::from_rgb(0x38, 0x29, 0x1F);
+    v.widgets.open.weak_bg_fill = egui::Color32::from_rgb(0x33, 0x25, 0x1C);
+    v.widgets.open.fg_stroke = egui::Stroke::new(1.0, CHESTNUT_BRIGHT);
+
+    v.selection.bg_fill = CHESTNUT_BRIGHT;
+    v.selection.stroke = egui::Stroke::new(1.0, CHESTNUT_BRIGHT);
+    v.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x45, 0x33, 0x27));
+    v.menu_corner_radius = 6.into();
+    v.window_corner_radius = 8.into();
+    v
+}
+
+/// 面板底色（给窗口标题栏用）。
+pub fn panel_rgb(dark: bool) -> (u8, u8, u8) {
+    let v = if dark { visuals_dark() } else { visuals_light() };
+    let c = v.panel_fill;
+    (c.r(), c.g(), c.b())
+}
+
+/// 正文色（给窗口标题栏文字用）。
+pub fn text_rgb(dark: bool) -> (u8, u8, u8) {
+    let v = if dark { visuals_dark() } else { visuals_light() };
+    let c = v.override_text_color.unwrap_or(egui::Color32::WHITE);
+    (c.r(), c.g(), c.b())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: egui::Color32) -> f32 {
+        let f = |v: u8| {
+            let s = v as f32 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    }
+
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let (x, y) = (luminance(a) + 0.05, luminance(b) + 0.05);
+        if x > y {
+            x / y
+        } else {
+            y / x
+        }
+    }
+
+    /// 强调色必须在深/浅底色上都看得清（对比度够），否则按钮会"消失"。
+    #[test]
+    fn accent_is_readable_on_panels() {
+        let dark = visuals_dark();
+        let light = visuals_light();
+        assert!(
+            contrast(dark.selection.bg_fill, dark.panel_fill) > 2.5,
+            "深色强调色对比度太低"
+        );
+        assert!(
+            contrast(light.selection.bg_fill, light.panel_fill) > 2.5,
+            "浅色强调色对比度太低"
+        );
+        let text_color = |v: &egui::Visuals| {
+            v.override_text_color
+                .unwrap_or(v.widgets.inactive.fg_stroke.color)
+        };
+        assert!(contrast(text_color(&dark), dark.panel_fill) > 7.0);
+        assert!(contrast(text_color(&light), light.panel_fill) > 7.0);
+    }
+
+    /// 两套都是"栗色系"：色相集中在暖褐（20°–35°），不能偏回红色或灰色。
+    #[test]
+    fn palettes_are_chestnut_hued() {
+        let hue_of = |c: egui::Color32| {
+            let (r, g, b) = (c.r() as f32, c.g() as f32, c.b() as f32);
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let d = max - min;
+            if d < 1.0 {
+                return 0.0; // 无彩色
+            }
+            let h = if (max - r).abs() < 0.5 {
+                60.0 * (((g - b) / d) % 6.0)
+            } else if (max - g).abs() < 0.5 {
+                60.0 * ((b - r) / d + 2.0)
+            } else {
+                60.0 * ((r - g) / d + 4.0)
+            };
+            (h + 360.0) % 360.0
+        };
+        for v in [visuals_light(), visuals_dark()] {
+            for (name, c) in [
+                ("画布", v.extreme_bg_color),
+                ("面板", v.panel_fill),
+                ("强调", v.selection.bg_fill),
+            ] {
+                let h = hue_of(c);
+                assert!(
+                    (10.0..=40.0).contains(&h),
+                    "{name} 的色相 {h:.0}° 不是栗色系（应在 10°–40°）"
+                );
+            }
+        }
+    }
+}

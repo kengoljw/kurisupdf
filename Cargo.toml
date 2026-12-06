@@ -1,0 +1,40 @@
+[package]
+name = "kurisupdf"
+version = "0.1.0"
+edition = "2021"
+description = "kurisupdf — 绿色版 PDF 图纸批注与测量工具"
+readme = "README.md"
+
+[[bin]]
+name = "kurisupdf"
+path = "src/main.rs"
+
+[dependencies]
+# PDFium 渲染内核（直接用 pdfium-render，自己管理 pdfium.dll，避免 pdfium-bundled 的版本漂移）
+pdfium-render = "0.9.6"
+# GUI 框架
+eframe = { version = "0.38", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+# 文件对话框
+rfd = "0.18"
+# 图像处理（阶段5像素吸附用；阶段0仅依赖）
+image = { version = "0.25", default-features = false, features = ["png"] }
+# 写回 PDF 的底层对象库（阶段4/5用；阶段0先声明）
+lopdf = "0.47"
+lyon_tessellation = "1.0.23"
+lyon_path = "1.0.19"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# PDF 加密（标准安全处理器 R4 + AES-128）：版本与 lopdf 依赖的保持一致，离线可用
+aes = "0.9.4"
+cbc = "0.2.1"
+md-5 = "0.11.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+

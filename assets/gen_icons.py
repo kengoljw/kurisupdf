@@ -1,0 +1,139 @@
+"""从 Tabler Icons（NAS 上的离线副本）生成 `src/icons_data.rs`。
+
+只做一件事：把每个 SVG 里真正描边用的路径取出来，拼成 Rust 静态数组。
+不做栅格化——描边由软件里的 lyon 现场三角化，任意尺寸/任意配色都清晰。
+
+用法：python assets/gen_icons.py
+"""
+
+import io
+import os
+import re
+
+TABLER = r"Y:\hermes\data\projects\it-tools\node_modules\@tabler\icons\icons\outline"
+
+# 命令名 → (Tabler 文件名, 中文悬停说明)
+ICONS = [
+    ("keyboard", "keyboard", "快捷键一览"),
+    ("eyedropper", "color-picker", "吸管取色"),
+    ("highlight", "highlight", "高亮选中文字"),
+    ("strikeout", "strikethrough", "删除线"),
+    ("open", "folder-open", "打开 PDF"),
+    ("sidebar", "layout-sidebar-left-expand", "侧边栏"),
+    ("prev", "chevron-left", "上一页"),
+    ("next", "chevron-right", "下一页"),
+    ("zoom_out", "zoom-out", "缩小"),
+    ("zoom_in", "zoom-in", "放大"),
+    ("fit_width", "arrows-horizontal", "适应宽度"),
+    ("fit_page", "maximize", "适合页面"),
+    ("fit_height", "arrows-vertical", "适合高度"),
+    ("rotate", "rotate-clockwise", "顺时针旋转 90°"),
+    ("continuous", "layout-rows", "连续模式"),
+    ("search", "search", "搜索"),
+    ("mode_select", "pointer", "标注模式（选择/画图）"),
+    ("mode_hand", "hand-stop", "手型模式（拖动页面）"),
+    ("mode_text", "cursor-text", "选字模式（选中即复制）"),
+    ("rect", "square", "矩形"),
+    ("ellipse", "circle", "椭圆"),
+    ("line", "line", "线段"),
+    ("arrow", "arrow-up-right", "箭头"),
+    ("polyline", "route", "折线"),
+    ("polygon", "polygon", "多边形"),
+    ("cloud", "cloud", "云线"),
+    ("label", "tag", "标签（带引线）"),
+    ("freehand", "pencil", "自由绘制"),
+    ("text", "typography", "文字"),
+    ("calibrate", "ruler-measure-2", "校准比例"),
+    ("measure_len", "ruler-3", "测长度"),
+    ("measure_area", "chart-area", "测面积"),
+    ("dimension", "dimensions", "尺寸标注"),
+    ("undo", "arrow-back-up", "撤销"),
+    ("redo", "arrow-forward-up", "重做"),
+    ("save", "device-floppy", "保存标注"),
+    ("export", "file-export", "写回 PDF"),
+    ("delete", "trash", "删除选中"),
+    ("clear", "eraser", "清空我的标注"),
+    ("snap", "magnet", "吸附"),
+    ("list", "list", "标注列表"),
+    ("csv", "file-spreadsheet", "导出 CSV"),
+    ("theme_dark", "moon", "深色"),
+    ("theme_light", "sun", "浅色"),
+    ("settings", "settings", "设置"),
+    ("help", "help-circle", "帮助"),
+    ("close", "x", "关闭"),
+    ("check", "check", "确定"),
+    ("minus", "minus", "最小化"),
+    ("window_max", "window-maximize", "最大化"),
+    ("more", "dots", "更多"),
+    ("pdf", "file-type-pdf", "PDF"),
+    ("lock", "lock", "加密"),
+    ("file", "file-text", "文件"),
+    ("pages", "file-stack", "页面"),
+    ("edit", "edit", "编辑"),
+    ("select_all", "select-all", "全选"),
+    ("copy", "copy", "复制"),
+    ("paste", "clipboard", "粘贴"),
+    ("photo", "photo", "导出图片"),
+    ("save_as", "file-download", "另存为"),
+    ("page_new", "file-plus", "插入空白页"),
+    ("page_import", "file-import", "从 PDF 插入页面"),
+]
+
+PATH_RE = re.compile(r"<path\b[^>]*>", re.S)
+ATTR_RE = re.compile(r'([a-zA-Z-]+)\s*=\s*"([^"]*)"')
+
+
+def path_data(svg: str):
+    out = []
+    for tag in PATH_RE.findall(svg):
+        attrs = dict(ATTR_RE.findall(tag))
+        d = attrs.get("d", "").strip()
+        if not d:
+            continue
+        # Tabler 的图标都带一个 stroke="none" 的背景方框，跳过它
+        if attrs.get("stroke") == "none" or attrs.get("fill") == "none" and d.startswith("M0 0"):
+            continue
+        if attrs.get("stroke") == "none":
+            continue
+        # 统一压缩空白
+        out.append(re.sub(r"\s+", " ", d))
+    return out
+
+
+def main():
+    rows = []
+    missing = []
+    for name, fname, _tip in ICONS:
+        path = os.path.join(TABLER, fname + ".svg")
+        if not os.path.exists(path):
+            missing.append(name)
+            continue
+        svg = io.open(path, encoding="utf-8").read()
+        ds = path_data(svg)
+        if not ds:
+            missing.append(name)
+            continue
+        rows.append((name, ds))
+
+    lines = [
+        "//! 图标路径数据（由 `assets/gen_icons.py` 从 Tabler Icons 生成，勿手改）。",
+        "//!",
+        "//! Tabler Icons 采用 MIT 许可：https://github.com/tabler/tabler-icons",
+        "",
+        "/// (名称, 24×24 视口内的 SVG 路径)",
+        "pub static ICONS: &[(&str, &[&str])] = &[",
+    ]
+    for name, ds in rows:
+        ds_s = ", ".join('"%s"' % d.replace('\\', '\\\\').replace('"', '\\"') for d in ds)
+        lines.append('    ("%s", &[%s]),' % (name, ds_s))
+    lines.append("];")
+    lines.append("")
+
+    io.open("src/icons_data.rs", "w", encoding="utf-8", newline="\n").write("\n".join(lines))
+    print("生成 %d 个图标 → src/icons_data.rs" % len(rows))
+    if missing:
+        print("缺失：", ", ".join(missing))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,576 @@
+//! 文件与页面操作：保存、另存为、加密保存、导出图片、提取/拆分页面。
+//!
+//! 从 `main.rs` 搬出来的第六阶段。铁律在这里体现得最直接：
+//! **绝不直接写用户的原文件** —— 先备份/写临时文件，再原子替换。
+
+use crate::doc_state::WorkingDoc;
+use crate::{
+    permute_index, temp_stamp, PageChange,
+};
+use kurisupdf::pdfguard;
+use pdfium_render::prelude::PdfRenderConfig;
+use std::sync::Arc;
+use eframe::egui;
+
+use crate::PdfApp;
+
+impl PdfApp {
+    // ===== 文件与页面操作 =====
+
+    /// 保存：内存里的页面改动写回原 PDF（先备份一次），再存标注侧车。
+    pub(crate) fn save_all(&mut self) {
+        let Some(path) = self.doc_path.clone() else {
+            self.toast("先打开一个 PDF");
+            return;
+        };
+        let dirty = self.working.as_ref().map(|w| w.dirty).unwrap_or(false);
+        if dirty {
+            let bak = self.backup_once();
+            let res = {
+                let w = self.working.as_mut().unwrap();
+                match self.password.clone() {
+                    Some(pw) if !pw.is_empty() => {
+                        kurisupdf::pdfcrypt::save_encrypted(&w.doc, &path, &pw)
+                    }
+                    _ => w
+                        .doc
+                        .save(&path)
+                        .map(|_| ())
+                        .map_err(|e| format!("保存失败：{e}")),
+                }
+            };
+            match res {
+                Ok(_) => {
+                    if let Some(w) = self.working.as_mut() {
+                        w.dirty = false;
+                    }
+                    let extra = bak
+                        .map(|b| {
+                            format!(
+                                "（原文件已备份为 {}）",
+                                b.file_name().unwrap_or_default().to_string_lossy()
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.toast(format!("已保存 PDF{extra}"));
+                }
+                Err(e) => {
+                    self.toast(format!("保存失败：{e}"));
+                    return;
+                }
+            }
+        }
+        if self.save_path.is_some() {
+            self.save_project_now();
+            self.saved_hash = self.annot.user_hash();
+            self.save_dirty = None;
+            if !dirty {
+                self.toast("已保存");
+            }
+        }
+    }
+
+    /// 备份一次原文件（`<名字>.bak.pdf`，已存在就不覆盖）。
+    pub(crate) fn backup_once(&self) -> Option<std::path::PathBuf> {
+        let src = self.doc_path.as_ref()?;
+        let dir = src.parent()?;
+        let stem = src.file_stem()?.to_string_lossy().to_string();
+        let bak = dir.join(format!("{stem}.bak.pdf"));
+        if !bak.exists() {
+            let _ = std::fs::copy(src, &bak);
+        }
+        Some(bak)
+    }
+
+    /// 页数变化后把标注的页码跟着挪（否则标注会跑到别的页上）。
+    pub(crate) fn remap_annot_pages(&mut self, f: impl Fn(usize) -> Option<usize>) {
+        let mut keep = Vec::new();
+        for mut a in std::mem::take(&mut self.annot.items) {
+            if let Some(p) = f(a.page) {
+                a.page = p;
+                keep.push(a);
+            }
+        }
+        self.annot.items = keep;
+        self.annot.selected = None;
+        self.annot.multi.clear();
+        self.save_dirty = Some(std::time::Instant::now());
+    }
+
+    /// 为某个 PDF 建一份内存工作副本（加密文档先解密）。
+    pub(crate) fn make_working(path: &std::path::Path, password: Option<&str>) -> Option<WorkingDoc> {
+        let doc = kurisupdf::pdfedit::load_with_password(path, password).ok()?;
+        let temp = std::env::temp_dir().join(format!(
+            "kurisupdf-work-{}-{}.pdf",
+            std::process::id(),
+            temp_stamp()
+        ));
+        Some(WorkingDoc {
+            doc,
+            temp,
+            dirty: false,
+        })
+    }
+
+    /// 把内存工作副本写进临时镜像，再让 pdfium 从镜像重新读一遍。
+    pub(crate) fn sync_working_to_view(&mut self, ctx: &egui::Context) {
+        let Some(w) = self.working.as_mut() else {
+            return;
+        };
+        if let Err(e) = w.doc.save(&w.temp) {
+            self.toast(format!("生成临时文件失败：{e}"));
+            return;
+        }
+        let temp = w.temp.clone();
+        self.load_view_from(&temp, None, ctx);
+    }
+
+    /// 让 pdfium 从指定文件重建视图（临时镜像，不碰原文件）。
+    pub(crate) fn load_view_from(
+        &mut self,
+        path: &std::path::Path,
+        password: Option<&str>,
+        ctx: &egui::Context,
+    ) {
+        let Some(pdfium) = self.pdfium else { return };
+        let _guard = pdfguard::lock();
+        let doc = match pdfium.load_pdf_from_file(path, password) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(format!("重新打开失败：{e}"));
+                return;
+            }
+        };
+        self.page_count = doc.pages().len() as usize;
+        self.page_dims.clear();
+        for i in 0..self.page_count {
+            let dims = match doc.pages().get(i as i32) {
+                Ok(p) => (p.width().value, p.height().value),
+                Err(_) => (595.0, 842.0),
+            };
+            self.page_dims.push(dims);
+        }
+        drop(_guard);
+        self.page_index = self.page_index.min(self.page_count.saturating_sub(1));
+        self.page_textures.clear();
+        self.region_tex.clear();
+        self.region_requested.clear();
+        // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会
+        self.region_unavailable = false;
+        self.region_sent_at = None;
+        self.requested.clear();
+        self.drag = None;
+        self.snap_hint = None;
+        self.doc_gen = self.doc_gen.wrapping_add(1);
+        let doc = Arc::new(doc);
+        self.renderer.set_doc(doc.clone());
+        let src = self.region_src();
+        self.renderer.set_src(src.clone());
+        self.region_renderer.set_src(src);
+        self.sidebar.set_document(&doc, ctx);
+        self.doc = Some(doc);
+        self.request_render();
+    }
+
+    /// 页面级编辑的统一入口：**只改内存工作副本**，提示用户按 Ctrl+S 保存。
+    pub(crate) fn apply_page_edit(
+        &mut self,
+        ctx: &egui::Context,
+        f: impl FnOnce(&mut lopdf::Document) -> Result<(String, PageChange), String>,
+    ) {
+        if self.working.is_none() {
+            let Some(path) = self.doc_path.clone() else {
+                self.toast("先打开一个 PDF");
+                return;
+            };
+            let t0 = std::time::Instant::now();
+            self.working = Self::make_working(&path, self.password.as_deref());
+            if std::env::var("KURISU_TIMING").is_ok() {
+                eprintln!("TIMING 建工作副本 {}ms", t0.elapsed().as_millis());
+            }
+            if self.working.is_none() {
+                self.toast("这个 PDF 无法编辑（内部解析失败）");
+                return;
+            }
+        }
+        let res = {
+            let w = self.working.as_mut().unwrap();
+            let r = f(&mut w.doc);
+            if r.is_ok() {
+                w.dirty = true;
+            }
+            r
+        };
+        match res {
+            Ok((msg, delta)) => {
+                match delta {
+                    PageChange::None => {}
+                    PageChange::Insert { at, n } => {
+                        self.remap_annot_pages(|p| Some(if p >= at { p + n } else { p }));
+                    }
+                    PageChange::Delete { at } => {
+                        self.remap_annot_pages(|p| match p.cmp(&at) {
+                            std::cmp::Ordering::Less => Some(p),
+                            std::cmp::Ordering::Equal => None,
+                            std::cmp::Ordering::Greater => Some(p - 1),
+                        });
+                    }
+                    PageChange::Move { from, to } => {
+                        self.remap_annot_pages(|p| Some(permute_index(p, from, to)));
+                    }
+                }
+                self.sync_working_to_view(ctx);
+                self.toast(format!("{msg} · 改动只在内存里，Ctrl+S 保存"));
+            }
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// 在当前页之后插入一张同样大小的空白页。
+    pub(crate) fn insert_blank_page(&mut self, ctx: &egui::Context) {
+        let (w, h) = self
+            .page_dims
+            .get(self.page_index)
+            .copied()
+            .unwrap_or((595.0, 842.0));
+        let at = self.page_index + 1;
+        self.apply_page_edit(ctx, move |doc| {
+            kurisupdf::pdfedit::insert_blank_page(doc, at, w, h)?;
+            Ok((
+                format!("已在第 {} 页后插入空白页", at),
+                PageChange::Insert { at, n: 1 },
+            ))
+        });
+    }
+
+    /// 从另一个 PDF 把页面插到当前页之后。
+    pub(crate) fn insert_pages_from_pdf(&mut self, ctx: &egui::Context) {
+        let Some(src_path) = rfd::FileDialog::new()
+            .add_filter("PDF 文档", &["pdf"])
+            .set_title("选择要插入的 PDF")
+            .pick_file()
+        else {
+            return;
+        };
+        let src = match kurisupdf::pdfedit::load(&src_path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(e);
+                return;
+            }
+        };
+        let at = self.page_index + 1;
+        self.apply_page_edit(ctx, move |doc| {
+            let n = kurisupdf::pdfedit::insert_pages_from(doc, at, &src, None)?;
+            Ok((
+                format!(
+                    "已插入 {n} 页（来自 {}）",
+                    src_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                ),
+                PageChange::Insert { at, n },
+            ))
+        });
+    }
+
+    pub(crate) fn delete_current_page(&mut self, ctx: &egui::Context) {
+        let at = self.page_index;
+        self.apply_page_edit(ctx, move |doc| {
+            kurisupdf::pdfedit::delete_page(doc, at)?;
+            Ok((
+                format!("已删除第 {} 页", at + 1),
+                PageChange::Delete { at },
+            ))
+        });
+        self.page_index = self.page_index.min(self.page_count.saturating_sub(1));
+    }
+
+    pub(crate) fn rotate_current_page(&mut self, ctx: &egui::Context) {
+        let at = self.page_index;
+        self.apply_page_edit(ctx, move |doc| {
+            let deg = kurisupdf::pdfedit::rotate_page(doc, at, 90)?;
+            Ok((
+                format!("第 {} 页已旋转到 {deg}°", at + 1),
+                PageChange::None,
+            ))
+        });
+    }
+
+    /// 另存为一份加密 PDF（用内存里的工作副本，所以未保存的页面改动也会带上）。
+    pub(crate) fn save_as_encrypted(&mut self, src: &std::path::Path, password: &str) {
+        if password.is_empty() {
+            self.toast("密码不能为空");
+            return;
+        }
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document".into());
+        let Some(dst) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}-encrypted.pdf"))
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        let res = match &self.working {
+            Some(w) => kurisupdf::pdfcrypt::save_encrypted(&w.doc, &dst, password),
+            None => match kurisupdf::pdfedit::load_with_password(src, self.password.as_deref()) {
+                Ok(doc) => kurisupdf::pdfcrypt::save_encrypted(&doc, &dst, password),
+                Err(e) => Err(e),
+            },
+        };
+        match res {
+            Ok(_) => self.toast(format!(
+                "已另存为加密 PDF → {}",
+                dst.file_name().unwrap_or_default().to_string_lossy()
+            )),
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// 另存为：把当前 PDF（含我的标注）写到新文件。
+    pub(crate) fn save_as_with_annots(&mut self) {
+        let Some(src) = self.doc_path.clone() else {
+            self.toast("先打开一个 PDF");
+            return;
+        };
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document".into());
+        let Some(dst) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}-copy.pdf"))
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        if dst == src {
+            self.toast("这就是原文件，请换个名字");
+            return;
+        }
+        // 有未保存的页面改动就先落一份临时明文，保证「另存为」带的是最新内容
+        let mut staging: Option<std::path::PathBuf> = None;
+        let src = if let Some(w) = &self.working {
+            if w.dirty {
+                let tmp = std::env::temp_dir().join(format!(
+                    "kurisupdf-saveas-{}-{}.pdf",
+                    std::process::id(),
+                    temp_stamp()
+                ));
+                let mut copy = w.doc.clone();
+                match copy.save(&tmp) {
+                    Ok(_) => {
+                        staging = Some(tmp.clone());
+                        tmp
+                    }
+                    Err(_) => src,
+                }
+            } else {
+                src
+            }
+        } else {
+            src
+        };
+
+        // 有我的标注就顺手写进去，保存出来的是「能直接给别人的一份」
+        let mine: Vec<_> = self
+            .annot
+            .items
+            .iter()
+            .filter(|a| !a.from_pdf)
+            .cloned()
+            .collect();
+        let name = dst.file_name().unwrap_or_default().to_string_lossy().to_string();
+        if mine.is_empty() {
+            match std::fs::copy(&src, &dst) {
+                Ok(_) => self.toast(format!("已另存为 {name}")),
+                Err(e) => self.toast(format!("另存为失败：{e}")),
+            }
+        } else {
+            match kurisupdf::pdfwrite::write_annotations(
+                &src,
+                &dst,
+                &self.annot.items,
+                self.password.as_deref(),
+                &self.symbols,
+            ) {
+                Ok(r) => self.toast(format!("已另存为 {name}（含 {} 个标注）", r.written)),
+                Err(e) => self.toast(format!("另存为失败：{e}")),
+            }
+        }
+        if let Some(tmp) = staging {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+
+    /// 导出为图片：每页一张 PNG（2 倍分辨率）。
+    pub(crate) fn export_images(&mut self) {
+        let Some(path) = self.doc_path.clone() else {
+            self.toast("先打开一个 PDF");
+            return;
+        };
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("选择导出目录")
+            .pick_folder()
+        else {
+            return;
+        };
+        let Some(pdfium) = self.pdfium else {
+            self.toast("PDFium 未加载");
+            return;
+        };
+        let doc = match pdfium.load_pdf_from_file(&path, self.password.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(format!("导出失败：{e}"));
+                return;
+            }
+        };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "page".into());
+        let _guard = pdfguard::lock();
+        let n = doc.pages().len();
+        let mut ok = 0usize;
+        for i in 0..n {
+            let Ok(page) = doc.pages().get(i) else { continue };
+            let width = (page.width().value * 2.0).round().max(16.0) as i32;
+            let cfg = PdfRenderConfig::new().set_target_width(width);
+            let Ok(bitmap) = page.render_with_config(&cfg) else {
+                continue;
+            };
+            let Ok(img) = bitmap.as_image() else { continue };
+            let out = dir.join(format!("{stem}-{:03}.png", i + 1));
+            if img.save(&out).is_ok() {
+                ok += 1;
+            }
+        }
+        if ok == 0 {
+            self.toast("导出失败：没有生成任何图片");
+        } else {
+            self.toast(format!(
+                "已导出 {ok} 张 PNG → {}",
+                dir.display()
+            ));
+        }
+    }
+
+    /// 解析页码范围："1-3,5,8-10" ；空串表示全部。
+    pub(crate) fn parse_page_range(text: &str, total: usize) -> Result<Vec<u32>, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok((1..=total as u32).collect());
+        }
+        let mut out = Vec::new();
+        for part in text.split([',', '，', ' ']).filter(|p| !p.trim().is_empty()) {
+            let part = part.trim();
+            if let Some((a, b)) = part.split_once('-') {
+                let a: usize = a.trim().parse().map_err(|_| format!("看不懂：{part}"))?;
+                let b: usize = b.trim().parse().map_err(|_| format!("看不懂：{part}"))?;
+                if a == 0 || b < a || b > total {
+                    return Err(format!("页码越界：{part}（共 {total} 页）"));
+                }
+                out.extend(a as u32..=b as u32);
+            } else {
+                let p: usize = part.parse().map_err(|_| format!("看不懂：{part}"))?;
+                if p == 0 || p > total {
+                    return Err(format!("页码越界：{part}（共 {total} 页）"));
+                }
+                out.push(p as u32);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        if out.is_empty() {
+            return Err("没有选中任何页".into());
+        }
+        Ok(out)
+    }
+
+    /// 提取指定页为新的 PDF。
+    pub(crate) fn extract_pages_to(&mut self, pages: &[u32]) {
+        let Some(src_path) = self.doc_path.clone() else {
+            self.toast("先打开一个 PDF");
+            return;
+        };
+        let src = match kurisupdf::pdfedit::load_with_password(&src_path, self.password.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(e);
+                return;
+            }
+        };
+        let stem = src_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "pages".into());
+        let Some(dst) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}-提取.pdf"))
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        match kurisupdf::pdfedit::extract(&src, pages) {
+            Ok(mut doc) => match kurisupdf::pdfedit::save(&mut doc, &dst) {
+                Ok(_) => self.toast(format!(
+                    "已提取 {} 页 → {}",
+                    pages.len(),
+                    dst.file_name().unwrap_or_default().to_string_lossy()
+                )),
+                Err(e) => self.toast(e),
+            },
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// 把当前 PDF 按每 N 页拆成多个文件。
+    pub(crate) fn split_pages(&mut self, per_file: usize) {
+        let Some(src_path) = self.doc_path.clone() else {
+            self.toast("先打开一个 PDF");
+            return;
+        };
+        let src = match kurisupdf::pdfedit::load_with_password(&src_path, self.password.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(e);
+                return;
+            }
+        };
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("选择拆分后的保存目录")
+            .pick_folder()
+        else {
+            return;
+        };
+        let name = src_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "split.pdf".into());
+        match kurisupdf::pdfedit::split_to_files(&src, &name, &dir, per_file) {
+            Ok(files) => self.toast(format!("已拆成 {} 个文件 → {}", files.len(), dir.display())),
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// 把第 from 页移动到第 to 页（拖拽缩略图）。
+    pub(crate) fn move_page(&mut self, from: usize, to: usize, ctx: &egui::Context) {
+        if from == to || from >= self.page_count || to >= self.page_count {
+            return;
+        }
+        self.page_index = to;
+        self.apply_page_edit(ctx, move |doc| {
+            kurisupdf::pdfedit::move_page(doc, from, to)?;
+            Ok((
+                format!("已把第 {} 页移动到第 {} 页", from + 1, to + 1),
+                PageChange::Move { from, to },
+            ))
+        });
+    }
+
+}

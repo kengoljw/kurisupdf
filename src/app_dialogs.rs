@@ -1,0 +1,841 @@
+//! 各类对话框：设置、快捷键、帮助、密码、页码范围、图库、文字编辑、PDFium 提示。
+//!
+//! 从 `main.rs` 搬出来的第五阶段。它们都是"弹一个窗口、读状态、改一个状态"。
+
+use crate::{
+    mode_shortcut, num_cursor, trim_num, PageDialogMode, PwdMode, ScaleMode, KEYMAP,
+    STANDARD_SCALES,
+};
+use eframe::egui;
+use kurisupdf::annotations::{fmt_value, units_to_mm, MeasureUnit, Tool};
+
+use crate::PdfApp;
+
+impl PdfApp {
+    pub(crate) fn pdfium_help_window(&mut self, ctx: &egui::Context) {
+        if self.pdfium.is_some() || self.pdfium_help_dismissed {
+            return;
+        }
+        let mut close = false;
+        egui::Window::new("需要 PDFium 渲染库")
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(egui::pos2(360.0, 200.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label("本程序用 PDFium 渲染 PDF，需要 pdfium.dll（Windows x64）。");
+                ui.label(
+                    egui::RichText::new(
+                        "把 pdfium.dll 放到程序同目录，或放在程序旁的 lib/bin/ 下即可自动加载。",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("选择 pdfium.dll…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PDFium 动态库", &["dll"])
+                            .pick_file()
+                        {
+                            self.try_bind_pdfium(&path);
+                        }
+                    }
+                    if ui.button("知道了").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            // 关闭只是隐藏，下次启动还会提示
+            self.pdfium_help_dismissed = true;
+        }
+    }
+
+    /// 比例尺校准弹窗：输入两点的真实长度。
+    pub(crate) fn calib_window(&mut self, ctx: &egui::Context) {
+        let Some((page, a, b, mut text)) = self.calib_dialog.take() else {
+            return;
+        };
+        let dist_pt = a.dist(&b).max(1e-6);
+        let mut unit = self.annot.measure_unit;
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+
+        egui::Window::new("校准比例尺")
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(egui::pos2(420.0, 220.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(260.0);
+                ui.label(format!("图上两点距离：{dist_pt:.2} pt"));
+                ui.horizontal(|ui| {
+                    ui.label("实际长度");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut text)
+                            .desired_width(90.0)
+                            .hint_text("例如 100"),
+                    );
+                    egui::ComboBox::from_id_salt("calib_unit")
+                        .selected_text(unit.label())
+                        .width(56.0)
+                        .show_ui(ui, |ui| {
+                            for opt in MeasureUnit::ALL {
+                                ui.selectable_value(&mut unit, opt, opt.label());
+                            }
+                        });
+                });
+                ui.label(
+                    egui::RichText::new("输入图纸上标注的真实尺寸，之后所有测量都按这个比例")
+                        .small()
+                        .weak(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("确定").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    apply = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+            });
+
+        if apply {
+            match text.trim().parse::<f32>() {
+                Ok(v) if v > 0.0 => {
+                    let mm = units_to_mm(v, unit);
+                    self.annot.scale.mm_per_pt = mm / dist_pt;
+                    self.annot.measure_unit = unit;
+                    self.annot.scale.desc = format!(
+                        "两点标定：{:.2}pt = {}",
+                        dist_pt,
+                        fmt_value(v, 2, unit)
+                    );
+                    self.scale_mode = ScaleMode::Measure;
+                    self.begin_edit();
+                    self.toast(format!("比例已标定：1pt = {:.4} mm", self.annot.scale.mm_per_pt));
+                }
+                _ => {
+                    self.toast("校准失败：请输入正数");
+                    self.calib_dialog = Some((page, a, b, text));
+                }
+            }
+        } else if !cancel && open {
+            self.calib_dialog = Some((page, a, b, text));
+        }
+    }
+
+    /// F1 帮助浮层。
+    pub(crate) fn help_window(&mut self, ctx: &egui::Context) {
+        if !self.show_help {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("帮助 · 快捷键")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(egui::pos2(320.0, 120.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                egui::Grid::new("help_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v) in [
+                            ("G / H / F", "标注模式 / 手型模式 / 文字（选字）模式"),
+                            ("右键", "切换 标注 / 手型 / 选字 模式"),
+                            ("← → ↑ ↓ / 滚轮", "平移"),
+                            ("PageUp / PageDown", "翻页（连续模式下翻一屏）"),
+                            ("Home / End", "首页 / 末页"),
+                            ("+ / -", "放大 / 缩小"),
+                            ("0", "实际大小 100%"),
+                            ("Ctrl+1 / Ctrl+2", "适应宽度 / 适合页面"),
+                            ("R", "顺时针旋转视图 90°"),
+                            ("Ctrl+滚轮", "以指针为锚点缩放"),
+                            ("Delete", "删除选中顶点"),
+                            ("Ctrl+Z / Ctrl+Y", "撤销 / 重做"),
+                            ("Ctrl+S", "保存标注到项目文件"),
+                            ("Ctrl+D", "原地复制选中标注"),
+                            ("Ctrl+A", "全选我的标注"),
+                            ("Ctrl+C / Ctrl+V", "复制 / 粘贴标注（有文字选中时优先复制文字）"),
+                            ("Ctrl+] / Ctrl+[", "上移 / 下移一层"),
+                            ("Ctrl+W", "关闭当前标签页"),
+                            ("Ctrl+Tab", "切换标签页（Shift 反向）"),
+                            ("Ctrl+Shift+S", "另存为（含标注）"),
+                            ("Ctrl＋键盘图标菜单", "设置 / 快捷键与全部功能一览"),
+                            ("Esc", "取消当前操作 / 关闭弹窗"),
+                            ("Alt（拖动时）", "临时关闭吸附"),
+                            ("Shift（画线时）", "约束到 0° / 45° / 90°"),
+                            ("F1", "打开 / 关闭本帮助"),
+                        ] {
+                            ui.label(egui::RichText::new(k).strong());
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+            });
+        self.show_help = open;
+    }
+
+    /// 文字内容编辑弹窗。
+    /// 把文字编辑框里的内容写回标注并关闭编辑框。
+    pub(crate) fn commit_text_editor(&mut self) {
+        let Some(ed) = self.text_editor.take() else {
+            return;
+        };
+        self.begin_edit();
+        if let Some(a) = self.annot.get_mut(ed.id) {
+            if let Some(t) = a.shape.text_mut() {
+                *t = ed.text;
+            }
+        }
+        self.editor_rect = None;
+    }
+
+    pub(crate) fn text_editor_window(&mut self, ctx: &egui::Context) {
+        let Some(mut ed) = self.text_editor.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+
+        let win = egui::Window::new("编辑文字")
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(egui::pos2(340.0, 180.0))
+            .default_width(340.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut ed.text)
+                        .desired_rows(4)
+                        .desired_width(320.0)
+                        .hint_text("输入文字内容…"),
+                );
+                if !resp.has_focus() {
+                    resp.request_focus();
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("确定").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                    ui.label(
+                        egui::RichText::new("Ctrl+Enter 确定 · Esc 取消 · 点画布也能确定")
+                            .small()
+                            .weak(),
+                    );
+                });
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
+                    apply = true;
+                }
+            });
+
+        self.editor_rect = win.map(|w| w.response.rect);
+
+        if apply {
+            self.text_editor = Some(ed);
+            self.commit_text_editor();
+            return;
+        }
+        if cancel || !open {
+            self.editor_rect = None;
+            return;
+        }
+        self.text_editor = Some(ed);
+    }
+
+    /// 还没打开文档时的画布：整块都能点，点了就弹文件选择。
+    /// 加密 PDF 的密码输入框。
+    pub(crate) fn pwd_window(&mut self, ctx: &egui::Context) {
+        if self.pwd_dialog.is_none() {
+            return;
+        }
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        if let Some(d) = &mut self.pwd_dialog {
+            egui::Window::new("需要密码")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_pos(egui::pos2(470.0, 240.0))
+                .show(ctx, |ui| {
+                    ui.label(&d.message);
+                    ui.label(
+                        egui::RichText::new(d.path.display().to_string())
+                            .small()
+                            .weak(),
+                    );
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut d.text)
+                            .password(true)
+                            .hint_text("密码")
+                            .desired_width(230.0),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("打开").clicked() {
+                            submit = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+        if submit {
+            let (path, pwd, mode) = {
+                let d = self.pwd_dialog.as_ref().unwrap();
+                (d.path.clone(), d.text.clone(), d.mode)
+            };
+            if mode == PwdMode::NewPassword {
+                self.pwd_dialog = None;
+                self.save_as_encrypted(&path, &pwd);
+                return;
+            }
+            self.password = Some(pwd);
+            self.open_pdf(&path, ctx);
+            if self.doc.is_some() {
+                self.pwd_dialog = None;
+                self.toast("已解锁");
+            } else if let Some(d) = &mut self.pwd_dialog {
+                d.message = "密码不对，再试一次".to_string();
+                d.text.clear();
+            }
+        } else if cancel || !open {
+            self.pwd_dialog = None;
+            self.password = None;
+            // 这个标签没打开成功，收掉它
+            if self.doc.is_none() && !self.tabs.is_empty() {
+                self.close_tab(self.active_tab);
+            }
+        }
+    }
+
+    /// 提取 / 拆分页面对话框。
+    pub(crate) fn page_dialog_window(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.page_dialog.as_ref() else {
+            return;
+        };
+        let mode = d.mode;
+        let total = self.page_count;
+        let mut open = true;
+        let mut ok = false;
+        let mut cancel = false;
+        let mut error = d.error.clone();
+        let mut range = d.range.clone();
+        let mut per_file = d.per_file;
+        egui::Window::new(match mode {
+            PageDialogMode::Extract => "提取页面",
+            PageDialogMode::Split => "拆分文件",
+        })
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(egui::pos2(450.0, 220.0))
+        .show(ctx, |ui| {
+            match mode {
+                PageDialogMode::Extract => {
+                    ui.label(format!("共 {total} 页。要提取哪些页？留空 = 全部"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut range)
+                            .hint_text("例：1-3,5")
+                            .desired_width(200.0),
+                    );
+                    ui.label(egui::RichText::new("提取结果会存成一个新的 PDF").small().weak());
+                }
+                PageDialogMode::Split => {
+                    ui.label(format!("共 {total} 页。每个文件放几页？"));
+                    num_cursor(&ui.add(
+                        egui::DragValue::new(&mut per_file).range(1..=total.max(1) as i32),
+                    ));
+                    ui.label(
+                        egui::RichText::new("选一个目录，会生成 <名字>-01.pdf、-02.pdf …")
+                            .small()
+                            .weak(),
+                    );
+                }
+            }
+            if let Some(e) = &error {
+                ui.label(egui::RichText::new(e).color(ui.visuals().error_fg_color));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("确定").clicked() {
+                    ok = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if ok {
+            match mode {
+                PageDialogMode::Extract => match Self::parse_page_range(&range, total) {
+                    Ok(pages) => {
+                        self.page_dialog = None;
+                        self.extract_pages_to(&pages);
+                    }
+                    Err(e) => error = Some(e),
+                },
+                PageDialogMode::Split => {
+                    self.page_dialog = None;
+                    self.split_pages(per_file.max(1) as usize);
+                }
+            }
+        }
+        if cancel || !open {
+            self.page_dialog = None;
+        } else if let Some(d) = &mut self.page_dialog {
+            d.range = range;
+            d.per_file = per_file;
+            d.error = error;
+        }
+    }
+
+    /// 设置面板：比例 / 单位 / 小数 / 显示项 / 界面缩放。
+    /// 「快捷键与全部功能」：把 KEYMAP 整张表按分组列出来，可搜索。
+    /// G / H / F 切换三种浏览模式（带了 Ctrl / Alt 就不管，留给别的快捷键）。
+    pub(crate) fn apply_mode_keys(&mut self, ctx: &egui::Context) {
+        let (mods_free, pressed) = ctx.input(|i| {
+            (
+                !i.modifiers.command && !i.modifiers.alt,
+                [egui::Key::G, egui::Key::H, egui::Key::F]
+                    .into_iter()
+                    .find(|k| i.key_pressed(*k)),
+            )
+        });
+        if !mods_free {
+            return;
+        }
+        if let Some(tool) = pressed.and_then(mode_shortcut) {
+            if self.annot.tool != tool {
+                self.set_tool(tool);
+            }
+        }
+    }
+
+    pub(crate) fn shortcuts_window(&mut self, ctx: &egui::Context) {
+        if !self.show_shortcuts {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("快捷键与全部功能")
+            .open(&mut open)
+            .default_pos(egui::pos2(420.0, 120.0))
+            .default_width(430.0)
+            .default_height(520.0)
+            .resizable(true)
+            .vscroll(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("搜索");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.shortcuts_filter)
+                            .hint_text("功能名或快捷键，如 撤销 / Ctrl+S")
+                            .desired_width(260.0),
+                    );
+                    if ui.small_button("清除").clicked() {
+                        self.shortcuts_filter.clear();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("没有快捷键的功能，用工具栏按钮 / 右键菜单 / 属性面板操作")
+                        .small()
+                        .weak(),
+                );
+                ui.separator();
+                let kw = self.shortcuts_filter.trim().to_lowercase();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut any = false;
+                        for (group, items) in KEYMAP {
+                            let hits: Vec<&(&str, &str)> = items
+                                .iter()
+                                .filter(|(n, k)| {
+                                    kw.is_empty()
+                                        || n.to_lowercase().contains(&kw)
+                                        || k.to_lowercase().contains(&kw)
+                                })
+                                .collect();
+                            if hits.is_empty() {
+                                continue;
+                            }
+                            any = true;
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(*group).strong());
+                            egui::Grid::new(*group)
+                                .num_columns(2)
+                                .spacing([12.0, 2.0])
+                                .min_col_width(0.0)
+                                .show(ui, |ui| {
+                                    for (name, keys) in hits {
+                                        ui.label(*name);
+                                        let is_bound = *keys != "—";
+                                        let mut rt = egui::RichText::new(*keys).monospace();
+                                        if is_bound {
+                                            rt = rt.strong();
+                                        } else {
+                                            rt = rt.weak();
+                                        }
+                                        ui.label(rt);
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                        if !any {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("没有匹配的功能").weak(),
+                            );
+                        }
+                    });
+            });
+        self.show_shortcuts = open;
+    }
+
+    /// 建筑图库：按分类列出符号，点一下选中、再点画布落位。
+    pub(crate) fn symbols_window(&mut self, ctx: &egui::Context) {
+        if !self.show_symbols {
+            return;
+        }
+        let mut open = true;
+        let mut chosen: Option<String> = None;
+        let scr = ctx.content_rect();
+        let pos = egui::pos2(
+            (scr.center().x - 300.0).clamp(scr.left() + 16.0, scr.right() - 300.0),
+            (scr.top() + 110.0).max(scr.top() + 40.0),
+        );
+        let mut cat = self.symbol_category;
+        egui::Window::new("建筑图库")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_pos(pos)
+            .default_width(288.0)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(cat.is_none(), "全部")
+                        .clicked()
+                    {
+                        cat = None;
+                    }
+                    for c in kurisupdf::symbols::SymbolCategory::ALL {
+                        if ui.selectable_label(cat == Some(c), c.label()).clicked() {
+                            cat = Some(c);
+                        }
+                    }
+                });
+                ui.separator();
+
+                let items: Vec<kurisupdf::symbols::SymbolDef> = self
+                    .symbols
+                    .all()
+                    .into_iter()
+                    .filter(|d| cat.is_none_or(|c| d.category == c))
+                    .cloned()
+                    .collect();
+                if items.is_empty() {
+                    ui.weak("这个分类下还没有符号。把 .kurisu-symbol.json 放进程序目录的 symbols/ 里。");
+                }
+
+                egui::ScrollArea::vertical()
+                    .max_height(400.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for def in &items {
+                            let selected = self.pending_symbol.as_deref() == Some(def.id.as_str());
+                            let row = ui.horizontal(|ui| {
+                                // 预览：把归一化路径画进 34×26 的小框
+                                let (rect, _) =
+                                    ui.allocate_exact_size(egui::vec2(34.0, 26.0), egui::Sense::hover());
+                                let p = ui.painter_at(rect.shrink(2.0));
+                                let inner = rect.shrink(3.0);
+                                for path in &def.paths {
+                                    let pts: Vec<egui::Pos2> = path
+                                        .points
+                                        .iter()
+                                        .map(|(u, v)| {
+                                            egui::pos2(
+                                                inner.left() + u * inner.width(),
+                                                // 符号是 y 向上，屏幕 y 向下
+                                                inner.bottom() - v * inner.height(),
+                                            )
+                                        })
+                                        .collect();
+                                    if pts.len() < 2 {
+                                        continue;
+                                    }
+                                    let stroke = egui::Stroke::new(
+                                        1.2,
+                                        if selected { ui.visuals().selection.bg_fill } else { ui.visuals().text_color() },
+                                    );
+                                    if path.filled {
+                                        p.add(egui::Shape::convex_polygon(
+                                            pts.clone(),
+                                            stroke.color.gamma_multiply(0.25),
+                                            stroke,
+                                        ));
+                                    } else if path.closed {
+                                        p.add(egui::Shape::closed_line(pts, stroke));
+                                    } else {
+                                        p.add(egui::Shape::line(pts, stroke));
+                                    }
+                                }
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(&def.name).strong());
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} · {}",
+                                            def.category.label(),
+                                            def.id
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                });
+                            });
+                            let resp = ui.interact(
+                                row.response.rect,
+                                ui.scope_id().with(&def.id),
+                                egui::Sense::click(),
+                            );
+                            if resp.clicked() {
+                                chosen = Some(def.id.clone());
+                            }
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui.separator();
+                        }
+                    });
+
+                ui.separator();
+                match self.pending_symbol.clone() {
+                    Some(id) => {
+                        let mut cancel = false;
+                        ui.horizontal(|ui| {
+                            ui.label(format!("已选 {}：点画布落位", id));
+                            if ui.small_button("取消").clicked() {
+                                cancel = true;
+                            }
+                        });
+                        if cancel {
+                            self.pending_symbol = None;
+                        }
+                    }
+                    None => {
+                        ui.weak("点一个符号，然后在图纸上单击放置（可连续放）。");
+                    }
+                }
+            });
+        self.show_symbols = open;
+        self.symbol_category = cat;
+        if let Some(id) = chosen {
+            self.pending_symbol = Some(id);
+        }
+    }
+
+    pub(crate) fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = true;
+        // 不要贴在左上角：默认放在窗口水平居中、工具栏下方一点
+        let scr = ctx.content_rect();
+        let win_w = 312.0;
+        let pos = egui::pos2(
+            (scr.center().x - win_w * 0.5).clamp(scr.left() + 16.0, scr.right() - win_w - 16.0),
+            (scr.top() + 96.0).max(scr.top() + 40.0),
+        );
+        egui::Window::new("设置")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_pos(pos)
+            .default_width(win_w)
+            .show(ctx, |ui| {
+                // ---- 比例尺：两种确定方式 ----
+                ui.label(egui::RichText::new("比例尺").small().weak());
+                ui.radio_value(
+                    &mut self.scale_mode,
+                    ScaleMode::Pick,
+                    "直接选择图纸比例",
+                );
+                if self.scale_mode == ScaleMode::Pick {
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        let cur = format!("1:{}", trim_num(self.scale_ratio));
+                        egui::ComboBox::from_id_salt("scale_preset")
+                            .selected_text(cur)
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for n in STANDARD_SCALES {
+                                    let selected =
+                                        (self.scale_ratio - n).abs() < 1e-3;
+                                    if ui.selectable_label(selected, format!("1:{}", trim_num(n))).clicked()
+                                    {
+                                        self.scale_ratio = n;
+                                        self.apply_scale_ratio(n);
+                                    }
+                                }
+                            });
+                        ui.label("自定义 1:");
+                        let mut n = self.scale_ratio;
+                        let r = ui.add(
+                            egui::DragValue::new(&mut n)
+                                .range(0.01..=100000.0)
+                                .speed(0.5)
+                                .max_decimals(2),
+                        );
+                        if num_cursor(&r).changed() {
+                            self.scale_ratio = n;
+                            self.apply_scale_ratio(n);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        ui.label(
+                            egui::RichText::new("照图纸标题栏里的 1:N 选就行")
+                                .small()
+                                .weak(),
+                        );
+                    });
+                }
+
+                ui.radio_value(
+                    &mut self.scale_mode,
+                    ScaleMode::Measure,
+                    "在图上量取两点",
+                );
+                if self.scale_mode == ScaleMode::Measure {
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        if ui
+                            .button("在图上量取…")
+                            .on_hover_text("点图纸上两点的位置，再输入它们之间的实际长度")
+                            .clicked()
+                        {
+                            self.set_tool(Tool::Calibrate);
+                            self.show_settings = false;
+                        }
+                        ui.label(
+                            egui::RichText::new("两点 + 实际长度")
+                                .small()
+                                .weak(),
+                        );
+                    });
+                }
+
+                ui.label(
+                    egui::RichText::new(format!(
+                        "当前 1pt = {:.4} mm（{}）",
+                        self.annot.scale.mm_per_pt, self.annot.scale.desc
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.collapsing("高级：直接输入 mm/pt", |ui| {
+                    ui.horizontal(|ui| {
+                        let mut mm = self.annot.scale.mm_per_pt;
+                        let r = ui.add(
+                            egui::DragValue::new(&mut mm)
+                                .range(0.0001..=1000.0)
+                                .speed(0.001)
+                                .max_decimals(4)
+                                .suffix(" mm/pt"),
+                        );
+                        let r = r.on_hover_text("1 个 PDF 点代表多少毫米实际长度");
+                        if num_cursor(&r).changed() {
+                            self.annot.scale.mm_per_pt = mm;
+                            self.annot.scale.desc = "手动设置 mm/pt".to_string();
+                            self.scale_mode = ScaleMode::Pick;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(egui::RichText::new("测量").small().weak());
+                ui.horizontal(|ui| {
+                    let mut unit = self.annot.measure_unit;
+                    egui::ComboBox::from_id_salt("measure_unit")
+                        .selected_text(unit.label())
+                        .width(64.0)
+                        .show_ui(ui, |ui| {
+                            for opt in MeasureUnit::ALL {
+                                ui.selectable_value(&mut unit, opt, opt.label());
+                            }
+                        });
+                    if unit != self.annot.measure_unit {
+                        self.annot.measure_unit = unit;
+                    }
+                    ui.label("小数");
+                    let mut dec = self.annot.style.decimals as i32;
+                    if num_cursor(&ui.add(egui::DragValue::new(&mut dec).range(0..=4))).changed() {
+                        self.annot.style.decimals = dec.clamp(0, 4) as u8;
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(egui::RichText::new("显示").small().weak());
+                ui.checkbox(&mut self.show_annot_list, "标注列表");
+                ui.checkbox(&mut self.snap_enabled, "端点吸附");
+                ui.checkbox(&mut self.show_pdf_annots, "显示 PDF 自带标注");
+                ui.checkbox(&mut self.theme_dark, "深色主题");
+
+                ui.horizontal(|ui| {
+                    ui.label("界面缩放");
+                    egui::ComboBox::from_id_salt("ui_scale")
+                        .selected_text(format!("{:.0}%", self.ui_scale * 100.0))
+                        .width(64.0)
+                        .show_ui(ui, |ui| {
+                            for s in [0.8f32, 1.0, 1.25, 1.5] {
+                                ui.selectable_value(
+                                    &mut self.ui_scale,
+                                    s,
+                                    format!("{:.0}%", s * 100.0),
+                                );
+                            }
+                        });
+                });
+
+                ui.add_space(4.0);
+                ui.separator();
+                if ui
+                    .button("导出测量结果 CSV")
+                    .on_hover_text("测长/测面/尺寸结果，Excel 可直接打开")
+                    .clicked()
+                {
+                    self.export_csv();
+                }
+            });
+        if !open {
+            self.show_settings = false;
+        }
+    }
+
+}
