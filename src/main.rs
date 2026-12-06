@@ -1324,6 +1324,8 @@ struct PdfApp {
     theme_applied: Option<bool>,
     /// 界面缩放
     ui_scale: f32,
+    /// 设备的像素比（每帧从 ctx 取一次，供 &self 的方法用）
+    ppp: f32,
     /// 是否显示标注列表面板
     show_annot_list: bool,
     /// 是否显示帮助浮层
@@ -1494,6 +1496,7 @@ impl PdfApp {
             page_dialog: None,
             theme_applied: None,
             ui_scale: 1.0,
+            ppp: 1.0,
             show_annot_list: false,
             show_help: false,
             doc_path: None,
@@ -2631,8 +2634,10 @@ impl PdfApp {
         if !vis.is_positive() {
             return None;
         }
-        // 留 8% 余量：小幅平移不用重新渲
-        let grow = egui::vec2(vis.width() * 0.08, vis.height() * 0.08);
+        // 留 45% 余量：小幅平移、拖动标注时都不用重新渲。
+        // 区域渲染现在很便宜（实测一张 A2 图纸 900×640 只要 ~20ms，
+        // 因为页面句柄缓存住了，不再每次 FPDF_LoadPage），多渲一圈完全不亏。
+        let grow = egui::vec2(vis.width() * 0.45, vis.height() * 0.45);
         vis = vis.expand2(grow).intersect(view);
 
         // 屏幕矩形 -> 未旋转页面坐标（0..1）-> 点
@@ -2660,10 +2665,11 @@ impl PdfApp {
         }
         .clamp_to(w_pts, h_pts)?;
 
-        // 输出宽度 = 这块区域在屏幕上的像素宽（1 纹理像素对 1 屏幕像素），
-        // 再按总像素上限收一下（超高分屏 4K 也不至于太大）
-        let screen_w = region.w * view.width() / w_pts;
-        let screen_h = region.h * view.height() / h_pts;
+        // 输出宽度 = 这块区域在屏幕上的**物理**像素宽（1 纹理像素对 1 物理像素；
+        // 高 DPI 屏上 ppp 是 1.25/1.5/2，不乘就会软），再按总像素上限收一下。
+        let ppp = self.ppp.max(1.0);
+        let screen_w = region.w * view.width() / w_pts * ppp;
+        let screen_h = region.h * view.height() / h_pts * ppp;
         let mut out_w = screen_w.round().max(16.0);
         let budget = (MAX_REGION_PIXELS / (screen_h.max(1.0) / screen_w.max(1.0))).sqrt();
         out_w = out_w.min(budget).min(8192.0);
@@ -4894,6 +4900,7 @@ impl PdfApp {
         }
         // 界面缩放 / 主题
         ctx.set_zoom_factor(self.ui_scale);
+        self.ppp = ctx.pixels_per_point().max(1.0);
         if self.theme_applied != Some(self.theme_dark) {
             theme::apply(&ctx, self.theme_dark);
             // 窗口栏也刷成同一套颜色（Windows 11；老系统忽略）
@@ -5919,6 +5926,7 @@ mod dash_tests {
             page_dialog: None,
             theme_applied: None,
             ui_scale: 1.0,
+            ppp: 1.0,
             show_annot_list: false,
             show_help: false,
             doc_path: None,
@@ -7264,17 +7272,23 @@ mod dash_tests {
         assert!(app.deep_zoom(0), "1200% 应该算深度放大");
 
         let (r, out_w) = app.visible_page_region(0, avail).expect("应该能算出区域");
-        // 1060 屏幕像素 / 12 = 88pt，再加 8% 余量
+        // 视口在页面坐标里是 1060/12 ≈ 88pt；再加余量（可能被页面边界夹住）
+        let viewport_pt = 1060.0 / 12.0;
         assert!(
-            (r.w - 88.3).abs() < 20.0,
-            "区域宽度不对：{}（想要 88~106）",
+            r.w >= viewport_pt - 0.5,
+            "区域不能比视口还小：{} < {viewport_pt}",
+            r.w
+        );
+        assert!(
+            r.w <= viewport_pt * 2.1,
+            "余量不该超过视口的一倍多：{}",
             r.w
         );
         assert!(r.right() <= 1684.5 && r.bottom() <= 2384.5, "区域跑出页面了：{r:?}");
-        // 左上角贴着页面边缘，余量只加在右下 → 约 1060×1.08
+        // 输出宽度 = 区域在屏幕上的物理像素（1:1，ppp=1）
         assert!(
-            (out_w as f32 - 1145.0).abs() < 80.0,
-            "输出宽度应该≈视口像素：{out_w}"
+            (out_w as f32 - (r.w * 12.0)).abs() < 8.0,
+            "输出宽度应该≈区域像素：{out_w}"
         );
 
         // 旋转 90°：区域仍然落在页面内，长宽比对调
