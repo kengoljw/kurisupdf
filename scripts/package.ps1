@@ -43,6 +43,13 @@ if (Test-Path $fonts) {
     Write-Host '   已包含 fonts/'
 }
 
+# 许可与第三方声明：BSD-3（PDFium）与 OFL（Noto）都要求随二进制附带
+foreach ($f in @('LICENSE', 'THIRD-PARTY-NOTICES.md')) {
+    $src2 = Join-Path $root $f
+    if (Test-Path $src2) { Copy-Item $src2 (Join-Path $dist $f) }
+}
+Write-Host '   已包含 LICENSE / THIRD-PARTY-NOTICES.md'
+
 Write-Host '[4/5] 自验收（截图 + 系统边界）'
 $shot = Join-Path $dist 'selftest.png'
 $env:KURISU_SNAPSHOT = $shot

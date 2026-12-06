@@ -157,6 +157,15 @@ scripts/           构建、自验收、打包
 
 ---
 
+## 许可证
+
+本项目以 **Apache License 2.0** 发布，全文见 [LICENSE](LICENSE)。
+它包含明确的专利授权与专利报复条款；使用时需保留版权声明、附许可副本、标注修改过的文件。
+
+分发的二进制里还包含第三方组件（PDFium、Noto Sans SC、图标集等），
+它们的许可与必须随附的声明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
+（发布包 zip 里也带了一份）。
+
 ## 第三方组件
 
 | 组件 | 许可 |
