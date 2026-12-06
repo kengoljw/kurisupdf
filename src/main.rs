@@ -3078,6 +3078,10 @@ impl PdfApp {
                 self.scan_pdf_annots(result.page);
                 // 首页出来了，再让侧边栏开始画缩略图
                 self.sidebar.begin_thumbs();
+                // 顺手预热下一页的页面句柄：翻过去时就不用再付 400ms 的冷加载
+                if result.page + 1 < self.page_count && result.page == self.page_index {
+                    self.renderer.warm_page(result.page + 1);
+                }
                 if std::env::var("KURISU_TIMING").is_ok() && result.page == 0 {
                     eprintln!(
                         "TIMING 首页出图 {}ms（宽度 {}，{}）",
