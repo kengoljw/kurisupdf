@@ -69,10 +69,13 @@ cargo test              # 162 个测试
 
 ## 应用图标
 
-图标沿用 DSH「Makise Kurisu」皮肤里的 Amadeus 徽记（字母 A），
+图形是**一张图纸 + 一条双箭头尺寸线 + 一个标注红点**，配色取程序自己的栗色主题。
 `python assets/make_app_icon.py` 会按尺寸（16/24/32/48/64/96/128/256）**分别超采样渲染**
 写成 `assets/icon_<尺寸>.png`，外加 `assets/icon.png`（=256，窗口图标）和 `assets/icon.ico`（exe 资源）。
-界面按实际像素尺寸挑对应的一张，所以 16px 的标题栏徽记和高 DPI 下都清晰。
+界面按实际像素尺寸挑对应的一张，所以 16px 的标题栏图标和高 DPI 下都清晰。
+
+`icon.ico` 是脚本自己拼的：PIL 的 ICO 保存会把 256 那张缩放成所有尺寸，
+把按尺寸预渲染的清晰度全丢掉（32px 以下最明显），所以每档都塞自己的 PNG 数据。
 
 `build.rs` 会去找 Windows SDK 的 `rc.exe`：找到就把 `assets/app_icon.rc` 编成 `.res`
 用 `cargo:rustc-link-arg` 交给 MSVC 链接器，exe 带图标；**找不到就跳过**，
@@ -128,7 +131,7 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1
 | 脚本 | 用途 |
 |---|---|
 | `scripts/selftest.ps1` | 自验收（构建 + 测试 + 系统边界自检 + 截图） |
-| `assets/make_app_icon.py` | 生成应用图标 `icon.png` / `icon.ico`（Amadeus 徽记 A） |
+| `assets/make_app_icon.py` | 生成应用图标 `icon.png` / `icon.ico`（图纸 + 尺寸线 + 标注红点） |
 | `assets/make_cursors.py` | 从 Tabler SVG 重新生成手型光标位图 |
 | `assets/svg_mask.py` | 极简 SVG 路径解析 + 描边栅格化（被上面引用） |
 | `assets/compare_cursors.py` | 多图标库对比出图（`assets/cursor_compare.png`） |
