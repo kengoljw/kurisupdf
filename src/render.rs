@@ -1,0 +1,491 @@
+//! 后台渲染线程 + 请求通道。
+//!
+//! 主线程通过 `request_batch(...)` 发起一批渲染请求（单页或连续模式的多页），
+//! `poll()` 取回结果。渲染在独立线程执行，主线程（UI）不被大图渲染阻塞。
+//!
+//! 特性：
+//! - 队列里只保留**最新批次**，中间过期批次直接丢弃（快速缩放/滚动不堆积）。
+//! - 批内所有页都会被渲染（连续模式需要同时渲染多个可见页）。
+//! - `set_doc` 切换文档后，旧的渲染请求作废。
+
+use eframe::egui;
+use crate::pdfffi::{PdfFfi, Region};
+use pdfium_render::prelude::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+
+/// 单页渲染请求。
+#[derive(Clone, Copy)]
+pub struct RenderReq {
+    pub page: usize,
+    pub width_px: i32,
+    /// 文档代次：切标签/换文件时 +1，旧代次的结果一律丢弃
+    pub gen: u64,
+    /// `Some` = 只渲染页面上这一块（深度放大时用，清晰度按屏幕来，不占大内存）
+    pub region: Option<Region>,
+}
+
+/// 区域渲染需要的额外信息：dll 路径、PDF 路径、密码。
+///
+/// 区域渲染走自己的 FFI 文档句柄（`pdfffi`），所以要再打开一次文件。
+#[derive(Clone)]
+pub struct RegionSrc {
+    pub dll: PathBuf,
+    pub pdf: PathBuf,
+    pub password: Option<String>,
+}
+
+enum RenderCmd {
+    SetDoc(Arc<PdfDocument<'static>>),
+    SetSrc(RegionSrc),
+    Batch(Vec<RenderReq>),
+}
+
+/// 一次渲染的结果。
+pub struct RenderResult {
+    pub page: usize,
+    pub width_px: i32,
+    pub gen: u64,
+    /// 与请求一一对应：这块图覆盖页面的哪个区域
+    pub region: Option<Region>,
+    /// 请求被更新的批次顶掉了（不是渲染失败）：主线程只清在途标记，不做失败处理
+    pub cancelled: bool,
+    /// 渲染成功时的位图；失败时为 `None`（主线程据此清除在途标记，允许重试）。
+    pub image: Option<egui::ColorImage>,
+}
+
+pub struct Renderer {
+    cmd_tx: mpsc::Sender<RenderCmd>,
+    result_rx: mpsc::Receiver<RenderResult>,
+    /// 在途请求数：>0 说明还有活，UI 要持续刷新（否则"看起来卡住"）
+    busy: Arc<AtomicUsize>,
+    /// 每次发新批次 +1：渲染线程据此判断"正在渲的这一页是否已被顶掉"
+    req_gen: Arc<AtomicU64>,
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<RenderCmd>();
+        let (result_tx, result_rx) = mpsc::channel::<RenderResult>();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let req_gen = Arc::new(AtomicU64::new(0));
+
+        std::thread::Builder::new()
+            .name("pdfium-render".into())
+            .spawn({
+                let req_gen = req_gen.clone();
+                move || render_loop(cmd_rx, result_tx, req_gen)
+            })
+            .expect("spawn render thread failed");
+
+        Self {
+            cmd_tx,
+            result_rx,
+            busy,
+            req_gen,
+        }
+    }
+
+    /// 切换当前文档（渲染线程会持有同一个 `Arc`）。
+    pub fn set_doc(&self, doc: Arc<PdfDocument<'static>>) {
+        let _ = self.cmd_tx.send(RenderCmd::SetDoc(doc));
+    }
+
+    /// 告诉渲染线程怎么做"分块整页渲染"（需要 dll/文件路径/密码）。
+    pub fn set_src(&self, src: Option<RegionSrc>) {
+        if let Some(src) = src {
+            let _ = self.cmd_tx.send(RenderCmd::SetSrc(src));
+        }
+    }
+
+    /// 发起一批渲染请求。批内所有页都会被渲染。
+    pub fn request_batch(&self, requests: Vec<RenderReq>) {
+        if requests.is_empty() {
+            return;
+        }
+        self.req_gen.fetch_add(1, Ordering::Relaxed);
+        self.busy.fetch_add(requests.len(), Ordering::Relaxed);
+        let _ = self.cmd_tx.send(RenderCmd::Batch(requests));
+    }
+
+    /// 还有渲染在途（UI 据此持续刷新）。
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed) > 0
+    }
+
+    /// 取出已完成的结果（非阻塞）。
+    pub fn poll(&self) -> Option<RenderResult> {
+        let r = self.result_rx.try_recv().ok();
+        if r.is_some() {
+            let _ = self
+                .busy
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+        r
+    }
+}
+
+/// 渲染单页为 `ColorImage`；任何失败返回 `None`。
+fn render_one(
+    doc: &PdfDocument<'static>,
+    page: usize,
+    width_px: i32,
+) -> Option<egui::ColorImage> {
+    // 有区域图在等（用户正盯着放大后的那一块）：先让路，别占着 PDFium
+    for _ in 0..600 {
+        if !crate::pdfguard::urgent() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // PDFium 全局只有一个实例，必须和其它线程（缩略图/区域渲染/主线程）串行
+    let _guard = crate::pdfguard::lock();
+    let p = doc.pages().get(page as i32).ok()?;
+    let config = PdfRenderConfig::new().set_target_width(width_px.max(1));
+    let img = p.render_with_config(&config).and_then(|b| b.as_image()).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w, h],
+        &rgba.into_raw(),
+    ))
+}
+
+/// 把一批被顶掉的请求以"已取消"回传：主线程据此清掉在途标记（`requested`/`region_requested`），
+/// 也让 `busy` 计数保持平衡。否则每顶掉一批就漏掉一次递减 → `is_busy()` 永远为真 → 界面永不空闲。
+fn cancel_reqs(tx: &mpsc::Sender<RenderResult>, reqs: Vec<RenderReq>) {
+    for r in reqs {
+        let _ = tx.send(RenderResult {
+            page: r.page,
+            width_px: r.width_px,
+            gen: r.gen,
+            region: r.region,
+            image: None,
+            cancelled: true,
+        });
+    }
+}
+
+/// 渲染线程主循环。
+fn render_loop(
+    rx: mpsc::Receiver<RenderCmd>,
+    tx: mpsc::Sender<RenderResult>,
+    req_gen: Arc<AtomicU64>,
+) {
+    let mut doc: Option<Arc<PdfDocument<'static>>> = None;
+    // 分块整页渲染用的第二份文档句柄（懒打开；打不开就退回整页渲染）
+    let mut src: Option<RegionSrc> = None;
+    let mut ffi: Option<PdfFfi> = None;
+    let mut ffi_failed = false;
+    // 区域请求和整页请求**分开挂起**：以前只保留最新一批，谁后发谁把对方顶掉，
+    // 于是"缩放后区域图永远等不到"。
+    let mut pending_region: Vec<RenderReq> = Vec::new();
+    let mut pending_full: Vec<RenderReq> = Vec::new();
+
+    while let Ok(first) = rx.recv() {
+        let mut latest_doc: Option<Arc<PdfDocument<'static>>> = None;
+        let mut latest_src: Option<RegionSrc> = None;
+        let mut latest_batch: Option<Vec<RenderReq>> = None;
+
+        match first {
+            RenderCmd::SetDoc(d) => latest_doc = Some(d),
+            RenderCmd::SetSrc(s) => latest_src = Some(s),
+            RenderCmd::Batch(reqs) => latest_batch = Some(reqs),
+        }
+
+        // 清空此刻队列里积压的命令，只保留最新文档和最新批次。
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                RenderCmd::SetDoc(d) => latest_doc = Some(d),
+                RenderCmd::SetSrc(s) => latest_src = Some(s),
+                // 上一批还没渲就被顶掉 → 回传"取消"，主线程好清掉在途标记
+                RenderCmd::Batch(reqs) => {
+                    if let Some(prev) = latest_batch.replace(reqs) {
+                        cancel_reqs(&tx, prev);
+                    }
+                }
+            }
+        }
+
+        if let Some(d) = latest_doc {
+            doc = Some(d);
+            // 切换文档后，之前的批次作废（回传"取消"，别让主线程挂着在途标记）
+            cancel_reqs(&tx, latest_batch.take().unwrap_or_default());
+            cancel_reqs(&tx, std::mem::take(&mut pending_region));
+            cancel_reqs(&tx, std::mem::take(&mut pending_full));
+        }
+
+        if let Some(s) = latest_src {
+            src = Some(s);
+            ffi = None;
+            ffi_failed = false;
+        }
+
+        if let Some(batch) = latest_batch {
+            let (reg, full): (Vec<RenderReq>, Vec<RenderReq>) =
+                batch.into_iter().partition(|r| r.region.is_some());
+            // 只替换这一类的挂起项，另一类继续排队；被顶掉的回传"取消"
+            if !reg.is_empty() {
+                cancel_reqs(&tx, std::mem::replace(&mut pending_region, reg));
+            }
+            if !full.is_empty() {
+                cancel_reqs(&tx, std::mem::replace(&mut pending_full, full));
+            }
+        }
+
+        let Some(doc) = doc.as_ref() else {
+            continue;
+        };
+
+        // 区域图先渲：用户正盯着的那块清晰度就是它，整页只是底图
+        let mut batch: Vec<RenderReq> = Vec::new();
+        batch.append(&mut pending_region);
+        batch.append(&mut pending_full);
+        if batch.is_empty() {
+            continue;
+        }
+        // 记下"开始渲这批"时的代次：渲染期间若有新批次发来，代次会变 → 提前放弃
+        let my_gen = req_gen.load(Ordering::Relaxed);
+        // 按页码排序，顺序渲染（顺序渲染对 PDFium 更友好）
+        batch.sort_by_key(|r| r.page);
+
+        for req in batch {
+            // 区域渲染走独立线程（RegionRenderer），这里只渲整页
+            let image = match req.region {
+                None => {
+                    // 优先分块渲染（锁占用短）；拿不到第二份文档或页面带旋转时退回整页
+                    if ffi.is_none() && !ffi_failed {
+                        match src.as_ref().and_then(|s| {
+                            PdfFfi::open(&s.dll, &s.pdf, s.password.as_deref())
+                        }) {
+                            Some(f) => ffi = Some(f),
+                            None => ffi_failed = true,
+                        }
+                    }
+                    let abort = || {
+                        // 有更新的一批请求 = 这一页已经没人要了
+                        req_gen.load(Ordering::Relaxed) != my_gen
+                    };
+                    let chunked = ffi.as_ref().and_then(|f| {
+                        let t = std::time::Instant::now();
+                        let img = f.render_page_strips(req.page, req.width_px, &abort);
+                        if std::env::var("KURISU_TIMING").is_ok() && img.is_some() {
+                            eprintln!(
+                                "TIMING 分块整页 页{} 宽{} 用时{}ms",
+                                req.page + 1,
+                                req.width_px,
+                                t.elapsed().as_millis()
+                            );
+                        }
+                        img
+                    });
+                    match chunked {
+                        Some(img) => Some(img),
+                        None => {
+                            // 分块渲染被新批次顶掉了（abort）→ 别再整页渲一遍
+                            // （render_one 不会中途放弃，会把白烧锁）；整页失败/带
+                            // /Rotate 的页面才走 render_one 兜底。
+                            if req_gen.load(Ordering::Relaxed) != my_gen {
+                                None
+                            } else {
+                                render_one(doc, req.page, req.width_px)
+                            }
+                        }
+                    }
+                }
+                Some(_) => None,
+            };
+
+            if tx
+                .send(RenderResult {
+                    page: req.page,
+                    width_px: req.width_px,
+                    gen: req.gen,
+                    region: req.region,
+                    image,
+                    cancelled: false,
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+// ===== 区域渲染：**独立线程** =====
+//
+// 单独一条线程的意义：整页渲染动辄几百毫秒到几秒（pdfium 要把页面内容走一遍），
+// 如果区域请求排在它后面，用户放大后就要等那次整页渲完才清晰——这正是
+// "放大到 900% 之后很久都没有清晰结果"的根因之一。区域本身只要几十毫秒，
+// 给它自己的线程和文档句柄，就永远不用排队。
+
+enum RegionCmd {
+    SetSrc(RegionSrc),
+    Batch(Vec<RenderReq>),
+}
+
+pub struct RegionRenderer {
+    cmd_tx: mpsc::Sender<RegionCmd>,
+    result_rx: mpsc::Receiver<RenderResult>,
+    busy: Arc<AtomicUsize>,
+}
+
+impl RegionRenderer {
+    pub fn new() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<RegionCmd>();
+        let (result_tx, result_rx) = mpsc::channel::<RenderResult>();
+        let busy = Arc::new(AtomicUsize::new(0));
+        std::thread::Builder::new()
+            .name("pdfium-region".into())
+            .spawn(move || region_loop(cmd_rx, result_tx))
+            .expect("spawn region thread failed");
+        Self {
+            cmd_tx,
+            result_rx,
+            busy,
+        }
+    }
+
+    /// 告诉渲染线程"哪个文件、哪个 dll、什么密码"（换文档时调用）。
+    pub fn set_src(&self, src: Option<RegionSrc>) {
+        if let Some(src) = src {
+            let _ = self.cmd_tx.send(RegionCmd::SetSrc(src));
+        }
+    }
+
+    pub fn request(&self, reqs: Vec<RenderReq>) {
+        if !reqs.is_empty() {
+            self.busy.fetch_add(reqs.len(), Ordering::Relaxed);
+            let _ = self.cmd_tx.send(RegionCmd::Batch(reqs));
+        }
+    }
+
+    /// 还有区域渲染在途。
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn poll(&self) -> Option<RenderResult> {
+        let r = self.result_rx.try_recv().ok();
+        if r.is_some() {
+            let _ = self
+                .busy
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+        r
+    }
+}
+
+fn region_loop(rx: mpsc::Receiver<RegionCmd>, tx: mpsc::Sender<RenderResult>) {
+    let mut src: Option<RegionSrc> = None;
+    let mut ffi: Option<PdfFfi> = None;
+    let mut failed = false;
+    let mut idle = 0u32;
+
+    while let Ok(first) = rx.recv() {
+        let mut new_src: Option<RegionSrc> = None;
+        let mut batch: Option<Vec<RenderReq>> = None;
+        match first {
+            RegionCmd::SetSrc(s) => new_src = Some(s),
+            RegionCmd::Batch(r) => batch = Some(r),
+        }
+        // 只保留最新一批：连续缩放时中间的都不必渲；被顶掉的回传"取消"
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                RegionCmd::SetSrc(s) => new_src = Some(s),
+                RegionCmd::Batch(r) => {
+                    if let Some(prev) = batch.replace(r) {
+                        cancel_reqs(&tx, prev);
+                    }
+                }
+            }
+        }
+
+        if let Some(s) = new_src {
+            src = Some(s);
+            // 换文件：旧句柄关掉；旧批次作废，回传"取消"
+            ffi = None;
+            failed = false;
+            if let Some(prev) = batch.take() {
+                cancel_reqs(&tx, prev);
+            }
+        }
+
+        let Some(batch) = batch else { continue };
+        if batch.is_empty() {
+            // 空闲一段时间就把第二份文档关掉，省一份文件缓存
+            idle += 1;
+            if idle > 45 && ffi.is_some() {
+                ffi = None;
+                failed = false;
+                idle = 0;
+            }
+            continue;
+        }
+        idle = 0;
+
+        if ffi.is_none() && !failed {
+            match src.as_ref().and_then(|s| PdfFfi::open(&s.dll, &s.pdf, s.password.as_deref())) {
+                Some(f) => ffi = Some(f),
+                None => failed = true,
+            }
+        }
+
+        for req in batch {
+            let Some(region) = req.region else { continue };
+            let out_h = ((req.width_px as f32) * region.h / region.w.max(0.01)).round() as i32;
+            // 告诉后台（缩略图/整页大图）：这块是用户正在等的，先让路
+            crate::pdfguard::set_urgent(true);
+            let image = ffi
+                .as_ref()
+                .and_then(|f| f.render_region(req.page, region, req.width_px, out_h.max(1)));
+            crate::pdfguard::set_urgent(false);
+            if tx
+                .send(RenderResult {
+                    page: req.page,
+                    width_px: req.width_px,
+                    gen: req.gen,
+                    region: req.region,
+                    image,
+                    cancelled: false,
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_reqs_reports_every_superseded_request() {
+        let (tx, rx) = mpsc::channel::<RenderResult>();
+        let reqs = vec![
+            RenderReq { page: 0, width_px: 100, gen: 7, region: None },
+            RenderReq {
+                page: 1,
+                width_px: 100,
+                gen: 7,
+                region: Some(Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }),
+            },
+        ];
+        cancel_reqs(&tx, reqs);
+        let got: Vec<RenderResult> = rx.try_iter().collect();
+        assert_eq!(got.len(), 2, "每个被顶掉的请求都要回传一条取消结果");
+        assert!(got.iter().all(|r| r.cancelled && r.image.is_none()));
+        assert_eq!(got[0].page, 0);
+        assert_eq!(got[1].page, 1);
+        assert!(got[1].region.is_some());
+    }
+}

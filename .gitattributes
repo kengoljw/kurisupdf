@@ -1,0 +1,8 @@
+# 二进制文件不做换行符转换（PDF 被改成 CRLF 会直接损坏）
+*.pdf binary
+*.dll binary
+*.otf binary
+*.ttf binary
+*.ico binary
+*.png binary
+*.res binary

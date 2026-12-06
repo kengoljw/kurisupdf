@@ -1,0 +1,834 @@
+//! 键盘快捷键、工具栏命令分发、画布右键菜单。
+//!
+//! 从 `main.rs` 搬出来的第四阶段。三者是同一件事的三个入口（都用 `Cmd`），
+//! 放一起以后加命令只改这一处。
+
+use crate::icons;
+use kurisupdf::layout;
+use crate::{
+    needs_close_confirm, PageDialog, PageDialogMode, PwdDialog, PwdMode, trim_num, Cmd, MenuKind, ScaleMode, TKind, ICON_BTN, PAGE_GAP,
+};
+use eframe::egui;
+use kurisupdf::annotations::{SubSel, Tool};
+
+use crate::PdfApp;
+
+impl PdfApp {
+    pub(crate) fn handle_keys(&mut self, ctx: &egui::Context) {
+        // Ctrl+C：有文字选中就复制文字，否则复制选中的标注
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C)) {
+            if !self.copy_text_selection() {
+                self.copy_annots();
+            }
+        }
+        // Ctrl+V：粘贴标注
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+            self.paste_annots();
+        }
+        // Ctrl+A：全选我的标注
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+            self.annot.selected = None;
+            self.annot.multi = self
+                .annot
+                .items
+                .iter()
+                .filter(|a| !a.from_pdf && a.visible)
+                .map(|a| a.id)
+                .collect();
+            let n = self.annot.multi.len();
+            self.toast(format!("已选中 {n} 个标注"));
+        }
+        // Ctrl+O / Ctrl+Shift+S：打开 / 另存为
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("PDF 文档", &["pdf"])
+                .pick_file()
+            {
+                self.open_in_tab(&path, ctx);
+            }
+        }
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S)) {
+            self.save_as_with_annots();
+        }
+        // Ctrl+W：关闭当前标签页
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::W)) {
+            if !self.tabs.is_empty() {
+                self.close_tab(self.active_tab);
+            }
+        }
+        // Ctrl+Tab / Ctrl+Shift+Tab：切换标签页
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Tab)) {
+            if self.tabs.len() > 1 {
+                let n = self.tabs.len();
+                let shift = ctx.input(|i| i.modifiers.shift);
+                let next = if shift {
+                    (self.active_tab + n - 1) % n
+                } else {
+                    (self.active_tab + 1) % n
+                };
+                self.switch_tab(next);
+            }
+        }
+        // Esc：清除文字选中 / 取消未完成的两点操作
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.textsel.clear();
+            self.dim_first = None;
+            self.calib_first = None;
+            self.show_help = false;
+            self.annot.clear_selection();
+        }
+        // F1：帮助浮层
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.show_help = !self.show_help;
+        }
+        // Ctrl+S：立即保存
+        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)) {
+            self.save_all();
+        }
+        // Ctrl+D：原地复制一份选中标注
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::D)) {
+            self.duplicate_selected();
+        }
+        // Ctrl+] / Ctrl+[：上移 / 下移一层
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::CloseBracket)) {
+            self.bring_to_front();
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::OpenBracket)) {
+            self.send_to_back();
+        }
+
+        // Ctrl+Z / Ctrl+Y：撤销 / 重做（输入框里让给文本框自己处理）
+        let typing = self.text_editor.is_some() || ctx.memory(|m| m.focused().is_some());
+        if !typing && ctx.input(|i| i.modifiers.command) {
+            if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+                let shift = ctx.input(|i| i.modifiers.shift);
+                let ok = if shift {
+                    self.annot.redo()
+                } else {
+                    self.annot.undo()
+                };
+                if ok {
+                    self.textsel.clear();
+                    self.drag = None;
+                    self.toast(if shift { "已重做" } else { "已撤销" });
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Y)) && self.annot.redo() {
+                self.textsel.clear();
+                self.drag = None;
+                self.toast("已重做");
+            }
+        }
+
+        if self.doc.is_none() {
+            return;
+        }
+
+        // 正在输入文字（属性面板/文字编辑）时不要触发快捷键
+        if self.text_editor.is_some() || ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+
+        // G / H / F：三种浏览模式
+        self.apply_mode_keys(ctx);
+
+        // Delete 删除当前选中顶点
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+            if matches!(self.annot.sub, SubSel::Vertex(_)) {
+                self.delete_selected_vertex();
+            }
+        }
+
+        let (left, right, up, down, page_up, page_down, home, end, plus, minus, zero) = ctx
+            .input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::PageUp),
+                    i.key_pressed(egui::Key::PageDown),
+                    i.key_pressed(egui::Key::Home),
+                    i.key_pressed(egui::Key::End),
+                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                    i.key_pressed(egui::Key::Minus),
+                    i.key_pressed(egui::Key::Num0),
+                )
+            });
+
+        const STEP: f32 = 60.0;
+        let vh = self.last_viewport.height().max(100.0);
+
+        if self.continuous_mode {
+            let page_step = vh * 0.9;
+            if up {
+                self.scroll_y -= STEP;
+            }
+            if down {
+                self.scroll_y += STEP;
+            }
+            if page_up {
+                self.scroll_y -= page_step;
+            }
+            if page_down {
+                self.scroll_y += page_step;
+            }
+            if home {
+                self.scroll_y = 0.0;
+            }
+            if end {
+                self.scroll_y = self.doc_height();
+            }
+            if left {
+                self.offset.x += STEP;
+            }
+            if right {
+                self.offset.x -= STEP;
+            }
+            self.clamp_scroll(vh);
+
+            // 同步 page_index 为当前视口顶部所在页
+            self.page_index = layout::page_at_scroll(
+                &self.page_dims,
+                self.scale,
+                PAGE_GAP,
+                self.scroll_y,
+                vh,
+                0.4,
+            );
+
+            self.request_continuous();
+        } else {
+            let mut d = egui::Vec2::ZERO;
+            if left {
+                d.x += STEP;
+            }
+            if right {
+                d.x -= STEP;
+            }
+            if up {
+                d.y += STEP;
+            }
+            if down {
+                d.y -= STEP;
+            }
+            self.offset += d;
+
+            if page_up && self.page_index > 0 {
+                self.goto_page(self.page_index - 1);
+            }
+            if page_down && self.page_index + 1 < self.page_count {
+                self.goto_page(self.page_index + 1);
+            }
+            if home {
+                self.goto_page(0);
+            }
+            if end {
+                self.goto_page(self.page_count.saturating_sub(1));
+            }
+        }
+
+        if plus {
+            self.zoom_at(1.2, None, egui::Pos2::ZERO);
+        }
+        if minus {
+            self.zoom_at(1.0 / 1.2, None, egui::Pos2::ZERO);
+        }
+        if zero {
+            self.set_scale(1.0);
+        }
+        // Ctrl+1：适应宽度；Ctrl+2：适合整页（F 让给"文字模式"了）
+        if ctx.input(|i| i.modifiers.command) {
+            let (one, two) = ctx
+                .input(|i| (i.key_pressed(egui::Key::Num1), i.key_pressed(egui::Key::Num2)));
+            if one {
+                let avail = self.last_viewport.width().max(200.0);
+                self.fit_width(avail);
+            }
+            if two {
+                let a = self.last_viewport;
+                self.fit_page((a.width() - 40.0).max(100.0), (a.height() - 40.0).max(100.0));
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::R)) && !ctx.input(|i| i.modifiers.command) {
+            self.rotate_view();
+        }
+        // Ctrl+Shift+Y：建筑图库
+        if ctx.input(|i| {
+            i.key_pressed(egui::Key::Y) && i.modifiers.command && i.modifiers.shift
+        }) {
+            self.show_symbols = !self.show_symbols;
+        }
+        // Esc：取消"待放置的符号"
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.pending_symbol.is_some() {
+            self.pending_symbol = None;
+        }
+    }
+
+    /// 画布右键菜单的内容（抽出来是为了能单独预览/测试，避免菜单项和动作脱节）。
+    pub(crate) fn canvas_menu_ui(&mut self, ui: &mut egui::Ui) {
+                ui.set_min_width(190.0);
+                ui.label(egui::RichText::new("模式").small().weak());
+                let mode = if self.annot.tool == Tool::Hand {
+                    Tool::Hand
+                } else if self.annot.tool == Tool::TextSelect {
+                    Tool::TextSelect
+                } else {
+                    Tool::Select
+                };
+                for (tool, icon, label) in [
+                    (Tool::Select, "mode_select", "标注：选择 / 编辑 / 画图"),
+                    (Tool::Hand, "mode_hand", "手型：拖拽平移"),
+                    (Tool::TextSelect, "mode_text", "选字：框选文字并复制"),
+                ] {
+                    if icons::menu_item(ui, icon, label, mode == tool, true).clicked() {
+                        if tool != self.annot.tool {
+                            self.annot.draft = None;
+                            self.annot.tool = tool;
+                            self.textsel.clear();
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("视图").small().weak());
+                if icons::menu_item(ui, "fit_width", "适应宽度  F", false, true).clicked() {
+                    self.fit_width(self.last_viewport.width().max(400.0) - 40.0);
+                    ui.close();
+                }
+                if icons::menu_item(ui, "fit_page", "适合页面  Shift+F", false, true).clicked() {
+                    let a = self.last_viewport;
+                    self.fit_page(
+                        (a.width() - 40.0).max(100.0),
+                        (a.height() - 40.0).max(100.0),
+                    );
+                    ui.close();
+                }
+                if icons::menu_item(ui, "list", "建筑图库…  Ctrl+Shift+Y", self.show_symbols, true)
+                    .clicked()
+                {
+                    self.show_symbols = !self.show_symbols;
+                    ui.close();
+                }
+                if icons::menu_item(ui, "fit_height", "适合高度", false, true).clicked() {
+                    let h = (self.last_viewport.height() - 40.0).max(100.0);
+                    self.fit_height(h);
+                    ui.close();
+                }
+                let rotate_label = format!("旋转 90°（当前 {}°）", self.rotation);
+                if icons::menu_item(ui, "rotate", &rotate_label, false, true).clicked() {
+                    self.rotate_view();
+                    ui.close();
+                }
+                ui.separator();
+                let pdf_label = "显示 PDF 自带标注";
+                if icons::menu_item(ui, "pdf", pdf_label, self.show_pdf_annots, true).clicked() {
+                    self.show_pdf_annots = !self.show_pdf_annots;
+                    self.annot.selected = None;
+                    ui.close();
+                }
+                if icons::menu_item(
+                    ui,
+                    "continuous",
+                    "连续模式",
+                    self.continuous_mode,
+                    true,
+                )
+                .clicked()
+                {
+                    self.toggle_continuous();
+                    ui.close();
+                }
+                ui.separator();
+                let has_sel = self.annot.selected.is_some();
+                if icons::menu_item(ui, "delete", "删除选中", false, has_sel).clicked() {
+                    self.begin_edit();
+                    self.annot.delete_selected();
+                    ui.close();
+                }
+                if icons::menu_item(ui, "settings", "设置…", false, true).clicked() {
+                    self.show_settings = true;
+                    ui.close();
+                }
+                if icons::menu_item(ui, "help", "帮助  F1", false, true).clicked() {
+                    self.show_help = true;
+                    ui.close();
+                }
+    }
+
+    /// 按「图纸比例 1:N」设置比例尺：纸上 1 mm 代表实际 N mm。
+    pub(crate) fn apply_scale_ratio(&mut self, n: f32) {
+        if !(n.is_finite() && n > 0.0) {
+            self.toast("比例必须是正数");
+            return;
+        }
+        // PDF 点 → 纸上毫米：25.4/72；再乘图纸比例得到实际毫米
+        let mm_per_pt = 25.4 / 72.0 * n;
+        self.annot.scale.mm_per_pt = mm_per_pt;
+        self.annot.scale.desc = format!("1:{} 手动设置", trim_num(n));
+        self.scale_ratio = n;
+        self.scale_mode = ScaleMode::Pick;
+        self.toast(format!(
+            "比例已设为 1:{n}（1pt = {mm_per_pt:.4} mm）"
+        ));
+    }
+
+    /// 有没有任何标签存在未保存的页面改动。
+    pub(crate) fn any_pdf_dirty(&self) -> bool {
+        self.working.as_ref().map(|w| w.dirty).unwrap_or(false)
+            || (0..self.tabs.len()).any(|i| self.tab_dirty(i))
+    }
+
+    /// 标注是否有还没写进侧车文件的改动（已保存过就不再打扰）。
+    pub(crate) fn annotations_pending(&self) -> bool {
+        let h = self.annot.user_hash();
+        match self.save_path {
+            // 有侧车：和上次成功保存的哈希比
+            Some(_) => h != self.saved_hash,
+            // 连侧车路径都没有（目录只读等）：只要有非 PDF 自带标注就算没保存
+            None => self.annot.items.iter().any(|a| !a.from_pdf),
+        }
+    }
+
+    /// 关窗口前要不要问一句。
+    pub(crate) fn any_unsaved(&self) -> bool {
+        needs_close_confirm(self.doc.is_some(), self.annotations_pending(), self.any_pdf_dirty())
+    }
+
+    /// 关闭窗口前的确认。
+    pub(crate) fn close_confirm_window(&mut self, ctx: &egui::Context) {
+        if !self.close_confirm {
+            return;
+        }
+        let mut open = true;
+        let mut save = false;
+        let mut discard = false;
+        let mut cancel = false;
+        egui::Window::new("有未保存的改动")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(egui::pos2(460.0, 300.0))
+            .show(ctx, |ui| {
+                let annot = self.annot.items.iter().filter(|a| !a.from_pdf).count();
+                if self.annotations_pending() {
+                    ui.label(format!(
+                        "标注：{} 条改动还没保存（会存到同名的 .kurisu.json；要写进 PDF 请用「写回 PDF」）。",
+                        annot
+                    ));
+                }
+                if self.any_pdf_dirty() {
+                    ui.label("页面：有标签带 *，说明页面改动还没写回 PDF 文件。");
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存并退出").clicked() {
+                        save = true;
+                    }
+                    if ui.button("不保存退出").clicked() {
+                        discard = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save {
+            self.save_all();
+            self.close_allowed = true;
+            self.close_confirm = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if discard {
+            self.close_allowed = true;
+            self.close_confirm = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if cancel || !open {
+            self.close_confirm = false;
+        }
+    }
+
+    /// 自绘标题栏：应用名 + 最小化 / 最大化 / 关闭，整条都能拖动窗口。
+    pub(crate) fn draw_item(&mut self, ui: &mut egui::Ui, it: &TKind) -> Option<Cmd> {
+        match it {
+            TKind::Icon {
+                icon,
+                tip,
+                cmd,
+                enabled,
+                active,
+            } => {
+                let r = icons::button_selected(ui, icon, tip, *enabled, *active, ICON_BTN);
+                if r.clicked() {
+                    Some(*cmd)
+                } else {
+                    None
+                }
+            }
+            TKind::Sep => {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(7.0, 18.0), egui::Sense::hover());
+                ui.painter().vline(
+                    r.center().x,
+                    r.y_range().shrink(1.0),
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
+                None
+            }
+            TKind::PageNav => {
+                let has_doc = self.doc.is_some();
+                if icons::button(ui, "prev", "上一页  (PageUp)", has_doc && self.page_index > 0, false, ICON_BTN)
+                    .clicked()
+                {
+                    self.goto_page(self.page_index.saturating_sub(1));
+                }
+                let text = format!("{} / {}", self.page_index + 1, self.page_count.max(1));
+                let r = ui
+                    .add(egui::Label::new(egui::RichText::new(text).monospace()).sense(egui::Sense::hover()))
+                    .on_hover_text("当前页 / 总页数");
+                ui.add_space(-2.0);
+                let _ = r;
+                if icons::button(
+                    ui,
+                    "next",
+                    "下一页  (PageDown)",
+                    has_doc && self.page_index + 1 < self.page_count.max(1),
+                    false,
+                    ICON_BTN,
+                )
+                .clicked()
+                {
+                    self.goto_page(self.page_index + 1);
+                }
+                None
+            }
+            TKind::Zoom => {
+                let has_doc = self.doc.is_some();
+                ui.add_enabled_ui(has_doc, |ui| {
+                    ui.menu_button(
+                        egui::RichText::new(format!("{:.0}%", self.scale * 100.0)).monospace(),
+                        |ui| {
+                            ui.set_min_width(120.0);
+                            for (label, s) in [
+                                ("50%", 0.5f32),
+                                ("75%", 0.75),
+                                ("100%", 1.0),
+                                ("150%", 1.5),
+                                ("200%", 2.0),
+                                ("400%", 4.0),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    self.set_scale(s);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("适应宽度").clicked() {
+                                self.fit_width(self.last_viewport.width().max(400.0) - 40.0);
+                                ui.close();
+                            }
+                            if ui.button("适合页面").clicked() {
+                                let a = self.last_viewport;
+                                self.fit_page(
+                                    (a.width() - 40.0).max(100.0),
+                                    (a.height() - 40.0).max(100.0),
+                                );
+                                ui.close();
+                            }
+                        },
+                    );
+                });
+                None
+            }
+            TKind::Menu { icon, tip, menu } => {
+                let kind = *menu;
+                let resp = icons::button(ui, icon, tip, true, false, ICON_BTN);
+                let mut picked: Option<Cmd> = None;
+                egui::Popup::menu(&resp).show(|ui| {
+                    ui.set_min_width(210.0);
+                    picked = self.menu_body(ui, kind);
+                });
+                picked
+            }
+            TKind::Search => {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search.query)
+                        .hint_text("搜索文本")
+                        .desired_width(140.0),
+                )
+                .on_hover_text("回车跳到下一个，Esc 清除");
+                // TextEdit 变化后由 trigger_search 触发检索
+                if self.search.has_results() {
+                    let r = icons::button(ui, "close", "清除搜索结果", true, false, ICON_BTN);
+                    ui.label(egui::RichText::new(format!(
+                        "{} / {}",
+                        self.search.current_hit + 1,
+                        self.search.hits.len()
+                    )).small().weak());
+                    if r.clicked() {
+                        self.search.clear();
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// 下拉菜单内容；返回被点中的命令。
+    pub(crate) fn menu_body(&mut self, ui: &mut egui::Ui, kind: MenuKind) -> Option<Cmd> {
+        let mut out = None;
+        let has_doc = self.doc.is_some();
+        let has_sel = self.annot.selected.is_some() || !self.annot.multi.is_empty();
+        let mut item = |ui: &mut egui::Ui, icon: &str, text: &str, cmd: Cmd, enabled: bool| {
+            if icons::menu_item(ui, icon, text, false, enabled).clicked() {
+                out = Some(cmd);
+                ui.close();
+            }
+        };
+        match kind {
+            MenuKind::File => {
+                item(ui, "open", "打开…  Ctrl+O", Cmd::Open, true);
+                item(
+                    ui,
+                    "save_as",
+                    "另存为…（含标注）  Ctrl+Shift+S",
+                    Cmd::SaveAs,
+                    has_doc,
+                );
+                item(
+                    ui,
+                    "lock",
+                    "另存为加密 PDF（设密码）…",
+                    Cmd::SaveAsEncrypted,
+                    has_doc,
+                );
+                item(
+                    ui,
+                    "photo",
+                    "导出为图片（每页 PNG）…",
+                    Cmd::ExportImages,
+                    has_doc,
+                );
+                item(
+                    ui,
+                    "export",
+                    "写回 PDF 注解（另存新文件）…",
+                    Cmd::Export,
+                    has_doc,
+                );
+                ui.separator();
+                item(
+                    ui,
+                    "close",
+                    "关闭当前标签页  Ctrl+W",
+                    Cmd::CloseTab,
+                    !self.tabs.is_empty(),
+                );
+            }
+            MenuKind::Edit => {
+                item(ui, "undo", "撤销  Ctrl+Z", Cmd::Undo, self.annot.can_undo());
+                item(ui, "redo", "重做  Ctrl+Y", Cmd::Redo, self.annot.can_redo());
+                ui.separator();
+                item(
+                    ui,
+                    "select_all",
+                    "全选我的标注  Ctrl+A",
+                    Cmd::SelectAll,
+                    has_doc,
+                );
+                item(
+                    ui,
+                    "copy",
+                    "复制标注  Ctrl+C",
+                    Cmd::CopyAnnots,
+                    has_sel,
+                );
+                item(
+                    ui,
+                    "paste",
+                    "粘贴标注  Ctrl+V",
+                    Cmd::PasteAnnots,
+                    !self.annot_clip.is_empty() && has_doc,
+                );
+                ui.separator();
+                item(ui, "delete", "删除选中  Delete", Cmd::Delete, has_sel);
+                item(ui, "clear", "清空我的标注", Cmd::Clear, has_doc);
+            }
+            MenuKind::Settings => {
+                item(ui, "settings", "设置：比例尺 / 单位 / 小数 / 界面缩放", Cmd::Settings, true);
+                item(
+                    ui,
+                    "keyboard",
+                    "快捷键与全部功能一览…",
+                    Cmd::Shortcuts,
+                    true,
+                );
+                item(
+                    ui,
+                    "theme_dark",
+                    "切换深浅主题",
+                    Cmd::Theme,
+                    true,
+                );
+                item(ui, "help", "帮助  F1", Cmd::Help, true);
+            }
+            MenuKind::Pages => {
+                item(
+                    ui,
+                    "page_new",
+                    "在当前页后插入空白页",
+                    Cmd::InsertBlankPage,
+                    has_doc,
+                );
+                item(
+                    ui,
+                    "page_import",
+                    "从另一个 PDF 插入页面…",
+                    Cmd::InsertPagesFrom,
+                    has_doc,
+                );
+                item(
+                    ui,
+                    "copy",
+                    "提取这些页为新 PDF…",
+                    Cmd::ExtractPages,
+                    has_doc,
+                );
+                item(ui, "pages", "拆分成多个文件…", Cmd::SplitPages, has_doc);
+                item(
+                    ui,
+                    "delete",
+                    "删除当前页",
+                    Cmd::DeletePage,
+                    has_doc && self.page_count > 1,
+                );
+                item(ui, "rotate", "当前页旋转 90°（改文件）", Cmd::RotatePage, has_doc);
+                ui.separator();
+                item(ui, "next", "下一个标签页  Ctrl+Tab", Cmd::NextTab, self.tabs.len() > 1);
+                item(ui, "prev", "上一个标签页  Ctrl+Shift+Tab", Cmd::PrevTab, self.tabs.len() > 1);
+            }
+        }
+        out
+    }
+
+    /// 执行工具栏命令（在界面闭包之后统一处理，避免借用冲突）。
+    pub(crate) fn run_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
+        match cmd {
+            Cmd::Open => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("PDF 文档", &["pdf"])
+                    .pick_file()
+                {
+                    self.open_in_tab(&path, ctx);
+                }
+            }
+            Cmd::Sidebar => {
+                self.show_sidebar = !self.show_sidebar;
+            }
+            Cmd::ZoomIn => self.set_scale(self.scale * 1.2),
+            Cmd::ZoomOut => self.set_scale(self.scale * (1.0 / 1.2)),
+            Cmd::FitWidth => self.fit_width(self.last_viewport.width().max(400.0) - 40.0),
+            Cmd::FitPage => {
+                let a = self.last_viewport;
+                self.fit_page((a.width() - 40.0).max(100.0), (a.height() - 40.0).max(100.0));
+            }
+            Cmd::Rotate => self.rotate_view(),
+            Cmd::Continuous => self.toggle_continuous(),
+            Cmd::Tool(t) => self.set_tool(t),
+            Cmd::Undo => {
+                self.annot.undo();
+            }
+            Cmd::Redo => {
+                self.annot.redo();
+            }
+            Cmd::Save => self.save_all(),
+            Cmd::Export => self.write_back_pdf(),
+            Cmd::Delete => {
+                self.begin_edit();
+                self.annot.delete_selected();
+            }
+            Cmd::Clear => {
+                self.begin_edit();
+                self.annot.clear_user();
+            }
+            Cmd::Snap => {
+                self.snap_enabled = !self.snap_enabled;
+            }
+            Cmd::List => {
+                self.show_annot_list = !self.show_annot_list;
+            }
+            Cmd::Csv => self.export_csv(),
+            Cmd::MarkText(kind) => self.mark_text_selection(kind),
+            Cmd::Shortcuts => self.show_shortcuts = true,
+            Cmd::Theme => {
+                self.theme_dark = !self.theme_dark;
+                self.toast(if self.theme_dark { "深色主题" } else { "浅色主题" });
+            }
+            Cmd::Settings => {
+                self.show_settings = !self.show_settings;
+            }
+            Cmd::Help => {
+                self.show_help = !self.show_help;
+            }
+            Cmd::SaveAs => self.save_as_with_annots(),
+            Cmd::SaveAsEncrypted => {
+                if let Some(path) = self.doc_path.clone() {
+                    self.pwd_dialog = Some(PwdDialog {
+                        path,
+                        text: String::new(),
+                        message: "给另存出来的 PDF 设一个打开密码".to_string(),
+                        mode: PwdMode::NewPassword,
+                    });
+                } else {
+                    self.toast("先打开一个 PDF");
+                }
+            }
+            Cmd::ExtractPages => {
+                self.page_dialog = Some(PageDialog {
+                    mode: PageDialogMode::Extract,
+                    range: format!("{}", self.page_index + 1),
+                    per_file: 1,
+                    error: None,
+                });
+            }
+            Cmd::SplitPages => {
+                self.page_dialog = Some(PageDialog {
+                    mode: PageDialogMode::Split,
+                    range: String::new(),
+                    per_file: 1,
+                    error: None,
+                });
+            }
+            Cmd::ExportImages => self.export_images(),
+            Cmd::InsertBlankPage => self.insert_blank_page(ctx),
+            Cmd::InsertPagesFrom => self.insert_pages_from_pdf(ctx),
+            Cmd::DeletePage => self.delete_current_page(ctx),
+            Cmd::RotatePage => self.rotate_current_page(ctx),
+            Cmd::CloseTab => self.close_tab(self.active_tab),
+            Cmd::NextTab => {
+                if self.tabs.len() > 1 {
+                    self.switch_tab((self.active_tab + 1) % self.tabs.len());
+                }
+            }
+            Cmd::PrevTab => {
+                if self.tabs.len() > 1 {
+                    let n = self.tabs.len();
+                    self.switch_tab((self.active_tab + n - 1) % n);
+                }
+            }
+            Cmd::SelectAll => {
+                self.annot.selected = None;
+                self.annot.multi = self
+                    .annot
+                    .items
+                    .iter()
+                    .filter(|a| !a.from_pdf && a.visible)
+                    .map(|a| a.id)
+                    .collect();
+                let n = self.annot.multi.len();
+                self.toast(format!("已选中 {n} 个标注"));
+            }
+            Cmd::CopyAnnots => self.copy_annots(),
+            Cmd::PasteAnnots => self.paste_annots(),
+        }
+    }
+
+}

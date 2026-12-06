@@ -1,0 +1,93 @@
+//! 单个文档的状态容器（标签切换时整体换出/换入）。
+//!
+//! 这些类型原本堆在 `main.rs` 里（一万多行）；它们是**纯数据**，只被
+//! `take_doc_state`/`put_doc_state` 整体搬动，所以先搬出来。分阶段拆分的第一步。
+
+use crate::sidebar;
+use crate::search;
+use crate::textsel;
+use crate::{DragState, TextEditor};
+use eframe::egui;
+use kurisupdf::annotations::{AnnotStore, Pt};
+use kurisupdf::pdfffi::Region;
+use pdfium_render::prelude::PdfDocument;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// 已渲染页面的纹理及其对应的渲染宽度。
+pub(crate) struct PageTex {
+    pub(crate) width_px: i32,
+    pub(crate) tex: egui::TextureHandle,
+    /// 页面原始像素（吸管取色 + **全分辨率**像素吸附；不做降采样）
+    ///
+    /// 只给**当前页**留一份：这是位图的第二份拷贝，几十页都留着会翻倍吃内存，
+    /// 而吸附/吸管只在当前页用。缺了会按需补渲一次（见 `color_refill`）。
+    pub(crate) color: Option<std::sync::Arc<egui::ColorImage>>,
+}
+
+/// 深度放大时的一块区域图：只覆盖页面的一部分，按屏幕像素 1:1 渲染。
+pub(crate) struct RegionTex {
+    /// 覆盖页面的哪一块（点，左上原点、未旋转页面坐标）
+    pub(crate) region: Region,
+    pub(crate) width_px: i32,
+    pub(crate) tex: egui::TextureHandle,
+}
+
+/// 内存里的工作副本。
+///
+/// 页面编辑（插入/删除/提取/旋转/换序）全部只改它，**绝不碰用户的原文件**；
+/// 只有点「保存」或「另存为」才真正写盘。
+/// 给 pdfium 显示的是一份临时镜像（系统临时目录），同样不碰原文件。
+pub(crate) struct WorkingDoc {
+    pub(crate) doc: lopdf::Document,
+    /// pdfium 读的镜像文件（临时目录里，切标签/关闭时删掉）
+    pub(crate) temp: std::path::PathBuf,
+    /// 有没有未保存的页面改动
+    pub(crate) dirty: bool,
+}
+
+/// 一个文档的全部状态。切换标签时整体「换出/换入」，
+/// 这样所有既有逻辑照旧操作 `self.xxx`，不用把每个字段改成 `self.doc.xxx`。
+pub(crate) struct DocState {
+    pub(crate) doc: Option<Arc<PdfDocument<'static>>>,
+    pub(crate) doc_path: Option<std::path::PathBuf>,
+    pub(crate) page_index: usize,
+    pub(crate) page_count: usize,
+    pub(crate) page_dims: Vec<(f32, f32)>,
+    /// 哪些页的尺寸是真问过 pdfium 的（其余按第一页估，翻到再取准）
+    pub(crate) dims_known: Vec<bool>,
+    /// 哪些页的 PDF 自带标注已经读过（懒加载）
+    pub(crate) pdf_annots_scanned: std::collections::HashSet<usize>,
+    pub(crate) scale: f32,
+    pub(crate) offset: egui::Vec2,
+    pub(crate) scroll_y: f32,
+    pub(crate) page_textures: HashMap<usize, PageTex>,
+    pub(crate) requested: HashMap<usize, i32>,
+    pub(crate) sidebar: sidebar::Sidebar,
+    pub(crate) continuous_mode: bool,
+    pub(crate) search: search::SearchState,
+    pub(crate) annot: AnnotStore,
+    pub(crate) text_editor: Option<TextEditor>,
+    pub(crate) calib_first: Option<(usize, Pt)>,
+    pub(crate) calib_dialog: Option<(usize, Pt, Pt, String)>,
+    pub(crate) save_path: Option<std::path::PathBuf>,
+    pub(crate) save_dirty: Option<std::time::Instant>,
+    pub(crate) saved_hash: u64,
+    pub(crate) dim_first: Option<(usize, Pt)>,
+    pub(crate) snap_hint: Option<(usize, Pt)>,
+    pub(crate) rotation: u16,
+    pub(crate) textsel: textsel::TextSel,
+    pub(crate) chars_cache: HashMap<usize, Arc<Vec<textsel::CharBox>>>,
+    pub(crate) drag: Option<DragState>,
+    /// 加密 PDF 的密码（每个标签各自记着）
+    pub(crate) password: Option<String>,
+    /// 内存工作副本（页面编辑用）
+    pub(crate) working: Option<WorkingDoc>,
+}
+
+/// 一个标签页。`state` 为 `None` 表示它的状态正"活在" `PdfApp` 的字段里。
+pub(crate) struct Tab {
+    pub(crate) title: String,
+    pub(crate) path: Option<std::path::PathBuf>,
+    pub(crate) state: Option<DocState>,
+}

@@ -1,0 +1,96 @@
+//! 全局 PDFium 互斥锁。
+//!
+//! **为什么必须有**：PDFium 不是线程安全的库（官方说法），而本程序里至少有三个
+//! 地方会调用它：页面渲染线程、侧栏缩略图线程、主线程（取页面尺寸、搜文字）。
+//! 三者并发时 PDFium 内部会炸 —— 实测在 `pdfium.dll+0x1ae69` 触发
+//! `STATUS_BREAKPOINT`（内部 CHECK 失败），表现为"程序突然没了"，panic 钩子抓不到。
+//!
+//! 实测条件：只要有缩略图线程 + 渲染线程同时跑，滚动大图纸时约 1/6 概率崩；
+//! 关掉缩略图后 0/6。所以这里把所有 PDFium 调用串行化。
+//!
+//! 用法：
+//! - 后台线程里的长调用（渲染一页、生成缩略图、区域渲染）：`lock()`
+//! - 主线程里的短调用（只在需要时）：`try_lock()`，拿不到就跳过、下一帧再来，
+//!   **绝不能让 UI 线程等一整页渲染**。
+
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::{Mutex, MutexGuard};
+
+#[cfg(windows)]
+static PDFIUM_LOCK: Mutex<()> = Mutex::new(());
+/// "有人正等着清单块"（区域渲染）：后台活儿要先让路
+#[cfg(windows)]
+static URGENT: AtomicBool = AtomicBool::new(false);
+/// 最近一次用户操作（毫秒，自进程启动）
+#[cfg(windows)]
+static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 独占 PDFium（阻塞）。只给后台线程用。
+#[cfg(windows)]
+pub fn lock() -> MutexGuard<'static, ()> {
+    // 别的线程 panic 时锁会中毒，但 PDFium 的全局状态仍然可用，继续用
+    PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 标记"区域渲染在等锁"。
+///
+/// 区域渲染是用户正盯着看的那块（放大后视口里那一片），而后台的缩略图、
+/// 整页大图都很慢。没有这个优先级，用户会看到「清晰化中…」转很久。
+#[cfg(windows)]
+pub fn set_urgent(v: bool) {
+    URGENT.store(v, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+pub fn urgent() -> bool {
+    URGENT.load(Ordering::Relaxed)
+}
+
+/// 记一次用户操作（主线程每帧有输入时调）。
+#[cfg(windows)]
+pub fn note_input() {
+    LAST_INPUT_MS.store(elapsed_ms(), Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn elapsed_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// 后台线程调用：现在该不该开工（有区域请求在等、或用户刚动过 → 先让路）。
+///
+/// 返回 `false` 时调用方应小睡一下再试，**不要**在这里阻塞式等待，
+/// 否则用户停手前后台永远开不了工。
+#[cfg(windows)]
+pub fn background_allowed(idle_ms: u64) -> bool {
+    if urgent() {
+        return false;
+    }
+    let last = LAST_INPUT_MS.load(Ordering::Relaxed);
+    last == 0 || elapsed_ms().saturating_sub(last) >= idle_ms
+}
+
+/// 尝试独占 PDFium。主线程用：拿不到就这一帧先不调用。
+#[cfg(windows)]
+pub fn try_lock() -> Option<MutexGuard<'static, ()>> {
+    PDFIUM_LOCK.try_lock().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_is_exclusive() {
+        let g = lock();
+        assert!(try_lock().is_none(), "同一个锁不能同时被拿两次");
+        drop(g);
+        assert!(try_lock().is_some(), "释放后应该能拿到");
+    }
+}

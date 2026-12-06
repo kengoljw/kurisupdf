@@ -1,0 +1,37 @@
+# 构建产物
+/target
+
+# 发布包（Release 附件里给 zip，不进仓库）
+/dist
+
+# pdfium.dll 体积大，自行下载（见 README「从源码构建」）
+/lib/bin/pdfium.dll
+
+# 开发期临时截图 / 草稿脚本
+/assets/_*.png
+/docs/img/_*.png
+/p[0-9A-Z]*.py
+/c[0-9]*.png
+/crop*.png
+/g[0-9]*.png
+/l[0-9]*.png
+/m[0-9]*.png
+/shot*.png
+/snap*.png
+/t[0-9]*.png
+/u[0-9]*.png
+/v[0-9]*.png
+/y[0-9]*.png
+/z[0-9]*.png
+/patch_*.py
+/cc.py
+/f1.py
+/n1.py
+/o[0-9]*.py
+/m1.py
+/__pycache__/
+/assets/__pycache__/
+
+# 编辑器
+.vscode/
+.idea/

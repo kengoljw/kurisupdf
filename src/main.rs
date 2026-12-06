@@ -1,0 +1,7870 @@
+//! kurisupdf — 绿色版 PDF 图纸批注与测量工具
+//!
+//! 阶段 2：浏览核心 —— 缩略图/书签侧栏、文本搜索、连续滚动模式。
+
+// 发布版是 GUI 子系统：双击时不会先弹一个黑色命令行窗口。
+// debug 版保留命令行（`cargo run` 时的日志、`--selftest` 的输出都在那儿）。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app_cmds;
+mod app_dialogs;
+mod app_files;
+mod app_input;
+mod app_view;
+mod clipboard;
+mod doc_state;
+mod fonts;
+mod icons;
+mod icons_data;
+mod theme;
+mod titlebar;
+mod winbar;
+mod search;
+mod sidebar;
+mod textsel;
+
+use kurisupdf::annotations::{fmt_value, pt2_to_units, pt_to_units,
+    self, AnchorStyle, AnnotStore, BlendMode, LineStyle, PinPos, Pt, Shape, Style, SubSel, TextAlign,
+    Tool,
+};
+use kurisupdf::{layout, mem, pdfguard, pdfffi::Region, render};
+
+use eframe::egui;
+use pdfium_render::prelude::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// 连续模式下页面之间的间距（像素）。
+pub(crate) const PAGE_GAP: f32 = 12.0;
+
+/// 演示种子只种一次（`KURISU_CALIB_DEMO`）。
+static CALIB_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 截图是否已落盘（存完下一帧就退出）。
+static SNAP_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 缩放演示也只种一次（`KURISU_ZOOM`）。
+/// 图库符号演示 likewise（`KURISU_PLACE_SYMBOL`）。
+static SYMBOL_DEMO_SEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ZOOM_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 折线演示也只种一次（`KURISU_POLY_DEMO`）。
+static POLY_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 属性面板的高度估算（像素）。
+///
+/// 必须用常数而不是"上一帧量到的尺寸"：尺寸与位置互相影响会每帧抖动，
+/// 背景框会有一行画到外面。每增加一行控件，这里要跟着加。
+///
+/// 组成：3 行样式（描边/线型/线宽 · α/字号/更多 · 旋转）+ 底部图标行 = 142；
+/// 具体形状再按行加（文字/标签 +26、节点编辑 +30）。
+fn props_panel_height(has_text_row: bool, is_poly: bool, more: bool, extra_line: bool) -> f32 {
+    let mut h = if more { 172.0 } else { 142.0 };
+    if has_text_row {
+        h += 26.0;
+    }
+    if extra_line {
+        h += 20.0;
+    }
+    if is_poly {
+        // 分隔线 + 「节点 插点 删点 成弧」一行
+        h += 30.0;
+    }
+    h
+}
+
+/// 放大镜取图的 uv：以 `center`（PDF 点）为中心，覆盖 `ext` 个 PDF 点。
+///
+/// 纹理是"图像坐标"（v 向下），所以 v 要从 PDF 的 y 向上翻过来；
+/// 这个映射必须和页面网格（`paint_page_texture`）完全一致，否则放大镜里的内容会错位。
+fn loupe_uv(center: Pt, ext: f32, w_pt: f32, h_pt: f32) -> egui::Rect {
+    let (w_pt, h_pt) = (w_pt.max(1e-3), h_pt.max(1e-3));
+    let half = ext.abs() * 0.5;
+    let u0 = ((center.x - half) / w_pt).clamp(0.0, 1.0);
+    let u1 = ((center.x + half) / w_pt).clamp(0.0, 1.0);
+    // v0 是"上边"（PDF 的 y 大）
+    let v0 = (1.0 - (center.y + half) / h_pt).clamp(0.0, 1.0);
+    let v1 = (1.0 - (center.y - half) / h_pt).clamp(0.0, 1.0);
+    egui::Rect::from_min_max(egui::pos2(u0, v0.min(v1)), egui::pos2(u1, v1.max(v0)))
+}
+
+/// 放大镜里十字相对中心的像素偏移（吸附点 − 光标，放大后）。
+fn loupe_cross_offset(raw: Pt, target: Pt, scale: f32, zoom: f32) -> egui::Vec2 {
+    egui::vec2(
+        (target.x - raw.x) * scale * zoom,
+        // PDF 的 y 向上，屏幕向下
+        -(target.y - raw.y) * scale * zoom,
+    )
+}
+
+fn locate_pdfium() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("PDFIUM_LIB_PATH") {
+        let path = PathBuf::from(p);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let adjacent = dir.join("pdfium.dll");
+            if adjacent.exists() {
+                return Some(adjacent);
+            }
+            let subdir = dir.join("lib/bin/pdfium.dll");
+            if subdir.exists() {
+                return Some(subdir);
+            }
+        }
+    }
+
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/bin/pdfium.dll");
+    if dev.exists() {
+        return Some(dev);
+    }
+
+    None
+}
+
+/// 自验收：不开窗口，直接跑一遍「跨系统边界」的功能，打印可被外部脚本核对的标记。
+///
+/// 这些检查点是踩过的坑：
+///   * 剪贴板：曾经只用 `ctx.copy_text`，命令发了但系统剪贴板没变
+///   * 默认样式文件：写盘失败会静默降级
+/// 外部脚本（scripts/selftest.ps1）会用 Get-Clipboard / 读文件独立核对，
+/// 避免「自己写自己读」这种假通过。
+fn run_selftest() -> i32 {
+    let mut ok = true;
+
+    // 1) 剪贴板
+    // 屏幕锁定 / 被别的程序独占时 Windows 干脆不让开剪贴板（连 PowerShell 的
+    // Set-Clipboard 都会失败）。这属于环境不可用，标成 SKIPPED；真正"写没写进去"
+    // 由脚本用 Get-Clipboard 独立核对，不靠自己读自己。
+    let marker = "KURISU_SELFTEST_OK";
+    if clipboard::set_text(marker) {
+        let back = clipboard::get_text().unwrap_or_default();
+        if back == marker {
+            println!("SELFTEST clipboard: OK ({marker})");
+        } else {
+            println!("SELFTEST clipboard: MISMATCH (got {back:?})");
+            ok = false;
+        }
+    } else {
+        println!("SELFTEST clipboard: SKIPPED (系统剪贴板不可访问：屏幕锁定或被独占)");
+    }
+
+    // 2) 默认样式文件（写 → 读 → 解析）；用临时文件，别覆盖用户真正的默认样式
+    {
+        let path = std::env::temp_dir().join("kurisupdf_selftest.conf");
+        {
+            let style = Style::default();
+            let write = std::fs::write(&path, style.to_conf());
+            let read = std::fs::read_to_string(&path);
+            match (write, read) {
+                (Ok(_), Ok(text)) => {
+                    let parsed = Style::from_conf(&text);
+                    if parsed.stroke == style.stroke {
+                        println!("SELFTEST defaults: OK ({})", path.display());
+                    } else {
+                        println!("SELFTEST defaults: PARSE MISMATCH");
+                        ok = false;
+                    }
+                }
+                (w, r) => {
+                    println!("SELFTEST defaults: FAILED (write={w:?} read={r:?})");
+                    ok = false;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    println!("SELFTEST {}", if ok { "PASS" } else { "FAIL" });
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+/// 应用图标（256×256 PNG，编进二进制）。
+fn app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width: w,
+        height: h,
+    })
+}
+
+fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--selftest") {
+        // release 是 GUI 子系统，可能没有控制台可写；先挂到父控制台（有的话）
+        console::attach_parent();
+        std::process::exit(run_selftest());
+    }
+    console::install_panic_log();
+    console::install_crash_log();
+    // 窗口初始尺寸；KURISU_WIN=900x600 可在调试/截图时指定（顺便验证窄窗口布局）
+    let mut size = [1280.0f32, 860.0];
+    if let Ok(v) = std::env::var("KURISU_WIN") {
+        if let Some((w, h)) = v.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
+                if w >= 420.0 && h >= 320.0 {
+                    size = [w, h];
+                }
+            }
+        }
+    }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(size)
+        // 标题栏自己画（浅栗色）；窗口边框由 titlebar 模块接管
+        .with_decorations(false)
+        .with_title("KURISUpdf");
+    // 截图模式是自动化的，不该打扰正在用电脑的人：
+    // 窗口挪到屏幕外、不抢焦点，拍完立刻退出。
+    // （非要看窗口就 KURISU_SNAPSHOT_ONSCREEN=1）
+    // 截图模式、压测模式都是自动化跑的：窗口挪到屏幕外，别打扰正在用电脑的人
+    let automated = std::env::var("KURISU_SNAPSHOT").is_ok()
+        || std::env::var("KURISU_BENCH").is_ok();
+    if automated && std::env::var("KURISU_SNAPSHOT_ONSCREEN").is_err() {
+        viewport = viewport
+            .with_position(egui::pos2(-30000.0, -30000.0))
+            .with_active(false);
+    }
+    // 看门狗：截图模式万一卡住（比如 GPU 初始化失败），也要自己退出，
+    // 绝不把窗口/进程留在用户屏幕上等人来 kill
+    if std::env::var("KURISU_SNAPSHOT").is_ok() {
+        let secs: u64 = std::env::var("KURISU_SNAPSHOT_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs.max(3)));
+            eprintln!("SNAPSHOT: 超时 {secs}s，强制退出");
+            std::process::exit(3);
+        });
+    }
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "KURISUpdf",
+        options,
+        Box::new(|cc| {
+            let mut app = PdfApp::new(cc);
+            // 支持命令行直接打开 PDF：kurisupdf.exe a.pdf b.pdf（各开一个标签）
+            let files: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
+            for (i, path) in files.iter().enumerate() {
+                let p = std::path::Path::new(path);
+                if i == 0 {
+                    app.open_initial(p, &cc.egui_ctx);
+                } else {
+                    app.open_in_tab(p, &cc.egui_ctx);
+                }
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+/// 控制台相关。
+///
+/// 发布版用 `windows_subsystem = "windows"`（GUI 子系统），双击 exe 不会先弹一个
+/// 黑框；代价是程序没有控制台，`println!` 无处可去、panic 也看不见。
+/// 这里补两件事：
+///
+/// - `attach_parent()`：以命令行方式跑（`kurisupdf.exe --selftest`）时挂回父控制台，
+///   输出照旧能看见/被管道抓走（PowerShell 重定向时句柄本来就有，直接返回）
+/// - `install_panic_log()`：panic 追加写到 `%TEMP%\kurisupdf-panic.log`，
+///   重启后还能查为什么崩了（绿色软件不往注册表/程序目录写东西）
+mod console {
+    #[cfg(all(windows, not(debug_assertions)))]
+    mod imp {
+        use std::ffi::c_void;
+
+        type Handle = *mut c_void;
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        const ATTACH_PARENT_PROCESS: u32 = -1i32 as u32;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        const OPEN_EXISTING: u32 = 3;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(which: u32) -> Handle;
+            fn SetStdHandle(which: u32, handle: Handle) -> i32;
+            fn AttachConsole(pid: u32) -> i32;
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                sa: *mut c_void,
+                disposition: u32,
+                flags: u32,
+                template: Handle,
+            ) -> Handle;
+        }
+
+        fn invalid(h: Handle) -> bool {
+            h.is_null() || h as isize == -1
+        }
+
+        pub fn attach_parent() {
+            unsafe {
+                // 句柄已经有效（从控制台启动，或被 PowerShell 重定向到管道）就不用管
+                if !invalid(GetStdHandle(STD_OUTPUT_HANDLE)) {
+                    return;
+                }
+                if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+                    return; // 没有父控制台（双击），安静退出
+                }
+                let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+                let h = CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                if invalid(h) {
+                    return;
+                }
+                // Rust 的 stdout/stderr 每次写入都重新取句柄，所以 SetStdHandle 立刻生效
+                SetStdHandle(STD_OUTPUT_HANDLE, h);
+                SetStdHandle(STD_ERROR_HANDLE, h);
+            }
+        }
+    }
+
+    #[cfg(not(all(windows, not(debug_assertions))))]
+    mod imp {
+        /// debug 版本来就是命令行子系统，控制台现成的。
+        pub fn attach_parent() {}
+    }
+
+    pub use imp::attach_parent;
+
+    /// 装一个"上一次机会"异常过滤器：崩的时候把异常码、出错地址、模块+偏移写进
+    /// `%TEMP%\kurisupdf-crash.log`，然后照常让系统处理。
+    ///
+    /// 为什么需要：pdfium 里的 `CHECK` 失败是直接 `__debugbreak()`，
+    /// 表现成"程序突然没了"，Rust 的 panic 钩子抓不到，release 版又没有控制台。
+    pub fn install_crash_log() {
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct ExceptionRecord {
+                code: u32,
+                flags: u32,
+                record: *mut std::ffi::c_void,
+                address: *mut std::ffi::c_void,
+                number_parameters: u32,
+                _pad: u32,
+                information: [usize; 15],
+            }
+            #[repr(C)]
+            struct ExceptionPointers {
+                record: *mut ExceptionRecord,
+                context: *mut std::ffi::c_void,
+            }
+
+            type Handler = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn AddVectoredExceptionHandler(first: u32, handler: Handler) -> *mut std::ffi::c_void;
+                fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut isize) -> i32;
+                fn GetModuleFileNameW(module: isize, buf: *mut u16, size: u32) -> u32;
+                fn RtlCaptureStackBackTrace(frames_to_skip: u32, frames_to_capture: u32, frames: *mut usize, hash: *mut u32) -> u16;
+            }
+
+            /// 地址 → 「模块名+偏移」，崩了以后能看出是哪个 dll、哪一段。
+            unsafe fn where_is(addr: usize) -> String {
+                let mut module: isize = 0;
+                if unsafe { GetModuleHandleExW(0x4, addr as *const u16, &mut module) } == 0
+                    || module == 0
+                {
+                    return format!("0x{addr:x}");
+                }
+                let mut buf = [0u16; 260];
+                let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) };
+                let path = if n > 0 {
+                    String::from_utf16_lossy(&buf[..n as usize])
+                } else {
+                    String::from("?")
+                };
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or(path);
+                format!("{name}+0x{:x}", addr.wrapping_sub(module as usize))
+            }
+
+            unsafe extern "system" fn handler(info: *mut ExceptionPointers) -> i32 {
+                const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+                if info.is_null() {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                let record = unsafe { &*(*info).record };
+                // 只看真正会弄死进程的那几类（C++ 异常之类每次都有一堆）
+                const FATAL: [u32; 5] = [
+                    0xc000_0005, // 访问冲突
+                    0x8000_0003, // 断点（pdfium 的 CHECK 失败走这个）
+                    0xc000_0409, // 快速失败 / 堆检查
+                    0xc000_001d, // 非法指令
+                    0xc000_00fd, // 栈溢出
+                ];
+                if !FATAL.contains(&record.code) {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                let addr = record.address as usize;
+                // 出错的地址属于哪个模块？（比只给一个地址有用得多）
+                let mut module: isize = 0;
+                let mut name = String::from("?");
+                let mut offset = 0usize;
+                unsafe {
+                    if GetModuleHandleExW(0x4, addr as *const u16, &mut module) != 0 && module != 0 {
+                        let mut buf = [0u16; 260];
+                        let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32);
+                        if n > 0 {
+                            let path = String::from_utf16_lossy(&buf[..n as usize]);
+                            name = std::path::Path::new(&path)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or(path);
+                        }
+                        offset = addr.wrapping_sub(module as usize);
+                    }
+                }
+                use std::io::Write;
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                // 调用栈：不看栈就不知道是"我们调用的方式不对"还是"它自己内部炸了"
+                let mut frames = [0usize; 40];
+                let n = unsafe { RtlCaptureStackBackTrace(0, 40, frames.as_mut_ptr(), std::ptr::null_mut()) };
+                let mut stack = String::new();
+                for f in frames.iter().take(n as usize) {
+                    stack.push_str("\n    ");
+                    stack.push_str(&unsafe { where_is(*f) });
+                }
+                let path = std::env::temp_dir().join("kurisupdf-crash.log");
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+                {
+                    let _ = writeln!(
+                        f,
+                        "[unix {stamp}] code=0x{:08x} addr=0x{:x} module={} +0x{:x} params={:?}\n  stack:{stack}",
+                        record.code,
+                        addr,
+                        name,
+                        offset,
+                        &record.information[..(record.number_parameters.min(15) as usize)]
+                    );
+                }
+                EXCEPTION_CONTINUE_SEARCH
+            }
+
+            unsafe {
+                // 1 = 最先调用（除了调试器），这样我们自己先看到
+                AddVectoredExceptionHandler(1, handler);
+            }
+        }
+    }
+
+    /// panic 写进 `%TEMP%\kurisupdf-panic.log`（带时间戳），再交给默认钩子。
+    pub fn install_panic_log() {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            use std::io::Write;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join("kurisupdf-panic.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "[unix {stamp}] {info}");
+            }
+            // 有控制台（debug 版 / 命令行启动）时照旧打到 stderr
+            eprintln!("{info}");
+            default(info);
+        }));
+    }
+}
+
+/// 文字编辑弹窗状态。
+pub(crate) struct TextEditor {
+    id: u64,
+    text: String,
+}
+
+/// 默认样式配置文件：放在 exe 同目录，绿色软件可直接带走。
+fn defaults_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("annot_defaults.conf"))
+}
+
+/// 性能自测状态（KURISU_BENCH=1 时启用）。
+struct BenchState {
+    started: bool,
+    frames: u32,
+    sum_ms: f64,
+    max_ms: f64,
+}
+
+/// 临时文件名的唯一后缀。
+pub(crate) fn temp_stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// 页序变动后，某个标注原来所在的页 `p` 现在在第几页。
+pub(crate) fn permute_index(p: usize, from: usize, to: usize) -> usize {
+    if p == from {
+        to
+    } else if from < to && p > from && p <= to {
+        p - 1
+    } else if to < from && p >= to && p < from {
+        p + 1
+    } else {
+        p
+    }
+}
+
+/// Hsva → Color32（保持不透明）。
+fn hsv_to_color32(h: egui::ecolor::Hsva) -> egui::Color32 {
+    let [r, g, b] = h.to_srgb();
+    egui::Color32::from_rgb(r, g, b)
+}
+
+/// 紧凑取色器：预设色块 + 小色相条 + 小型 SV 方块（约 150×170，比 egui 自带的小一半）。
+/// 返回颜色是否被改动。
+fn compact_color_button(ui: &mut egui::Ui, id: egui::Id, color: &mut egui::Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect.shrink(1.0), 3.0, *color);
+    painter.rect_stroke(
+        rect.shrink(1.0),
+        3.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(140)),
+        egui::StrokeKind::Inside,
+    );
+    let _ = id;
+    let mut changed = false;
+    egui::Popup::from_toggle_button_response(&resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_max_width(152.0);
+            ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+            // 预设色（两行）
+            for row in 0..2 {
+                ui.horizontal(|ui| {
+                    for i in 0..12 {
+                        let c = PRESET_COLORS[row * 12 + i];
+                        let col = egui::Color32::from_rgb(c[0], c[1], c[2]);
+                        let (r, resp) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::click());
+                        ui.painter().rect_filled(r, 2.0, col);
+                        if resp.hovered() {
+                            ui.painter().rect_stroke(
+                                r.expand(1.0),
+                                2.0,
+                                egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        if resp.clicked() {
+                            *color = col;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+
+            let mut hsva =
+                egui::ecolor::Hsva::from_srgb([color.r(), color.g(), color.b()]);
+            // SV 方块 96×80
+            let (sv_rect, sv_resp) =
+                ui.allocate_exact_size(egui::vec2(110.0, 80.0), egui::Sense::click_and_drag());
+            {
+                let p = ui.painter_at(sv_rect);
+                let hue = hsva.h;
+                let white = egui::Color32::WHITE;
+                let hue_col = hsv_to_color32(egui::ecolor::Hsva::new(hue, 1.0, 1.0, 1.0));
+                let black = egui::Color32::BLACK;
+                let mut mesh = egui::Mesh::default();
+                let v = |p: egui::Pos2, c: egui::Color32| egui::epaint::Vertex {
+                    pos: p,
+                    uv: egui::epaint::WHITE_UV,
+                    color: c,
+                };
+                let (x0, y0, x1, y1) = (sv_rect.min.x, sv_rect.min.y, sv_rect.max.x, sv_rect.max.y);
+                mesh.vertices = vec![
+                    v(egui::pos2(x0, y0), white),
+                    v(egui::pos2(x1, y0), hue_col),
+                    v(egui::pos2(x1, y1), black),
+                    v(egui::pos2(x0, y1), black),
+                ];
+                mesh.indices = vec![0, 1, 2, 0, 2, 3];
+                p.add(egui::Shape::mesh(mesh));
+                // 当前色小圈
+                let cur = egui::pos2(
+                    x0 + hsva.s * (x1 - x0),
+                    y0 + (1.0 - hsva.v) * (y1 - y0),
+                );
+                p.circle_stroke(cur, 3.5, egui::Stroke::new(1.4, egui::Color32::WHITE));
+                p.circle_stroke(cur, 4.5, egui::Stroke::new(1.0, egui::Color32::BLACK));
+            }
+            if sv_resp.clicked() || sv_resp.dragged() {
+                if let Some(pos) = sv_resp.interact_pointer_pos() {
+                    hsva.s = ((pos.x - sv_rect.min.x) / sv_rect.width()).clamp(0.0, 1.0);
+                    hsva.v = 1.0 - ((pos.y - sv_rect.min.y) / sv_rect.height()).clamp(0.0, 1.0);
+                    *color = hsv_to_color32(hsva);
+                    changed = true;
+                }
+            }
+            // 色相条 110×12
+            let (h_rect, h_resp) =
+                ui.allocate_exact_size(egui::vec2(110.0, 12.0), egui::Sense::click_and_drag());
+            {
+                let p = ui.painter_at(h_rect);
+                let n = 12;
+                for i in 0..n {
+                    let t0 = i as f32 / n as f32;
+                    let t1 = (i + 1) as f32 / n as f32;
+                    let c = hsv_to_color32(egui::ecolor::Hsva::new(t0, 1.0, 1.0, 1.0));
+                    p.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(h_rect.min.x + t0 * h_rect.width(), h_rect.min.y),
+                            egui::pos2(h_rect.min.x + t1 * h_rect.width(), h_rect.max.y),
+                        ),
+                        0.0,
+                        c,
+                    );
+                }
+                let x = h_rect.min.x + hsva.h * h_rect.width();
+                p.line_segment(
+                    [egui::pos2(x, h_rect.min.y), egui::pos2(x, h_rect.max.y)],
+                    egui::Stroke::new(1.6, egui::Color32::WHITE),
+                );
+                p.line_segment(
+                    [egui::pos2(x, h_rect.min.y), egui::pos2(x, h_rect.max.y)],
+                    egui::Stroke::new(0.8, egui::Color32::BLACK),
+                );
+            }
+            if h_resp.clicked() || h_resp.dragged() {
+                if let Some(pos) = h_resp.interact_pointer_pos() {
+                    hsva.h = ((pos.x - h_rect.min.x) / h_rect.width()).clamp(0.0, 1.0);
+                    *color = hsv_to_color32(hsva);
+                    changed = true;
+                }
+            }
+            ui.label(
+                egui::RichText::new(format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b()))
+                    .small()
+                    .weak(),
+            );
+        });
+    changed
+}
+
+/// 全部功能与快捷键（设置菜单里的「快捷键与全部功能」面板就渲染这张表）。
+/// 只写实际存在的绑定；没有快捷键的写 "—"。
+pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "文件",
+        &[
+            ("打开 PDF（新标签）", "Ctrl+O"),
+            ("保存（页面改动 + 标注侧车）", "Ctrl+S"),
+            ("另存为（含标注）", "Ctrl+Shift+S"),
+            ("另存为加密 PDF", "—"),
+            ("导出为图片（每页 PNG）", "—"),
+            ("写回 PDF（标准注解）", "—"),
+            ("关闭当前标签", "Ctrl+W"),
+            ("新建空白标签", "—"),
+        ],
+    ),
+    (
+        "编辑",
+        &[
+            ("撤销", "Ctrl+Z"),
+            ("重做", "Ctrl+Shift+Z / Ctrl+Y"),
+            ("复制选中标注", "Ctrl+C（选中时）"),
+            ("粘贴标注", "Ctrl+V"),
+            ("全选标注", "Ctrl+A"),
+            ("原地复制一份", "Ctrl+D"),
+            ("上移一层", "Ctrl+]"),
+            ("下移一层", "Ctrl+["),
+            ("删除选中标注", "Delete"),
+            ("清空我的标注", "—"),
+            ("选择全部 PDF 文字", "Ctrl+A（选字模式）"),
+            ("复制选中的文字", "Ctrl+C（选字模式）"),
+        ],
+    ),
+    (
+        "视图",
+        &[
+            ("放大", "Ctrl+= / +"),
+            ("缩小", "Ctrl+- / -"),
+            ("实际大小 100%", "Ctrl+0"),
+            ("适应宽度", "Ctrl+1"),
+            ("适合整页", "Ctrl+2"),
+            ("旋转视图 90°", "R"),
+            ("连续滚动模式", "—"),
+            ("侧边栏（缩略图 / 大纲）", "—"),
+            ("上一页 / 下一页", "← / →"),
+            ("上翻一屏 / 下翻一屏", "PgUp / PgDn"),
+            ("第一页 / 最后一页", "Home / End"),
+            ("切换标签页", "Ctrl+Tab"),
+            ("搜索文本", "—"),
+        ],
+    ),
+    (
+        "标注",
+        &[
+            ("标注模式（选择 / 画图）", "G"),
+            ("手型模式（拖页面）", "H"),
+            ("文字模式（选字 / 复制）", "F"),
+            ("画矩形 / 椭圆 / 线 / 箭头", "—"),
+            ("折线 / 多边形", "—"),
+            ("文字标注", "—"),
+            ("标签（引线标注）", "—"),
+            ("自由绘制", "—"),
+            ("尺寸标注", "—"),
+            ("校准比例", "—"),
+            ("吸附开关", "—"),
+            ("临时关闭吸附 / 正交", "Alt（拖动时）"),
+            ("等比例缩放（拖角点）", "Shift（拖动时）"),
+            ("旋转吸附 15°", "Shift（拖旋转手柄时）"),
+            ("文字编辑确认", "Ctrl+Enter / 点画布"),
+            ("文字编辑取消", "Esc"),
+            ("删除折线/多边形顶点", "Delete（选中顶点时）"),
+            ("高亮选中的 PDF 文字", "—"),
+            ("给选中文字加删除线", "—"),
+            ("测量结果导出 CSV", "—"),
+        ],
+    ),
+    (
+        "其它",
+        &[
+            ("帮助浮层", "F1"),
+            ("取消当前操作 / 清除选择", "Esc"),
+            ("设置（比例尺 / 单位 / 界面缩放）", "—"),
+            ("切换深浅主题", "—"),
+            ("标注列表", "—"),
+        ],
+    ),
+];
+
+/// 取色目标。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickTarget {
+    Stroke,
+    Fill,
+}
+
+/// 填充/描边的预设颜色（常见标注色，按色相排列，两行）。
+const PRESET_COLORS: [[u8; 3]; 24] = [
+    [0, 0, 0],
+    [64, 64, 64],
+    [128, 128, 128],
+    [192, 192, 192],
+    [255, 255, 255],
+    [255, 0, 0],
+    [255, 102, 0],
+    [255, 204, 0],
+    [255, 255, 0],
+    [153, 204, 0],
+    [0, 204, 0],
+    [0, 153, 102],
+    [0, 204, 204],
+    [0, 153, 255],
+    [0, 0, 255],
+    [102, 0, 204],
+    [204, 0, 204],
+    [255, 0, 102],
+    [153, 51, 0],
+    [222, 184, 135],
+    [255, 230, 204],
+    [204, 232, 255],
+    [217, 255, 204],
+    [255, 221, 221],
+];
+
+/// 1 毫米 = 多少 PDF pt（PDF 单位就是 1/72 英寸）。
+pub(crate) const MM_TO_PT: f32 = 72.0 / 25.4;
+
+/// 建筑制图标准的尺寸标注参数（GB/T 50001-2010、GB/T 50104、ISO 129-1），单位毫米。
+pub mod dimstd {
+    /// 尺寸数字字高（A3 图幅常用 3.5）
+    pub const TEXT_MM: f32 = 3.5;
+    /// 尺寸界线与被注图形的间隙
+    pub const WITNESS_GAP_MM: f32 = 2.0;
+    /// 尺寸界线越过尺寸线的长度
+    pub const WITNESS_OVER_MM: f32 = 2.0;
+    /// 45° 起止斜线的总长（2~3mm，取 2.5）
+    pub const TICK_MM: f32 = 2.5;
+    /// 数字与尺寸线的间距
+    pub const TEXT_GAP_MM: f32 = 1.0;
+}
+
+/// 预渲染的图标尺寸（每个都单独超采样生成，见 assets/make_app_icon.py）。
+pub static APP_ICON_SIZES: &[u32] = &[16, 24, 32, 48, 64, 96, 128, 256];
+
+/// 取对应尺寸的图标 PNG 字节。
+fn app_icon_bytes(size: u32) -> &'static [u8] {
+    match size {
+        16 => include_bytes!("../assets/icon_16.png"),
+        24 => include_bytes!("../assets/icon_24.png"),
+        32 => include_bytes!("../assets/icon_32.png"),
+        48 => include_bytes!("../assets/icon_48.png"),
+        64 => include_bytes!("../assets/icon_64.png"),
+        96 => include_bytes!("../assets/icon_96.png"),
+        128 => include_bytes!("../assets/icon_128.png"),
+        _ => include_bytes!("../assets/icon_256.png"),
+    }
+}
+
+/// 建筑图纸的常用比例（设置面板里直接选）。
+pub static STANDARD_SCALES: [f32; 20] = [
+    1.0, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 50.0, 75.0, 100.0, 150.0, 200.0, 250.0,
+    300.0, 400.0, 500.0, 1000.0, 2000.0,
+];
+
+/// 由比例尺来源说明推断设置面板该选中哪一种方式。
+fn scale_mode_from_desc(desc: &str) -> ScaleMode {
+    if desc.contains("标定") {
+        ScaleMode::Measure
+    } else {
+        ScaleMode::Pick
+    }
+}
+
+/// 去掉多余的零：100.0 → "100"，2.5 → "2.5"。
+pub(crate) fn trim_num(v: f32) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.').to_owned();
+    if s.is_empty() { "0".to_owned() } else { s }
+}
+
+/// 比例尺的两种确定方式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScaleMode {
+    /// 在图纸上量取两点 + 输入实际长度
+    Measure,
+    /// 直接选/填图纸比例 1:N
+    Pick,
+}
+
+/// 数字输入框悬停时的光标。
+/// egui 的 DragValue 默认给"左右箭头"（暗示可拖宽度），但这里是填数字/文本，
+/// 统一改成 I 型光标，和文本框一致。
+pub(crate) fn num_cursor(resp: &egui::Response) -> &egui::Response {
+    if resp.hovered() {
+        resp.ctx.set_cursor_icon(egui::CursorIcon::Text);
+    }
+    resp
+}
+
+/// 空画布上点一下，是不是应该弹"打开文件"。抽成纯函数方便测。
+fn empty_click_opens(has_doc: bool, clicked: bool) -> bool {
+    !has_doc && clicked
+}
+
+/// 关窗口时要不要弹"有未保存的改动"。抽成纯函数方便测。
+pub(crate) fn needs_close_confirm(doc_open: bool, annotations_pending: bool, pdf_dirty: bool) -> bool {
+    doc_open && (annotations_pending || pdf_dirty)
+}
+
+/// 三种浏览模式的快捷键：G = 标注（选择/画图）、H = 手型、F = 文字（选字）。
+fn mode_shortcut(key: egui::Key) -> Option<Tool> {
+    match key {
+        egui::Key::G => Some(Tool::Select),
+        egui::Key::H => Some(Tool::Hand),
+        egui::Key::F => Some(Tool::TextSelect),
+        _ => None,
+    }
+}
+
+/// 角度归一化到 (-π, π]。
+pub(crate) fn normalize_angle(a: f32) -> f32 {
+    let two_pi = std::f32::consts::TAU;
+    let mut r = a % two_pi;
+    if r > std::f32::consts::PI {
+        r -= two_pi;
+    } else if r <= -std::f32::consts::PI {
+        r += two_pi;
+    }
+    r
+}
+
+/// 页面第一次出现时先按这个宽度快速渲染一版（小于此宽度直接按需要的来）。
+/// 单页位图的宽度硬上限（像素）。
+const MAX_RENDER_W: i32 = 8000;
+/// 单页整页位图的像素上限 / 所有页面位图总和的像素上限。
+///
+/// 上限不是拍脑袋定的：只看宽度的话 A1 宽 8000 就是 90MP / 360MB；
+/// 连续模式翻几十页时旧页不清又会把内存堆到几百 MB。
+/// 数值按**物理内存**自动选档（见 `mem`），低内存机器减半：
+/// 单页 16MP→10MP、缓存 40MP→16MP。`KURISU_RENDER_MP` / `KURISU_CACHE_MP` 可覆盖。
+fn max_render_pixels() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(mem::max_render_pixels)
+}
+
+fn cache_pixel_budget() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(mem::cache_pixel_budget)
+}
+/// 区域图的像素上限（只画视口那一块，所以这个数就是"一屏"的上限，4K 屏也够）
+const MAX_REGION_PIXELS: f32 = 12_000_000.0;
+const FAST_PREVIEW_W: i32 = 900; // 仅用于"深度放大时先给一屏"的下限，见 first_render_width
+
+/// 已有纹理够清就不重画：宽度达到需要的这个比例就算够用，避免轻微缩放反复渲染。
+const REUSE_RATIO: f32 = 0.92;
+
+/// 工具栏图标按钮的边长。
+pub(crate) const ICON_BTN: f32 = 26.0;
+
+/// 普通绘图工具（不含 选择/手型/选字，也不含测量类——它们各自成组）。
+pub(crate) const ORDINARY_TOOLS: &[(Tool, &str, &str)] = &[
+    (Tool::Rect, "rect", "矩形"),
+    (Tool::Ellipse, "ellipse", "椭圆"),
+    (Tool::Line, "line", "线段"),
+    (Tool::Arrow, "arrow", "箭头"),
+    (Tool::Polyline, "polyline", "折线：单击加点，双击结束"),
+    (Tool::Polygon, "polygon", "多边形：单击加点，双击闭合"),
+    (Tool::Label, "label", "标签：引线 + 文字"),
+    (Tool::Freehand, "freehand", "自由绘制"),
+    (Tool::Text, "text", "文字"),
+];
+
+/// 工具栏按钮要执行的命令。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Cmd {
+    Open,
+    Sidebar,
+    ZoomIn,
+    ZoomOut,
+    FitWidth,
+    FitPage,
+    Rotate,
+    Continuous,
+    Tool(Tool),
+    Undo,
+    Redo,
+    Save,
+    Export,
+    Delete,
+    Clear,
+    Snap,
+    List,
+    Csv,
+    Theme,
+    Settings,
+    Help,
+    SaveAs,
+    SaveAsEncrypted,
+    ExportImages,
+    ExtractPages,
+    SplitPages,
+    InsertBlankPage,
+    InsertPagesFrom,
+    DeletePage,
+    RotatePage,
+    /// 高亮 / 删除线：作用于当前选中的文字
+    MarkText(annotations::TextMarkKind),
+    /// 打开「快捷键与全部功能」面板
+    Shortcuts,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    SelectAll,
+    CopyAnnots,
+    PasteAnnots,
+}
+
+/// 工具栏上的下拉菜单。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MenuKind {
+    File,
+    Edit,
+    Pages,
+    /// 设置：比例尺、快捷键一览、主题、帮助
+    Settings,
+}
+
+/// 工具栏里的一个格子。
+#[derive(Clone, Debug)]
+pub(crate) enum TKind {
+    Icon {
+        icon: &'static str,
+        tip: &'static str,
+        cmd: Cmd,
+        enabled: bool,
+        active: Option<bool>,
+    },
+    /// 竖直分隔线（组间）
+    Sep,
+    /// 上一页 / 页码 / 下一页
+    PageNav,
+    /// 缩放百分比（点击出菜单）
+    Zoom,
+    /// 搜索框
+    Search,
+    /// 图标按钮 + 下拉菜单
+    Menu {
+        icon: &'static str,
+        tip: &'static str,
+        menu: MenuKind,
+    },
+}
+
+impl TKind {
+    fn btn(
+        icon: &'static str,
+        tip: &'static str,
+        cmd: Cmd,
+        enabled: bool,
+        active: Option<bool>,
+    ) -> Self {
+        TKind::Icon {
+            icon,
+            tip,
+            cmd,
+            enabled,
+            active,
+        }
+    }
+
+    /// 估算宽度（用于折行；宁可算大一点，避免按钮贴边溢出）。
+    fn width(&self) -> f32 {
+        match self {
+            TKind::Icon { .. } => ICON_BTN + 3.0,
+            TKind::Sep => 10.0,
+            TKind::PageNav => ICON_BTN * 2.0 + 76.0,
+            TKind::Zoom => 66.0,
+            TKind::Search => 158.0,
+            TKind::Menu { .. } => ICON_BTN + 6.0,
+        }
+    }
+}
+
+/// 按给定行宽把分组折行（组不会被拆开）。
+fn pack_groups_with(groups: &[Vec<TKind>], max_w: f32) -> Vec<Vec<TKind>> {
+    let mut rows: Vec<Vec<TKind>> = Vec::new();
+    let mut cur: Vec<TKind> = Vec::new();
+    let mut w = 0.0f32;
+    for g in groups {
+        let gw: f32 = g.iter().map(|i| i.width()).sum();
+        let sep = if cur.is_empty() { 0.0 } else { 10.0 };
+        if !cur.is_empty() && w + sep + gw > max_w {
+            rows.push(std::mem::take(&mut cur));
+            w = 0.0;
+        } else if !cur.is_empty() {
+            cur.push(TKind::Sep);
+            w += sep;
+        }
+        w += gw;
+        cur.extend(g.iter().cloned());
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    rows
+}
+
+/// 把分组折成若干行：先求最少行数，再按"每行尽量等宽"重排，
+/// 避免出现「第一行挤满、第二行只剩几个」的难看结果。
+pub(crate) fn pack_groups(groups: Vec<Vec<TKind>>, max_w: f32) -> Vec<Vec<TKind>> {
+    let min_rows = pack_groups_with(&groups, max_w).len().max(1);
+    if min_rows == 1 {
+        return pack_groups_with(&groups, max_w);
+    }
+    let total: f32 = groups.iter().map(|g| g.iter().map(|i| i.width()).sum::<f32>()).sum::<f32>()
+        + 10.0 * (groups.len().saturating_sub(1)) as f32;
+    let target = total / min_rows as f32;
+    for f in [1.0f32, 1.04, 1.1, 1.18, 1.3, 1.45] {
+        let rows = pack_groups_with(&groups, (target * f).min(max_w));
+        if rows.len() <= min_rows {
+            return rows;
+        }
+    }
+    pack_groups_with(&groups, max_w)
+}
+
+
+
+
+
+/// 页面结构变化，用于把标注的页码跟着挪。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageChange {
+    None,
+    /// 在第 at 页之前插入了 n 页
+    Insert { at: usize, n: usize },
+    /// 删除了第 at 页
+    Delete { at: usize },
+    /// 第 from 页移动到了 to
+    Move { from: usize, to: usize },
+}
+
+/// 「提取/拆分页面」的小对话框。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageDialogMode {
+    Extract,
+    Split,
+}
+
+pub(crate) struct PageDialog {
+    mode: PageDialogMode,
+    /// 页码范围，如 `1-3,5`
+    range: String,
+    /// 拆分时每个文件几页
+    per_file: i32,
+    error: Option<String>,
+}
+
+/// 密码输入框的用途。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PwdMode {
+    /// 打开加密 PDF
+    Unlock,
+    /// 另存为一份加密 PDF
+    NewPassword,
+}
+
+/// 密码输入框。
+pub(crate) struct PwdDialog {
+    path: std::path::PathBuf,
+    text: String,
+    message: String,
+    mode: PwdMode,
+}
+
+
+pub(crate) use doc_state::{DocState, PageTex, RegionTex, Tab, WorkingDoc};
+
+struct PdfApp {
+    pdfium: Option<&'static Pdfium>,
+    doc: Option<Arc<PdfDocument<'static>>>,
+    page_index: usize,
+    page_count: usize,
+    /// 每页尺寸（PDF 点）：(宽, 高)
+    page_dims: Vec<(f32, f32)>,
+    /// 哪些页的尺寸是真问过 pdfium 的（其余按第一页估，翻到再取准）
+    dims_known: Vec<bool>,
+    /// 哪些页的 PDF 自带标注已经读过（懒加载：翻到哪页读哪页）
+    pdf_annots_scanned: std::collections::HashSet<usize>,
+    /// 渲染缩放比例，1.0 = 72 DPI
+    scale: f32,
+    /// 单页模式的平移偏移
+    offset: egui::Vec2,
+    /// 连续模式的滚动位置（文档顶部为 0）
+    scroll_y: f32,
+    /// 后台渲染器（整页）
+    renderer: render::Renderer,
+    /// 后台区域渲染器（独立线程：不排在整页渲染后面）
+    region_renderer: render::RegionRenderer,
+    /// 建筑图库（内置符号 + 用户目录）
+    symbols: kurisupdf::symbols::SymbolLibrary,
+    /// 已渲染页面纹理缓存
+    page_textures: HashMap<usize, PageTex>,
+    /// 深度放大时的**区域图**：只画视口那一块，1:1 屏幕像素（见 pdfffi）
+    region_tex: HashMap<usize, RegionTex>,
+    /// 已发起但未完成的区域渲染请求：page -> (区域, 宽度)
+    region_requested: HashMap<usize, (Region, i32)>,
+    /// 当前页缺 CPU 像素（吸附/吸管要用）：需要补渲一次
+    color_refill: Option<usize>,
+    /// 区域渲染不可用（打不开第二份文档 / 一直没结果）：退回整页渲染
+    region_unavailable: bool,
+    /// 区域请求发出的时间，用来判断"等了太久"
+    region_sent_at: Option<std::time::Instant>,
+    /// 同上，但吸附函数是 `&self`，只能先记在 Cell 里
+    color_refill_cell: std::cell::Cell<Option<usize>>,
+    /// 已发起但未完成的渲染请求：page -> 请求宽度
+    requested: HashMap<usize, i32>,
+    /// 上一帧视口尺寸（用于发起渲染请求）
+    last_viewport: egui::Rect,
+    sidebar: sidebar::Sidebar,
+    show_sidebar: bool,
+    continuous_mode: bool,
+    search: search::SearchState,
+    /// 标注集合与工具状态
+    annot: AnnotStore,
+    /// 交互临时状态
+    drag: Option<DragState>,
+    /// 性能自测（KURISU_BENCH=1）
+    bench: Option<BenchState>,
+    /// 文字编辑弹窗
+    text_editor: Option<TextEditor>,
+    /// 快照模式帧计数（KURISU_SNAPSHOT=<png 路径>）
+    snap_frames: u32,
+    /// 属性悬浮窗上一帧的屏幕矩形（用于判断指针是否落在窗上）
+    props_rect: Option<egui::Rect>,
+    /// 文字编辑窗上一帧的屏幕矩形
+    editor_rect: Option<egui::Rect>,
+    /// 右键菜单的屏幕矩形（本帧）
+    menu_rect: Option<egui::Rect>,
+    /// 是否叠加显示 PDF 自带的标注
+    show_pdf_annots: bool,
+    /// 标定时两点的第一点（等第二点）
+    calib_first: Option<(usize, Pt)>,
+    /// 标定弹窗
+    calib_dialog: Option<(usize, Pt, Pt, String)>,
+    /// 当前打开的 PDF 路径（写回用）
+    doc_path: Option<std::path::PathBuf>,
+    /// 标注自动保存状态
+    save_path: Option<std::path::PathBuf>,
+    save_dirty: Option<std::time::Instant>,
+    /// 上次保存时的结构哈希
+    saved_hash: u64,
+    /// 尺寸标注的第一点
+    dim_first: Option<(usize, Pt)>,
+    /// 吸附命中点（PDF 坐标），用于画反馈
+    snap_hint: Option<(usize, Pt)>,
+    /// 吸附开关
+    snap_enabled: bool,
+    /// 本帧修饰键（吸附/正交判断用）
+    last_modifiers: egui::Modifiers,
+    /// 「需要 PDFium」引导窗是否已被用户关掉
+    pdfium_help_dismissed: bool,
+    /// 视图旋转（0/90/180/270，顺时针）
+    rotation: u16,
+    /// 设置面板是否展开
+    show_settings: bool,
+    /// 建筑图库面板是否打开
+    show_symbols: bool,
+    /// 已从图库选中、等待在画布上落位的符号 id
+    pending_symbol: Option<String>,
+    /// 图库面板当前分类筛选
+    symbol_category: Option<kurisupdf::symbols::SymbolCategory>,
+    /// 深色主题
+    theme_dark: bool,
+    /// 是否已把窗口标题推给系统（只推一次）
+    title_sent: bool,
+    /// 是否已经接管窗口边框（只做一次）
+    frame_ready: bool,
+    /// 设置面板里的「图纸比例 1:N」
+    scale_ratio: f32,
+    /// 比例尺用哪种方式确定（设置面板里的两个选项）
+    scale_mode: ScaleMode,
+    /// 打开文档的时刻（KURISU_TIMING 用来量首页出图耗时）
+    opened_at: Option<std::time::Instant>,
+    /// 吸管：点击画布取色后填到这里（None = 不在取色）
+    pick_color: Option<PickTarget>,
+    /// 应用图标纹理（按像素尺寸分档缓存，取最接近的预渲染版本，任何 DPI 都不糊）
+    app_icon_tex: HashMap<u32, egui::TextureHandle>,
+    /// 空画布被点了一下：本帧结束后弹"打开文件"
+    open_requested: bool,
+    /// 「快捷键与全部功能」面板
+    show_shortcuts: bool,
+    /// 该面板的搜索关键字
+    shortcuts_filter: String,
+    /// 文档代次：切换文件/标签时 +1，用来丢弃旧的渲染结果
+    doc_gen: u64,
+    /// 打开的标签页
+    tabs: Vec<Tab>,
+    /// 当前标签页下标
+    active_tab: usize,
+    /// 标注内部剪贴板（复制/粘贴标注用）
+    annot_clip: Vec<(Shape, Style, usize)>,
+    /// 加密 PDF 的密码（当前文档）
+    password: Option<String>,
+    /// 内存工作副本（当前文档）
+    working: Option<WorkingDoc>,
+    /// 关标签时「有未保存改动」要确认的标签下标
+    pending_close: Option<usize>,
+    /// 关窗口时「有未保存改动」要确认
+    close_confirm: bool,
+    /// 已经确认过，下一帧直接退出
+    close_allowed: bool,
+    /// 加密 PDF 的密码输入框
+    pwd_dialog: Option<PwdDialog>,
+    /// 提取 / 拆分页面对话框
+    page_dialog: Option<PageDialog>,
+    /// 已应用的主题（避免每帧重设 visuals）
+    theme_applied: Option<bool>,
+    /// 界面缩放
+    ui_scale: f32,
+    /// 是否显示标注列表面板
+    show_annot_list: bool,
+    /// 是否显示帮助浮层
+    show_help: bool,
+    /// 本帧指针位置/按下状态（用于在帧末统一设置光标）
+    pointer_pos: Option<egui::Pos2>,
+    pointer_down: bool,
+    /// 手型工具的自定义光标
+    cursors: HandCursors,
+    /// 状态提示的显示时间（用于淡出）
+    status_time: Option<std::time::Instant>,
+    /// 属性窗「更多」是否展开
+    props_more: bool,
+    /// 属性窗上次停在图形的哪一侧（0上 1下 2右 3左），用于防抖动
+    props_slot: usize,
+    /// 文字选中工具的状态
+    textsel: textsel::TextSel,
+    /// 每页字符边界缓存（文字选中用）
+    chars_cache: HashMap<usize, std::sync::Arc<Vec<textsel::CharBox>>>,
+    status: String,
+}
+
+/// 鼠标拖拽的临时状态。
+pub(crate) struct DragState {
+    kind: DragKind,
+}
+
+#[derive(Clone)]
+pub(crate) enum DragKind {
+    /// 正在拖出一个新形状
+    Drawing,
+    /// 正在移动选中的标注（可能多个）
+    Moving { ids: Vec<u64>, last: Pt },
+    /// 正在框选
+    Band { page: usize, start: Pt, cur: Pt },
+    /// 正在拖拽某个控制点（顶点编辑）
+    Vertex { id: u64, idx: usize },
+    /// 正在拖拽线段/箭头的单弧线手柄
+    Arc { id: u64 },
+    /// 正在拖拽折线/多边形某条边的中点（调曲率）
+    EdgeBulge { id: u64, edge: usize },
+    /// 正在拖旋转手柄
+    Rotate {
+        id: u64,
+        base_ang: f32,
+        base_rot: f32,
+    },
+    /// 正在拖测量/面积文字（调它相对图形的位置）
+    LabelMove {
+        id: u64,
+        start_off: Pt,
+        start_pt: Pt,
+    },
+}
+
+impl PdfApp {
+    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        fonts::setup_chinese_fonts(&_cc.egui_ctx);
+
+        // 读取用户保存的默认标注样式
+        let mut annot = AnnotStore::new();
+        if let Some(path) = defaults_path() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let st = Style::from_conf(&text);
+                annot.default_style = st.clone();
+                annot.style = st;
+            }
+        }
+
+        let pdfium = match locate_pdfium() {
+            Some(path) => match Pdfium::bind_to_library(&path) {
+                Ok(bindings) => {
+                    let p = Pdfium::new(bindings);
+                    Some(Box::leak(Box::new(p)) as &'static Pdfium)
+                }
+                Err(e) => {
+                    eprintln!("PDFium 绑定失败 ({path:?}): {e}");
+                    None
+                }
+            },
+            None => {
+                eprintln!("未找到 pdfium.dll：请设置 PDFIUM_LIB_PATH 或将 DLL 放到可执行文件旁");
+                None
+            }
+        };
+
+        Self {
+            status: match pdfium {
+                Some(_) => "就绪：点击「打开」选择 PDF".to_owned(),
+                None => "PDFium 绑定失败，无法继续".to_owned(),
+            },
+            pdfium,
+            doc: None,
+            page_index: 0,
+            page_count: 0,
+            page_dims: Vec::new(),
+            dims_known: Vec::new(),
+            pdf_annots_scanned: std::collections::HashSet::new(),
+            scale: 1.0,
+            offset: egui::Vec2::ZERO,
+            scroll_y: 0.0,
+            renderer: render::Renderer::new(),
+            region_renderer: render::RegionRenderer::new(),
+            symbols: kurisupdf::symbols::SymbolLibrary::builtin(),
+            page_textures: HashMap::new(),
+            region_tex: HashMap::new(),
+            region_requested: HashMap::new(),
+            color_refill: None,
+            color_refill_cell: std::cell::Cell::new(None),
+            region_unavailable: false,
+            region_sent_at: None,
+            requested: HashMap::new(),
+            last_viewport: egui::Rect::NOTHING,
+            sidebar: sidebar::Sidebar::new(),
+            show_sidebar: true,
+            // 可用 KURISU_CONTINUOUS=1 强制以连续模式启动（调试用）
+            continuous_mode: std::env::var("KURISU_CONTINUOUS").map(|v| v == "1").unwrap_or(false),
+            search: search::SearchState::new(),
+            annot,
+            drag: None,
+            text_editor: None,
+            snap_frames: 0,
+            props_rect: None,
+            editor_rect: None,
+            menu_rect: None,
+            show_pdf_annots: true,
+            calib_first: None,
+            calib_dialog: None,
+            saved_hash: 0,
+            dim_first: None,
+            snap_hint: None,
+            snap_enabled: true,
+            last_modifiers: egui::Modifiers::default(),
+            pdfium_help_dismissed: false,
+            rotation: 0,
+            show_settings: false,
+            show_symbols: std::env::var("KURISU_SYMBOLS").is_ok(),
+            pending_symbol: None,
+            symbol_category: None,
+            theme_dark: false,
+            title_sent: false,
+            frame_ready: false,
+            scale_ratio: 100.0,
+            scale_mode: ScaleMode::Pick,
+            opened_at: None,
+            pick_color: None,
+            app_icon_tex: HashMap::new(),
+            open_requested: false,
+            show_shortcuts: false,
+            shortcuts_filter: String::new(),
+            doc_gen: 0,
+            tabs: Vec::new(),
+            active_tab: 0,
+            annot_clip: Vec::new(),
+            password: None,
+            working: None,
+            pending_close: None,
+            close_confirm: false,
+            close_allowed: false,
+            pwd_dialog: None,
+            page_dialog: None,
+            theme_applied: None,
+            ui_scale: 1.0,
+            show_annot_list: false,
+            show_help: false,
+            doc_path: None,
+            save_path: None,
+            save_dirty: None,
+            pointer_pos: None,
+            pointer_down: false,
+            cursors: HandCursors::load(),
+            status_time: None,
+            props_more: false,
+            props_slot: 0,
+            textsel: textsel::TextSel::default(),
+            chars_cache: HashMap::new(),
+            bench: std::env::var("KURISU_BENCH")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+                .then(|| BenchState {
+                    started: false,
+                    frames: 0,
+                    sum_ms: 0.0,
+                    max_ms: 0.0,
+                }),
+        }
+    }
+
+    /// 性能自测：塞入若干点线标注，并估算旧参数下每帧要画的虚线小段数量。
+    fn bench_seed(&mut self) {
+        // 云线线型的截图演示
+        if std::env::var("KURISU_CLOUD_DEMO")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            let mut st = self.annot.default_style.clone();
+            st.stroke = [220, 40, 40];
+            st.width = 1.5;
+            st.line_style = LineStyle::Cloud;
+            self.annot.add(
+                0,
+                Shape::Rect {
+                    a: Pt::new(340.0, 640.0),
+                    b: Pt::new(560.0, 740.0),
+                },
+                st.clone(),
+            );
+            self.annot.add(
+                0,
+                Shape::Polygon {
+                    points: vec![
+                        Pt::new(600.0, 620.0),
+                        Pt::new(730.0, 640.0),
+                        Pt::new(700.0, 740.0),
+                    ],
+                    bulges: vec![0.0; 3],
+                },
+                st,
+            );
+        }
+        if std::env::var("KURISU_SHOW_SHORTCUTS")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            self.show_shortcuts = true;
+        }
+        if std::env::var("KURISU_SCALE_PICK")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            self.apply_scale_ratio(100.0);
+            self.show_settings = true;
+        }
+        if std::env::var("KURISU_CLOSE_CONFIRM")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            self.close_confirm = true;
+        }
+        if let Ok(f) = std::env::var("KURISU_SHORTCUTS_FILTER") {
+            self.show_shortcuts = true;
+            self.shortcuts_filter = f;
+        }
+        // 制图标准的截图演示（放在 NO_SEED 之前，单独核对用）
+        // 截图核对制图标准：一条水平尺寸 + 一条垂直尺寸 + 一个面积
+        if std::env::var("KURISU_STD_DEMO")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            let mut st = self.annot.default_style.clone();
+            st.width = 0.8;
+            st.stroke = [0, 0, 0];
+            let d1 = self.annot.add(
+                0,
+                Shape::Dimension {
+                    a: Pt::new(380.0, 560.0),
+                    b: Pt::new(690.0, 560.0),
+                    gap: 46.0,
+                },
+                st.clone(),
+            );
+            self.annot.add(
+                0,
+                Shape::Dimension {
+                    a: Pt::new(720.0, 470.0),
+                    b: Pt::new(720.0, 700.0),
+                    gap: 46.0,
+                },
+                st,
+            );
+            let mut ast = self.annot.default_style.clone();
+            ast.stroke = [0, 90, 200];
+            self.annot.add(
+                0,
+                Shape::MeasureArea {
+                    points: vec![
+                        Pt::new(430.0, 620.0),
+                        Pt::new(600.0, 620.0),
+                        Pt::new(560.0, 720.0),
+                        Pt::new(430.0, 700.0),
+                    ],
+                    bulges: vec![0.0; 4],
+                },
+                ast,
+            );
+            self.annot.selected = Some(d1);
+        }
+
+        if let Ok(t) = std::env::var("KURISU_BENCH_TOOL") {
+            self.annot.tool = match t.as_str() {
+                "hand" => Tool::Hand,
+                "text" => Tool::TextSelect,
+                _ => Tool::Select,
+            };
+        }
+        // 只看页面本身（不塞示例标注）时用 KURISU_NO_SEED=1
+        if std::env::var("KURISU_NO_SEED").map(|v| v == "1").unwrap_or(false) {
+            return;
+        }
+        if let Ok(r) = std::env::var("KURISU_BENCH_ROTATE") {
+            self.rotation = r.parse::<u16>().unwrap_or(0) % 360;
+        }
+        // 截图时指定主题：浅栗（默认）/ 深栗
+        if std::env::var("KURISU_BENCH_DARK")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            self.theme_dark = true;
+        }
+        if std::env::var("KURISU_BENCH_LIGHT")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            self.theme_dark = false;
+        }
+        if std::env::var("KURISU_SHOW_SETTINGS")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            self.show_settings = true;
+        }
+        // 截图用：直接把某个对话框打开
+        match std::env::var("KURISU_BENCH_DIALOG").as_deref() {
+            Ok("extract") => {
+                self.page_dialog = Some(PageDialog {
+                    mode: PageDialogMode::Extract,
+                    range: "1-2".into(),
+                    per_file: 1,
+                    error: None,
+                });
+            }
+            Ok("split") => {
+                self.page_dialog = Some(PageDialog {
+                    mode: PageDialogMode::Split,
+                    range: String::new(),
+                    per_file: 2,
+                    error: None,
+                });
+            }
+            Ok("pwd") => {
+                self.pwd_dialog = Some(PwdDialog {
+                    mode: PwdMode::Unlock,
+                    path: std::path::PathBuf::from(r"C:\图纸\加密图纸.pdf"),
+                    text: String::new(),
+                    message: "这个 PDF 有密码".to_string(),
+                });
+            }
+            _ => {}
+        }
+        if std::env::var("KURISU_BENCH_LIST")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            self.show_annot_list = true;
+        }
+        let n: usize = std::env::var("KURISU_BENCH_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        let mut style = Style::default();
+        style.line_style = LineStyle::Dotted;
+        style.width = 1.0;
+        style.screen_fixed = false;
+        style.fill = None;
+
+        // 旧实现：间隔 = off * max(w,1) * scale.min... 实际会缩到 0.4px 以下
+        let old_w = 0.5f32;
+        let old_period = (0.8 * old_w.max(1.0) + 2.0 * old_w.max(1.0) * 0.2).max(1e-3);
+        let mut legacy_segments = 0usize;
+
+        for i in 0..n {
+            let cx = 150.0 + (i % 4) as f32 * 120.0;
+            let cy = 150.0 + (i / 4) as f32 * 120.0;
+            let mut pts: Vec<Pt> = Vec::new();
+            let mut perimeter = 0.0f32;
+            for k in 0..40 {
+                let a = k as f32 / 40.0 * std::f32::consts::TAU;
+                let p = Pt::new(cx + 70.0 * a.cos(), cy + 55.0 * a.sin());
+                if let Some(last) = pts.last() {
+                    perimeter += last.dist(&p);
+                }
+                pts.push(p);
+            }
+            perimeter += pts.last().unwrap().dist(&pts[0]);
+            legacy_segments += (perimeter / old_period) as usize;
+            self.annot.add(0, Shape::polygon(pts), style.clone());
+        }
+        // 顺带覆盖其它形状的绘制路径（云线 / 标签 / 文字 / 正片叠底填充）
+        let mut cloud_style = style.clone();
+        cloud_style.line_style = LineStyle::Solid;
+        cloud_style.width = 1.5;
+        // 标签：箭头端点 + 引脚在下方，方便目视验证
+        cloud_style.label_anchor = AnchorStyle::Arrow;
+        cloud_style.label_pin = PinPos::Bottom;
+        cloud_style.line_style = LineStyle::Cloud;
+        self.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(380.0, 600.0),
+                b: Pt::new(500.0, 700.0),
+            },
+            cloud_style.clone(),
+        );
+        let label_id = self.annot.add(
+            0,
+            Shape::Label {
+                pos: Pt::new(310.0, 660.0),
+                anchor: Pt::new(470.0, 560.0),
+                text: "标签引线".to_string(),
+            },
+            cloud_style.clone(),
+        );
+        let mut text_style = cloud_style.clone();
+        text_style.text_bold = true;
+        text_style.text_italic = true;
+        text_style.font_size = 16.0;
+        self.annot.add(
+            0,
+            Shape::Text {
+                pos: Pt::new(320.0, 736.0),
+                text: "文字内容".to_string(),
+            },
+            text_style,
+        );
+        let mut mul_style = cloud_style.clone();
+        mul_style.fill = Some([220, 80, 40]);
+        mul_style.fill_alpha = 160;
+        mul_style.fill_blend = BlendMode::Multiply;
+        let rect_id = self.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(330.0, 560.0),
+                b: Pt::new(470.0, 620.0),
+            },
+            mul_style.clone(),
+        );
+        if std::env::var("KURISU_BENCH_EDIT").map(|v| v == "1").unwrap_or(false) {
+            if let Some(text) = self.annot.get(label_id).and_then(|a| a.shape.text().cloned()) {
+                self.text_editor = Some(TextEditor { id: label_id, text });
+            }
+        }
+        // 普通填充（半透明）对照
+        let mut norm_style = cloud_style.clone();
+        norm_style.fill = Some([40, 120, 220]);
+        norm_style.fill_alpha = 80;
+        norm_style.fill_blend = BlendMode::Normal;
+        self.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(330.0, 660.0),
+                b: Pt::new(470.0, 720.0),
+            },
+            norm_style,
+        );
+
+        // 测量示例：长度 / 面积 / 尺寸标注（阶段 4 的目视核对）
+        let mut measure_style = cloud_style.clone();
+        measure_style.line_style = LineStyle::Solid;
+        measure_style.decimals = 1;
+        self.annot.scale.mm_per_pt = 0.5; // 1pt = 0.5mm，数值好看一点
+        self.annot.scale.desc = "示例：1pt = 0.5mm".to_string();
+        self.annot.add(
+            0,
+            Shape::MeasureLen {
+                points: vec![
+                    Pt::new(300.0, 700.0),
+                    Pt::new(420.0, 700.0),
+                    Pt::new(420.0, 660.0),
+                ],
+            },
+            measure_style.clone(),
+        );
+        self.annot.add(
+            0,
+            Shape::MeasureArea {
+                points: vec![
+                    Pt::new(300.0, 620.0),
+                    Pt::new(400.0, 620.0),
+                    Pt::new(400.0, 560.0),
+                    Pt::new(300.0, 560.0),
+                ],
+                bulges: vec![0.0; 4],
+            },
+            measure_style.clone(),
+        );
+        self.annot.add(
+            0,
+            Shape::Dimension {
+                a: Pt::new(300.0, 520.0),
+                b: Pt::new(430.0, 520.0),
+                gap: 26.0,
+            },
+            measure_style,
+        );
+
+        // 截图核对旋转：把示例矩形转到 30°，并选中它（能看到旋转手柄）
+        match std::env::var("KURISU_ROT_DEMO").as_deref() {
+            Ok("1") => {
+                if let Some(a) = self.annot.get_mut(rect_id) {
+                    a.rot = 30.0f32.to_radians();
+                }
+                self.annot.selected = Some(rect_id);
+            }
+            // 选中一个标签，核对属性面板高度够不够装下文字样式那几行
+            Ok("label") => {
+                if let Some(a) = self
+                    .annot
+                    .items
+                    .iter()
+                    .find(|a| matches!(a.shape, Shape::Label { .. }))
+                {
+                    self.annot.selected = Some(a.id);
+                }
+            }
+            _ => {}
+        }
+        // 快照时可以顺便把属性悬浮窗也打开
+        if std::env::var("KURISU_BENCH_SELECT").map(|v| v == "1").unwrap_or(false) {
+            self.annot.selected = Some(rect_id);
+            self.annot.style = mul_style;
+            // 顺便演示「选字」高亮
+            let chars = self.page_chars(0);
+            if chars.len() > 300 {
+                self.textsel.page = 0;
+                self.textsel.anchor = Some(200);
+                self.textsel.focus = Some(280);
+                // 顺带把「复制成功」提示也展示出来，方便截图核对
+                self.toast("已复制 81 个字");
+            }
+        }
+
+        eprintln!(
+            "BENCH: 默认样式 stroke={:?} width={} line={:?}",
+            self.annot.default_style.stroke,
+            self.annot.default_style.width,
+            self.annot.default_style.line_style
+        );
+        eprintln!(
+            "BENCH: 注入 {n} 个点线标注 + 云线/标签/文字/正片叠底矩形；旧参数每帧约 {legacy_segments} 个虚线小段，新参数上限 {}",
+            n * 600
+        );
+    }
+
+    /// 标签页标题：优先文件名，没名字就用「新标签」。
+    fn tab_title(path: &std::path::Path) -> String {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "未命名".to_string())
+    }
+
+    /// 把当前活动的文档状态收进标签里（若它正"活着"）。
+    fn park_active_tab(&mut self) {
+        if self.tabs.is_empty() || self.active_tab >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[self.active_tab].state.is_some() {
+            return;
+        }
+        let s = self.take_doc_state();
+        self.tabs[self.active_tab].state = Some(s);
+    }
+
+    /// 把 `self` 里的文档字段整体取出。
+    fn take_doc_state(&mut self) -> DocState {
+        DocState {
+            doc: self.doc.take(),
+            doc_path: self.doc_path.take(),
+            page_index: self.page_index,
+            page_count: self.page_count,
+            page_dims: std::mem::take(&mut self.page_dims),
+            dims_known: std::mem::take(&mut self.dims_known),
+            pdf_annots_scanned: std::mem::take(&mut self.pdf_annots_scanned),
+            scale: self.scale,
+            offset: self.offset,
+            scroll_y: self.scroll_y,
+            page_textures: std::mem::take(&mut self.page_textures),
+            requested: std::mem::take(&mut self.requested),
+            sidebar: std::mem::replace(&mut self.sidebar, sidebar::Sidebar::new()),
+            continuous_mode: self.continuous_mode,
+            search: std::mem::replace(&mut self.search, search::SearchState::new()),
+            annot: std::mem::replace(&mut self.annot, AnnotStore::new()),
+            text_editor: self.text_editor.take(),
+            calib_first: self.calib_first.take(),
+            calib_dialog: self.calib_dialog.take(),
+            save_path: self.save_path.take(),
+            save_dirty: self.save_dirty.take(),
+            saved_hash: self.saved_hash,
+            dim_first: self.dim_first.take(),
+            snap_hint: self.snap_hint.take(),
+            rotation: self.rotation,
+            textsel: std::mem::take(&mut self.textsel),
+            chars_cache: std::mem::take(&mut self.chars_cache),
+            drag: self.drag.take(),
+            password: self.password.take(),
+            working: self.working.take(),
+        }
+    }
+
+    /// 把一份文档状态装回 `self`。
+    fn put_doc_state(&mut self, d: DocState) {
+        self.doc = d.doc;
+        self.doc_path = d.doc_path;
+        self.page_index = d.page_index;
+        self.page_count = d.page_count;
+        self.page_dims = d.page_dims;
+        self.dims_known = d.dims_known;
+        self.pdf_annots_scanned = d.pdf_annots_scanned;
+        self.scale = d.scale;
+        self.offset = d.offset;
+        self.scroll_y = d.scroll_y;
+        self.page_textures = d.page_textures;
+        self.requested = d.requested;
+        self.sidebar = d.sidebar;
+        self.continuous_mode = d.continuous_mode;
+        self.search = d.search;
+        self.annot = d.annot;
+        self.text_editor = d.text_editor;
+        self.calib_first = d.calib_first;
+        self.calib_dialog = d.calib_dialog;
+        self.save_path = d.save_path;
+        self.save_dirty = d.save_dirty;
+        self.saved_hash = d.saved_hash;
+        self.dim_first = d.dim_first;
+        self.snap_hint = d.snap_hint;
+        self.rotation = d.rotation;
+        self.textsel = d.textsel;
+        self.chars_cache = d.chars_cache;
+        self.drag = d.drag;
+        self.password = d.password;
+        self.working = d.working;
+        // 换了文档：旧的在途请求作废，浮动窗位置也重算
+        self.doc_gen = self.doc_gen.wrapping_add(1);
+        self.props_rect = None;
+        self.editor_rect = None;
+        self.menu_rect = None;
+        if let Some(doc) = &self.doc {
+            self.renderer.set_doc(doc.clone());
+        let src = self.region_src();
+        self.renderer.set_src(src.clone());
+        self.region_renderer.set_src(src);
+        }
+    }
+
+    /// 清空文档相关的字段（不碰标签列表）。
+    fn reset_doc_state(&mut self) {
+        let empty = DocState {
+            doc: None,
+            doc_path: None,
+            page_index: 0,
+            page_count: 0,
+            page_dims: Vec::new(),
+            dims_known: Vec::new(),
+            pdf_annots_scanned: std::collections::HashSet::new(),
+            scale: 1.0,
+            offset: egui::Vec2::ZERO,
+            scroll_y: 0.0,
+            page_textures: HashMap::new(),
+            requested: HashMap::new(),
+            sidebar: sidebar::Sidebar::new(),
+            continuous_mode: false,
+            search: search::SearchState::new(),
+            annot: AnnotStore::new(),
+            text_editor: None,
+            calib_first: None,
+            calib_dialog: None,
+            save_path: None,
+            save_dirty: None,
+            saved_hash: 0,
+            dim_first: None,
+            snap_hint: None,
+            rotation: 0,
+            textsel: textsel::TextSel::default(),
+            chars_cache: HashMap::new(),
+            drag: None,
+            password: None,
+            working: None,
+        };
+        self.put_doc_state(empty);
+    }
+
+    /// 启动时用命令行参数打开（第一个标签页）。
+    fn open_initial(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        self.tabs.push(Tab {
+            title: Self::tab_title(path),
+            path: Some(path.to_path_buf()),
+            state: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.open_pdf(path, ctx);
+    }
+
+    /// 在新标签页里打开 PDF（同一个文件已打开则直接切过去）。
+    fn open_in_tab(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref() == Some(path))
+        {
+            self.switch_tab(i);
+            return;
+        }
+        self.park_active_tab();
+        self.reset_doc_state();
+        self.tabs.push(Tab {
+            title: Self::tab_title(path),
+            path: Some(path.to_path_buf()),
+            state: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.open_pdf(path, ctx);
+    }
+
+    /// 切到第 i 个标签页。
+    fn switch_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() || i == self.active_tab && self.tabs[i].state.is_none() {
+            return;
+        }
+        self.park_active_tab();
+        self.active_tab = i;
+        match self.tabs[i].state.take() {
+            Some(d) => self.put_doc_state(d),
+            None => self.reset_doc_state(),
+        }
+        self.request_render();
+    }
+
+    /// 这个标签有没有未保存的 PDF 改动。
+    fn tab_dirty(&self, i: usize) -> bool {
+        if i == self.active_tab {
+            self.working.as_ref().map(|w| w.dirty).unwrap_or(false)
+        } else {
+            self.tabs
+                .get(i)
+                .and_then(|t| t.state.as_ref())
+                .and_then(|s| s.working.as_ref())
+                .map(|w| w.dirty)
+                .unwrap_or(false)
+        }
+    }
+
+    /// 关闭标签：有未保存改动就先问一句。
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tab_dirty(i) {
+            self.pending_close = Some(i);
+            return;
+        }
+        self.close_tab_now(i);
+    }
+
+    /// 真正关掉标签（顺手删掉它的临时镜像）。
+    fn close_tab_now(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if i == self.active_tab {
+            if let Some(w) = self.working.take() {
+                let _ = std::fs::remove_file(&w.temp);
+                self.working = Some(WorkingDoc { dirty: false, ..w });
+                self.working = None;
+            }
+        } else if let Some(t) = self.tabs.get_mut(i) {
+            if let Some(st) = t.state.as_mut() {
+                if let Some(w) = st.working.take() {
+                    let _ = std::fs::remove_file(&w.temp);
+                }
+            }
+        }
+        let was_active = i == self.active_tab;
+        if was_active {
+            self.save_project_now();
+        }
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+            self.reset_doc_state();
+            return;
+        }
+        if was_active {
+            let next = i.min(self.tabs.len() - 1);
+            self.active_tab = next;
+            match self.tabs[next].state.take() {
+                Some(d) => self.put_doc_state(d),
+                None => self.reset_doc_state(),
+            }
+            self.request_render();
+        } else if i < self.active_tab {
+            self.active_tab -= 1;
+        }
+    }
+
+    fn open_pdf(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        // KURISU_TIMING=1 时打印各阶段耗时（排查"打开慢"用）
+        let timing = std::env::var("KURISU_TIMING").is_ok();
+        let mut mark = std::time::Instant::now();
+        let phase = |name: &str, mark: &mut std::time::Instant| {
+            if timing {
+                eprintln!("TIMING {name}: {}ms", mark.elapsed().as_millis());
+                *mark = std::time::Instant::now();
+            }
+        };
+        self.chars_cache.clear();
+        self.textsel.clear();
+        self.calib_first = None;
+        self.calib_dialog = None;
+        self.doc_path = Some(path.to_path_buf());
+        self.save_path = None;
+        self.save_dirty = None;
+        // 项目文件（标注 + 比例尺）：与 PDF 同目录的 <同名>.kurisu.json
+        // 也认旧的 <同名>.scrib.json，老用户的标注不会丢
+        if let Some(dir) = path.parent() {
+            if let Some(stem) = path.file_stem() {
+                let proj = dir.join(format!("{}.kurisu.json", stem.to_string_lossy()));
+                let legacy = dir.join(format!("{}.scrib.json", stem.to_string_lossy()));
+                let proj = if proj.exists() {
+                    proj
+                } else if legacy.exists() {
+                    legacy
+                } else {
+                    proj
+                };
+                match AnnotStore::load_project(&proj) {
+                    Ok(store) => {
+                        let n = store.items.len();
+                        if n > 0 || store.scale != annotations::ScaleCal::default() {
+                            self.annot = store;
+                            if n > 0 {
+                                self.status = format!("已恢复项目文件：{}（{} 个标注）", path.display(), n);
+                            }
+                        } else {
+                            self.annot.scale = annotations::ScaleCal::default();
+                        }
+                        self.save_path = Some(proj);
+                    }
+                    Err(e) => {
+                        // 没有项目文件是常态，不必吵
+                        if !e.contains("os error 2") && !e.contains("找不到") {
+                            eprintln!("加载项目文件失败 {proj:?}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        phase("侧车+比例尺", &mut mark);
+        // 比例尺来源决定设置面板里选中哪一种方式
+        self.scale_mode = scale_mode_from_desc(&self.annot.scale.desc);
+        // 面板里显示的 1:N 要跟真实比例尺一致（侧车/标定过的文件也要对上）
+        self.scale_ratio = (self.annot.scale.mm_per_pt / (25.4 / 72.0)).max(0.01);
+        // 刚打开时的标注就是"已保存状态"：已存在的侧车内容 / PDF 自带标注都不该算未保存
+        self.saved_hash = self.annot.user_hash();
+        self.save_dirty = None;
+        let Some(pdfium) = self.pdfium else {
+            self.status = "PDFium 未绑定，无法打开文档".to_owned();
+            return;
+        };
+
+        // 加密 PDF 用记着的密码开；没密码就弹输入框。
+        // 只扫文件尾部：以前这里是 lopdf 整份解析，A0 图纸要几百毫秒
+        let encrypted = kurisupdf::pdfedit::looks_encrypted(path);
+        phase("加密检查", &mut mark);
+        let pwd = self.password.clone();
+        let open_guard = pdfguard::lock();
+        match pdfium.load_pdf_from_file(path, pwd.as_deref()) {
+            Ok(doc) => {
+                phase("pdfium 打开", &mut mark);
+                // 内存工作副本延迟创建：打开时解析整份 PDF 要几百毫秒，
+                // 而大多数时候用户只是看，不会改页面
+                self.working = None;
+                self.page_count = doc.pages().len() as usize;
+
+                // 页面尺寸：**只问第一页**，其余先按第一页填。
+                // 图纸集几乎所有页同尺寸；真翻过去时再取准确的（ensure_page_dims）。
+                // 全量取一遍会让 pdfium 逐页解析内容流，大图纸要好几百毫秒。
+                self.page_dims.clear();
+                let first = match doc.pages().get(0) {
+                    Ok(p) => (p.width().value, p.height().value),
+                    Err(_) => (595.0, 842.0),
+                };
+                self.page_dims.resize(self.page_count, first);
+                self.dims_known.clear();
+                self.dims_known.resize(self.page_count, false);
+                if self.page_count > 0 {
+                    self.dims_known[0] = true;
+                }
+                drop(open_guard);
+
+                phase("页面尺寸", &mut mark);
+                self.page_index = 0;
+                self.offset = egui::Vec2::ZERO;
+                self.scroll_y = 0.0;
+                self.page_textures.clear();
+        self.region_tex.clear();
+        self.region_requested.clear();
+        // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会
+        self.region_unavailable = false;
+        self.region_sent_at = None;
+                self.requested.clear();
+
+                let doc = Arc::new(doc);
+                self.renderer.set_doc(doc.clone());
+                let src = self.region_src();
+                self.renderer.set_src(src.clone());
+                self.region_renderer.set_src(src);
+                self.sidebar.set_document(&doc, ctx);
+                phase("侧栏(书签/缩略图初始化)", &mut mark);
+                self.search.reset();
+                // PDF 自带的标注**只读当前页**：逐页读会触发 pdfium 解析每页的
+                // 内容流，20 页的图纸就是 600ms 起步（大图纸打开慢的主因）。
+                // 其余页在真正显示时再补读（见 collect_render）。
+                self.annot.items.clear();
+                self.annot.load_page_from_pdf(&doc, 0);
+                self.pdf_annots_scanned.clear();
+                self.pdf_annots_scanned.insert(0);
+                phase("读 PDF 自带标注(首页)", &mut mark);
+                self.annot.selected = None;
+                self.annot.draft = None;
+                self.drag = None;
+                self.doc = Some(doc);
+                self.opened_at = Some(std::time::Instant::now());
+                self.toast(format!("已打开 {}", path.display()));
+                self.request_render();
+            }
+            Err(e) => {
+                if encrypted {
+                    self.pwd_dialog = Some(PwdDialog {
+                        path: path.to_path_buf(),
+                        text: String::new(),
+                        mode: PwdMode::Unlock,
+                        message: if pwd.is_some() {
+                            "密码不对，再试一次".to_string()
+                        } else {
+                            "这个 PDF 有密码".to_string()
+                        },
+                    });
+                    self.status = format!("需要密码：{}", path.display());
+                } else {
+                    self.status = format!("打开失败: {e}");
+                }
+            }
+        }
+    }
+
+    /// 取某页的**准确**尺寸（懒加载：打开时只问过第一页，其余按第一页估）。
+    ///
+    /// 全量问一遍会让 pdfium 逐页解析内容流——20 页的密集图纸要 600ms 以上，
+    /// 这正是"打开图纸有点慢"的主因。
+    fn ensure_page_dims(&mut self, page: usize) {
+        if page >= self.page_count || self.dims_known.get(page).copied().unwrap_or(false) {
+            return;
+        }
+        let Some(doc) = self.doc.clone() else { return };
+        // 主线程**不能**等渲染线程放锁（会卡住界面），拿不到就下一帧再说
+        let Some(_guard) = pdfguard::try_lock() else { return };
+        if let Ok(p) = doc.pages().get(page as i32) {
+            if page < self.page_dims.len() {
+                self.page_dims[page] = (p.width().value, p.height().value);
+            }
+        }
+        if page < self.dims_known.len() {
+            self.dims_known[page] = true;
+        }
+    }
+
+    /// 懒加载某页的 PDF 自带标注（真正显示这一页时做一次）。
+    fn scan_pdf_annots(&mut self, page: usize) {
+        if page >= self.page_count || self.pdf_annots_scanned.contains(&page) {
+            return;
+        }
+        let Some(doc) = self.doc.clone() else { return };
+        if self.annot.load_page_from_pdf(&doc, page) {
+            self.pdf_annots_scanned.insert(page);
+        }
+    }
+
+    /// 首次显示某页时要渲染的宽度。
+    ///
+    /// 常见情况（按窗口宽度看整页）直接按需要的宽度画到位，不先给一张缩小的
+    /// 模糊图——以前固定先渲 900px，窄窗口上就是一糊一闪。
+    /// 只有放大到远超窗口（`need` 比窗口宽 15% 以上）时才先给一张屏幕宽的图顶上，
+    /// 否则首帧要等太久。
+    fn first_render_width(&self, need: i32) -> i32 {
+        // 还没跑过一帧（刚 open，视口尺寸未知）：直接按需要的宽度画，
+        // 猜错宽度会先出一张糊图、再多跑一次渲染
+        if self.last_viewport.width() < 64.0 {
+            return need;
+        }
+        let viewport_px = (self.last_viewport.width().max(320.0)) as i32;
+        if need <= (viewport_px as f32 * 1.15) as i32 {
+            need
+        } else {
+            need.min(viewport_px.max(FAST_PREVIEW_W))
+        }
+    }
+
+    /// 某页**渲染纹理**的像素宽度（未旋转；渲染请求与纹理校验都用它）。
+    fn page_width_px(&self, page: usize) -> i32 {
+        let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
+        let want = w_pts * self.scale;
+        // 两条上限：绝对宽度、以及"总像素"（宽 × 高，按页面长宽比推算）。
+        // 超过就按上限渲、显示时拉伸：有点软，但不会申请几百 MB 或卡几秒。
+        let aspect = if w_pts > 0.0 { h_pts / w_pts } else { 1.0 };
+        let by_pixels = if aspect > 0.0 {
+            (max_render_pixels() / aspect).sqrt()
+        } else {
+            MAX_RENDER_W as f32
+        };
+        want.min(MAX_RENDER_W as f32)
+            .min(by_pixels)
+            .max(1.0)
+            .round() as i32
+    }
+
+    /// 旋转后的页面尺寸（PDF 点）。90/270 时宽高互换，布局算法不用改。
+    fn view_dims(&self, page: usize) -> (f32, f32) {
+        let (w, h) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
+        if self.rotation % 180 == 90 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// 旋转后在当前缩放下占的像素尺寸。
+    fn view_size_px(&self, page: usize) -> egui::Vec2 {
+        let (w, h) = self.view_dims(page);
+        egui::vec2(w * self.scale, h * self.scale)
+    }
+
+    /// 某页在屏幕上占的矩形（与绘制页面时用的完全一致）。
+    fn page_screen_rect(&self, page: usize, avail: egui::Rect) -> Option<egui::Rect> {
+        if page >= self.page_dims.len() {
+            return None;
+        }
+        let size = self.view_size_px(page);
+        let (w, h) = (size.x, size.y);
+        let origin = if self.continuous_mode {
+            let tops = self.page_tops();
+            let top = *tops.get(page)?;
+            egui::pos2(
+                avail.center().x - w * 0.5 + self.offset.x,
+                avail.top() - self.scroll_y + top,
+            )
+        } else {
+            if page != self.page_index {
+                return None;
+            }
+            avail.min + self.offset
+        };
+        Some(egui::Rect::from_min_size(origin, egui::vec2(w, h)))
+    }
+
+    /// 某页**渲染纹理**的像素高度（未旋转）。
+    fn page_height_px(&self, page: usize) -> f32 {
+        let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
+        if w_pts <= 0.0 {
+            return h_pts * self.scale;
+        }
+        // **从 page_width_px 推**：两者共用同一套上限，长宽比永远和页面一致
+        self.page_width_px(page) as f32 * h_pts / w_pts
+    }
+
+    /// 连续模式下每页顶部相对文档顶部的 y 偏移（像素）。
+    fn page_tops(&self) -> Vec<f32> {
+        // 布局用"旋转后"的页面尺寸，这样 90° 旋转时页面高度自动变成原宽度
+        let dims: Vec<(f32, f32)> = (0..self.page_dims.len())
+            .map(|p| self.view_dims(p))
+            .collect();
+        layout::page_tops(&dims, self.scale, PAGE_GAP)
+    }
+
+    /// 连续模式文档总高度（像素）。
+    fn doc_height(&self) -> f32 {
+        layout::doc_height(&self.page_dims, self.scale, PAGE_GAP)
+    }
+
+    fn set_scale(&mut self, scale: f32) {
+        let new = scale.clamp(0.05, 32.0);
+        if (new - self.scale).abs() < f32::EPSILON {
+            return;
+        }
+        self.scale = new;
+        // 旧纹理**不丢**：新图还没出来之前，先把旧的拉伸顶上，
+        // 比"清空 → 一片白 → 等新图"好得多（以前这里会闪白屏）
+        self.requested.clear();
+        self.request_render();
+    }
+
+    fn goto_page(&mut self, index: usize) {
+        let index = index.min(self.page_count.saturating_sub(1));
+        self.ensure_page_dims(index);
+        self.page_index = index;
+        self.offset = egui::Vec2::ZERO;
+        if self.continuous_mode {
+            // 滚动到该页顶部
+            let tops = self.page_tops();
+            self.scroll_y = tops.get(index).copied().unwrap_or(0.0);
+        } else {
+            self.request_render();
+        }
+    }
+
+    fn fit_width(&mut self, avail_width: f32) {
+        let page = self.page_index.min(self.page_dims.len().saturating_sub(1));
+        // 注意用"旋转后"的宽度，否则转 90° 后适应宽度会算错
+        let w_pts = self.view_dims(page).0;
+        if w_pts > 0.0 {
+            self.set_scale(avail_width / w_pts);
+        }
+    }
+
+    /// 整页塞进视口。
+    fn fit_page(&mut self, avail_width: f32, avail_height: f32) {
+        let page = self.page_index.min(self.page_dims.len().saturating_sub(1));
+        let (w_pts, h_pts) = self.view_dims(page);
+        if w_pts <= 0.0 || h_pts <= 0.0 {
+            return;
+        }
+        let s = (avail_width / w_pts).min(avail_height / h_pts);
+        self.set_scale(s.max(0.05));
+    }
+
+    /// 页面高度塞进视口。
+    fn fit_height(&mut self, avail_height: f32) {
+        let page = self.page_index.min(self.page_dims.len().saturating_sub(1));
+        let h_pts = self.view_dims(page).1;
+        if h_pts > 0.0 {
+            self.set_scale(avail_height / h_pts);
+        }
+    }
+
+    /// 顺时针旋转 90°，并把滚动位置夹回范围内。
+    fn rotate_view(&mut self) {
+        // 0 → 90 → 180 → 270 → 0（u8 上不能用 % 360）
+        self.rotation = match self.rotation {
+            0 => 90,
+            90 => 180,
+            180 => 270,
+            _ => 0,
+        };
+        self.request_render();
+        if self.continuous_mode {
+            let h = self.last_viewport.height();
+            self.clamp_scroll(h);
+        }
+        self.toast(format!("视图旋转 {}°", self.rotation));
+    }
+
+    fn zoom_at(&mut self, factor: f32, anchor: Option<egui::Pos2>, panel_min: egui::Pos2) {
+        let old = self.scale;
+        let new = (old * factor).clamp(0.05, 32.0);
+        if (new - old).abs() < f32::EPSILON {
+            return;
+        }
+
+        if self.continuous_mode {
+            // 保持鼠标下方的文档位置不动
+            if let Some(pos) = anchor {
+                let doc_y = self.scroll_y + (pos.y - panel_min.y);
+                self.scroll_y = doc_y * (new / old) - (pos.y - panel_min.y);
+            }
+        } else if let Some(pos) = anchor {
+            let rel = pos - panel_min.to_vec2();
+            let page_pt = (rel - self.offset) / old;
+            self.offset = rel - page_pt * new;
+        }
+
+        self.scale = new;
+        // **不清纹理**：旧位图先拉伸顶着，区域图等新的到了再换。
+        // （以前每滚一格都清空，结果"缩放到 900% 之后很久都没有清晰结果"）
+        self.requested.clear();
+        self.request_render();
+    }
+
+    /// 按当前模式发起渲染请求。
+    fn request_render(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        if self.continuous_mode {
+            self.request_continuous();
+        } else {
+            self.request_single();
+        }
+    }
+
+    /// 单页模式：只渲染当前页。
+    /// 区域渲染需要的信息（dll 路径 + PDF 路径 + 密码）。
+    fn region_src(&self) -> Option<render::RegionSrc> {
+        Some(render::RegionSrc {
+            dll: locate_pdfium()?,
+            pdf: self.doc_path.clone()?,
+            password: self.password.clone(),
+        })
+    }
+
+    /// 是否"整页渲染已经被像素上限压过"（= 深度放大，整页图必然是糊的）
+    fn deep_zoom(&self, page: usize) -> bool {
+        // 排障开关：KURISU_NO_REGION=1 时完全不走区域渲染（怀疑它有问题时用）
+        if self.region_unavailable || std::env::var("KURISU_NO_REGION").is_ok() {
+            // 区域渲染用不了（打不开/一直没结果）：当作普通放大，让整页图顶到上限
+            return false;
+        }
+        let Some((w_pts, _)) = self.page_dims.get(page).copied() else {
+            return false;
+        };
+        w_pts * self.scale > self.page_width_px(page) as f32 * 1.02
+    }
+
+    /// 视口里能看到的页面区域（点，左上原点、未旋转页面坐标），外加一圈余量。
+    ///
+    /// 只要整页渲染被像素上限压过（深度放大），就靠这块区域图来保证清晰。
+    fn visible_page_region(&self, page: usize, avail: egui::Rect) -> Option<(Region, i32)> {
+        let (w_pts, h_pts) = self.page_dims.get(page).copied()?;
+        if w_pts <= 0.0 || h_pts <= 0.0 {
+            return None;
+        }
+        let view = self.page_screen_rect(page, avail)?;
+        if !view.is_positive() || !avail.is_positive() {
+            return None;
+        }
+        let mut vis = view.intersect(avail);
+        if !vis.is_positive() {
+            return None;
+        }
+        // 留 8% 余量：小幅平移不用重新渲
+        let grow = egui::vec2(vis.width() * 0.08, vis.height() * 0.08);
+        vis = vis.expand2(grow).intersect(view);
+
+        // 屏幕矩形 -> 未旋转页面坐标（0..1）-> 点
+        let mut lo = egui::pos2(f32::MAX, f32::MAX);
+        let mut hi = egui::pos2(f32::MIN, f32::MIN);
+        for c in [
+            vis.left_top(),
+            vis.right_top(),
+            vis.right_bottom(),
+            vis.left_bottom(),
+        ] {
+            let local = unrot_in_page(view.size(), self.rotation, (c - view.min).to_pos2());
+            let u = (local.x / view.width()).clamp(0.0, 1.0);
+            let v = (local.y / view.height()).clamp(0.0, 1.0);
+            lo.x = lo.x.min(u);
+            lo.y = lo.y.min(v);
+            hi.x = hi.x.max(u);
+            hi.y = hi.y.max(v);
+        }
+        let region = Region {
+            x: lo.x * w_pts,
+            y: lo.y * h_pts,
+            w: (hi.x - lo.x) * w_pts,
+            h: (hi.y - lo.y) * h_pts,
+        }
+        .clamp_to(w_pts, h_pts)?;
+
+        // 输出宽度 = 这块区域在屏幕上的像素宽（1 纹理像素对 1 屏幕像素），
+        // 再按总像素上限收一下（超高分屏 4K 也不至于太大）
+        let screen_w = region.w * view.width() / w_pts;
+        let screen_h = region.h * view.height() / h_pts;
+        let mut out_w = screen_w.round().max(16.0);
+        let budget = (MAX_REGION_PIXELS / (screen_h.max(1.0) / screen_w.max(1.0))).sqrt();
+        out_w = out_w.min(budget).min(8192.0);
+        Some((region, out_w as i32))
+    }
+
+    /// 深度放大时生成一块区域图的请求；不深度放大（或已经够用）就返回 `None`。
+    ///
+    /// **必须和整页请求放进同一个批次**：渲染线程只保留最新一批，
+    /// 分两次发的话后发的那批会把区域请求顶掉。
+    fn region_request_if_needed(
+        &mut self,
+        page: usize,
+        avail: egui::Rect,
+    ) -> Option<render::RenderReq> {
+        let Some((w_pts, _)) = self.page_dims.get(page).copied() else {
+            return None;
+        };
+        let want = w_pts * self.scale;
+        let capped = self.page_width_px(page) as f32;
+        // 整页没被上限压过 -> 整页图本身就是清晰的，不需要区域图
+        if want <= capped * 1.02 {
+            self.region_requested.remove(&page);
+            return None;
+        }
+        let (region, out_w) = self.visible_page_region(page, avail)?;
+        // 已有的区域图：盖住了且够清 -> 不重复请求
+        if let Some(rt) = self.region_tex.get(&page) {
+            if rt.region.covers(&region, 2.0) && (rt.width_px as f32) >= out_w as f32 * 0.9 {
+                return None;
+            }
+        }
+        if self.region_requested.get(&page) == Some(&(region, out_w)) {
+            return None;
+        }
+        self.region_requested.insert(page, (region, out_w));
+        self.region_sent_at = Some(std::time::Instant::now());
+        self.region_renderer.request(vec![render::RenderReq {
+            page,
+            width_px: out_w,
+            gen: self.doc_gen,
+            region: Some(region),
+        }]);
+        None
+    }
+
+    fn request_single(&mut self) {
+        let page = self.page_index;
+        self.ensure_page_dims(page);
+        let mut reqs: Vec<render::RenderReq> = Vec::new();
+
+        // 深度放大：整页渲染会被像素上限压糊，改用"只渲视口那一块"
+        // （走独立线程，这里只是发请求）
+        self.region_request_if_needed(page, self.last_viewport);
+
+        // 吸附/吸管发现当前页没有 CPU 像素：按已有宽度补渲一张（纹理不换）
+        if let Some(want) = self.color_refill_cell.take() {
+            self.color_refill = Some(want);
+        }
+        if self.color_refill == Some(page) {
+            let have = self.page_textures.get(&page).map(|t| t.width_px).unwrap_or(0);
+            if have > 0 && self.requested.get(&page) != Some(&have) {
+                self.requested.insert(page, have);
+                reqs.push(render::RenderReq {
+                    page,
+                    width_px: have,
+                    gen: self.doc_gen,
+                    region: None,
+                });
+            }
+        }
+
+        let need = self.page_width_px(page);
+        let have = self.page_textures.get(&page).map(|t| t.width_px).unwrap_or(0);
+        // 深度放大：整页图只当"占位底图"（分辨率按窗口来就够了，清晰由区域图负责），
+        // 否则会为了 1200% 去整页渲 4000+ 像素，一看图就卡两秒。
+        let deep = self.deep_zoom(page);
+        // 已经够清楚就不重画（轻微缩放不再触发整页重渲染）
+        let satisfied = have > 0
+            && (have as f32) >= need as f32 * REUSE_RATIO
+            || (deep && have > 0);
+        if !satisfied {
+            // 第一次出现：宽度按窗口来（见 first_render_width），别给一张糊的
+            let target = if have == 0 {
+                self.first_render_width(need)
+            } else {
+                need
+            };
+            if self.requested.get(&page) != Some(&target) {
+                self.requested.insert(page, target);
+                reqs.push(render::RenderReq {
+                    page,
+                    width_px: target,
+                    gen: self.doc_gen,
+                    region: None,
+                });
+            }
+        }
+
+        if !reqs.is_empty() {
+            self.renderer.request_batch(reqs);
+        }
+    }
+
+    /// 连续模式：渲染所有与视口相交的页。
+    fn request_continuous(&mut self) {
+        let avail = self.last_viewport;
+        if !avail.is_positive() {
+            return;
+        }
+
+        // 上下各预加载半屏，滚动时更顺滑
+        let preload = avail.height() * 0.5;
+        let start = (self.scroll_y - preload).max(0.0);
+        let span = avail.height() + preload * 2.0;
+        let visible = layout::visible_pages(
+            &self.page_dims,
+            self.scale,
+            PAGE_GAP,
+            start,
+            span,
+        );
+
+        let mut reqs = Vec::new();
+        for page in visible {
+            self.ensure_page_dims(page);
+            // 区域图走独立线程（不排在整页渲染后面）
+            self.region_request_if_needed(page, avail);
+            let need = self.page_width_px(page);
+            let have = self.page_textures.get(&page).map(|t| t.width_px).unwrap_or(0);
+            // 深度放大：整页图只当占位底图，别为了 900% 去整页渲十几 MP（那会把
+            // 渲染线程长期占住，其它页的缩放/翻页全排在它后面）
+            if self.deep_zoom(page) && have > 0 {
+                continue;
+            }
+            if have > 0 && (have as f32) >= need as f32 * REUSE_RATIO {
+                continue;
+            }
+            let target = if have == 0 {
+                self.first_render_width(need)
+            } else {
+                need
+            };
+            if self.requested.get(&page) == Some(&target) {
+                continue;
+            }
+            self.requested.insert(page, target);
+            reqs.push(render::RenderReq {
+                page,
+                width_px: target,
+                gen: self.doc_gen,
+                region: None,
+            });
+        }
+
+        if !reqs.is_empty() {
+            self.renderer.request_batch(reqs);
+        }
+    }
+
+    /// 收区域图的结果（区域渲染在独立线程）。
+    /// 收区域图的结果（区域渲染跑在独立线程，不排在整页渲染后面）。
+    fn poll_region_results(&mut self, ctx: &egui::Context) {
+        while let Some(result) = self.region_renderer.poll() {
+            if result.gen != self.doc_gen {
+                continue;
+            }
+            let Some(region) = result.region else { continue };
+            // 只有"正是当前等的那一块"才算到货：缩放时前一块的迟到结果不能把
+            // 新请求的挂起标记清掉（否则会重复请求同一个区域）
+            let current = self.region_requested.get(&result.page).copied();
+            let is_current = current == Some((region, result.width_px));
+            let round_trip = self
+                .region_sent_at
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(0);
+            if is_current {
+                self.region_requested.remove(&result.page);
+                self.region_sent_at = None;
+            }
+
+            match result.image {
+                // 区域渲染失败（打不开第二份文档、带 /Rotate 的页面等）：退回整页。
+                // 但"被顶掉"（cancelled）不是失败，不能因此关掉区域渲染。
+                None => {
+                    if !result.cancelled {
+                        self.region_unavailable = true;
+                    }
+                }
+                Some(image) => {
+                    if std::env::var("KURISU_TIMING").is_ok() {
+                        eprintln!(
+                            "TIMING 区域图 {}×{}（页面区域 {:.0},{:.0} {:.0}×{:.0}）往返 {}ms",
+                            result.width_px,
+                            image.resolution()[1],
+                            region.x,
+                            region.y,
+                            region.w,
+                            region.h,
+                            round_trip
+                        );
+                    }
+                    if std::env::var("KURISU_REGION_DUMP").is_ok() {
+                        let [dw, dh] = image.resolution();
+                        let mut rgba = Vec::with_capacity(dw * dh * 4);
+                        for px in image.pixels() {
+                            rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+                        }
+                        let out = std::env::temp_dir().join("kurisu_region_dump.png");
+                        let _ = image::save_buffer(
+                            &out,
+                            &rgba,
+                            dw as u32,
+                            dh as u32,
+                            image::ColorType::Rgba8,
+                        );
+                        eprintln!("REGION_DUMP {}", out.display());
+                    }
+                    let tex = ctx.load_texture(
+                        format!("region-{}", result.page),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.region_tex.insert(
+                        result.page,
+                        RegionTex {
+                            region,
+                            width_px: result.width_px,
+                            tex,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn collect_render(&mut self, ctx: &egui::Context) {
+        // 区域图等了太久还没来（打不开第二份文档、或者渲染线程卡住）：
+        // 放弃区域渲染，退回整页渲染，宁可糊也别一直没反应
+        if let Some(t) = self.region_sent_at {
+            if t.elapsed().as_secs_f32() > 3.0 && !self.region_requested.is_empty() {
+                eprintln!("区域渲染超时，退回整页渲染");
+                self.region_unavailable = true;
+                self.region_requested.clear();
+                self.requested.clear();
+                self.request_render();
+            }
+        }
+        // 还有活在渲染（任一渲染线程）：保持刷新，转圈/「清晰化中」才会动，
+        // 也避免"看起来卡住"（之前偶发：等结果时没有重绘请求，界面就停住了）
+        if !self.requested.is_empty()
+            || !self.region_requested.is_empty()
+            || self.renderer.is_busy()
+            || self.region_renderer.is_busy()
+        {
+            ctx.request_repaint();
+        }
+        self.poll_region_results(ctx);
+        while let Some(result) = self.renderer.poll() {
+            // 换了文档/标签：旧代次的结果直接丢
+            if result.gen != self.doc_gen {
+                continue;
+            }
+            // 校验宽度：等于当前需要的宽度 → 采用；小于 → 当预览图采用（随后补全清）；
+            // 大于 → 过期（缩放变小了），丢弃
+            let expected = self.page_width_px(result.page);
+            let is_preview = result.width_px < expected;
+            if result.width_px > expected {
+                self.requested.remove(&result.page);
+                continue;
+            }
+            // 只补 CPU 像素（吸附/吸管），纹理不动
+            if self.color_refill == Some(result.page) {
+                self.color_refill = None;
+                self.requested.remove(&result.page);
+                if let Some(image) = result.image {
+                    let had = self.page_textures.get(&result.page).map(|t| t.width_px).unwrap_or(0);
+                    if had == result.width_px {
+                        if let Some(t) = self.page_textures.get_mut(&result.page) {
+                            t.color = Some(std::sync::Arc::new(image));
+                        }
+                        continue;
+                    }
+                    let color = std::sync::Arc::new(image.clone());
+                    let tex = ctx.load_texture(
+                        format!("page-{}", result.page),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.page_textures.insert(
+                        result.page,
+                        PageTex { width_px: result.width_px, tex, color: Some(color) },
+                    );
+                    continue;
+                }
+            }
+            let had = self.page_textures.get(&result.page).map(|t| t.width_px).unwrap_or(0);
+            // 已有的比这次结果还清，就别用低清覆盖
+            if had > result.width_px {
+                self.requested.remove(&result.page);
+                continue;
+            }
+
+            // 无论成功与否都清除在途标记，允许后续重试
+            self.requested.remove(&result.page);
+
+            if let Some(image) = result.image {
+                // CPU 拷贝只给当前页（吸附/吸管用），其余页只留纹理
+                let color = (result.page == self.page_index).then(|| std::sync::Arc::new(image.clone()));
+                let tex = ctx.load_texture(
+                    format!("page-{}", result.page),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.page_textures.insert(
+                    result.page,
+                    PageTex {
+                        width_px: result.width_px,
+                        tex,
+                        color,
+                    },
+                );
+                if result.page == self.page_index {
+                    // 整页图落下来了，CPU 像素也跟着有了
+                    self.color_refill = None;
+                }
+                self.evict_page_textures();
+                // 这一页真的画出来了：补读它的 PDF 自带标注（懒加载）
+                self.scan_pdf_annots(result.page);
+                // 首页出来了，再让侧边栏开始画缩略图
+                self.sidebar.begin_thumbs();
+                if std::env::var("KURISU_TIMING").is_ok() && result.page == 0 {
+                    eprintln!(
+                        "TIMING 首页出图 {}ms（宽度 {}，{}）",
+                        self.opened_at.map(|t| t.elapsed().as_millis()).unwrap_or(0),
+                        result.width_px,
+                        if is_preview { "预览" } else { "全清" }
+                    );
+                }
+                // 预览图先顶上，然后立刻补全清
+                if is_preview
+                    && !self.deep_zoom(result.page)
+                    && (result.width_px as f32) < expected as f32 * REUSE_RATIO
+                {
+                    self.requested.insert(result.page, expected);
+                    self.renderer.request_batch(vec![render::RenderReq {
+                        page: result.page,
+                        width_px: expected,
+                        gen: self.doc_gen,
+                        region: None,
+                    }]);
+                }
+            }
+        }
+    }
+
+    /// 页面位图总和超预算时，删掉离当前页最远、又不在屏幕上的那些。
+    fn evict_page_textures(&mut self) {
+        let pixels = |t: &PageTex| -> f32 {
+            let [w, h] = t.tex.resolution();
+            (w * h) as f32
+        };
+        let budget = cache_pixel_budget();
+        let mut total: f32 = self.page_textures.values().map(pixels).sum();
+        if total <= budget {
+            return;
+        }
+        // 屏幕上看得见的页不能删（会闪白）
+        let visible: std::collections::HashSet<usize> = if self.continuous_mode {
+            let avail = self.last_viewport;
+            if avail.is_positive() {
+                layout::visible_pages(
+                    &self.page_dims,
+                    self.scale,
+                    PAGE_GAP,
+                    self.scroll_y,
+                    avail.height(),
+                )
+                .into_iter()
+                .collect()
+            } else {
+                [self.page_index].into_iter().collect()
+            }
+        } else {
+            [self.page_index].into_iter().collect()
+        };
+        let mut cands: Vec<usize> = self
+            .page_textures
+            .keys()
+            .copied()
+            .filter(|p| !visible.contains(p))
+            .collect();
+        // 离当前页越远越先扔
+        cands.sort_by_key(|p| p.abs_diff(self.page_index));
+        cands.reverse();
+        for p in cands {
+            if total <= budget {
+                break;
+            }
+            if let Some(t) = self.page_textures.remove(&p) {
+                total -= pixels(&t);
+            }
+        }
+    }
+
+    fn clamp_scroll(&mut self, avail_height: f32) {
+        let max = (self.doc_height() - avail_height).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, max);
+    }
+
+    // ===== 坐标换算（PDF 点 <-> 屏幕像素） =====
+
+    /// 某页左上角在屏幕上的坐标。
+    fn page_origin(&self, page: usize, avail: egui::Rect) -> Option<egui::Pos2> {
+        let w = self.view_size_px(page).x;
+        if self.continuous_mode {
+            let tops = self.page_tops();
+            let top = *tops.get(page)?;
+            let screen_y = avail.top() - self.scroll_y + top;
+            let x = avail.center().x - w * 0.5 + self.offset.x;
+            Some(egui::pos2(x, screen_y))
+        } else {
+            if page != self.page_index {
+                return None;
+            }
+            Some(avail.min + self.offset)
+        }
+    }
+
+    fn pdf_to_screen(&self, page: usize, pt: Pt, avail: egui::Rect) -> Option<egui::Pos2> {
+        let origin = self.page_origin(page, avail)?;
+        let (w_pt, h_pt) = self.page_dims.get(page).copied()?;
+        // 先算未旋转的页面内坐标，再按视图旋转
+        let local = egui::pos2(pt.x * self.scale, (h_pt - pt.y) * self.scale);
+        let rotated = rot_in_page(
+            egui::vec2(w_pt * self.scale, h_pt * self.scale),
+            self.rotation,
+            local,
+        );
+        Some(origin + rotated.to_vec2())
+    }
+
+    fn screen_to_pdf(&self, page: usize, pos: egui::Pos2, avail: egui::Rect) -> Option<Pt> {
+        let origin = self.page_origin(page, avail)?;
+        let (w_pt, h_pt) = self.page_dims.get(page).copied()?;
+        let local = egui::pos2(pos.x - origin.x, pos.y - origin.y);
+        let unrot = unrot_in_page(
+            egui::vec2(w_pt * self.scale, h_pt * self.scale),
+            self.rotation,
+            local,
+        );
+        Some(Pt::new(
+            unrot.x / self.scale,
+            h_pt - unrot.y / self.scale,
+        ))
+    }
+
+    /// 屏幕位置落在哪一页上。
+    fn page_at_screen(&self, pos: egui::Pos2, avail: egui::Rect) -> Option<usize> {
+        if !self.continuous_mode {
+            return Some(self.page_index);
+        }
+        let tops = self.page_tops();
+        for page in 0..self.page_dims.len() {
+            let size = self.view_size_px(page);
+            let w = size.x;
+            let h = size.y;
+            let screen_y = avail.top() - self.scroll_y + tops[page];
+            let x = avail.center().x - w * 0.5 + self.offset.x;
+            let rect = egui::Rect::from_min_size(egui::pos2(x, screen_y), egui::vec2(w, h));
+            if rect.contains(pos) {
+                return Some(page);
+            }
+        }
+        None
+    }
+
+    /// 删除当前选中的顶点（折线/多边形）。
+    fn delete_selected_vertex(&mut self) {
+        if let SubSel::Vertex(v) = self.annot.sub {
+            let mut ok = false;
+            self.begin_edit();
+            if let Some(a) = self.annot.selected_mut() {
+                ok = a.shape.remove_vertex(v);
+            }
+            if ok {
+                self.annot.sub = SubSel::None;
+            }
+        }
+    }
+
+    /// 在选中的边中点插一个节点（和画布上双击边等价）。
+    fn insert_vertex_on_edge(&mut self, edge: usize) {
+        self.begin_edit();
+        let mut new_idx = None;
+        if let Some(a) = self.annot.selected_mut() {
+            new_idx = a.shape.insert_vertex_on_edge(edge);
+        }
+        // 插完把新节点选中，方便接着拖它
+        if let Some(i) = new_idx {
+            self.annot.sub = SubSel::Vertex(i);
+        }
+    }
+
+    /// 按重心极角重排多边形顶点（消除自交，把随手点的点变成简单多边形）。
+    fn reorder_polygon(&mut self) {
+        if self.annot.selected.is_none() {
+            return;
+        }
+        self.begin_edit();
+        let Some(a) = self.annot.selected_mut() else { return };
+        if let Shape::Polygon { points, bulges } = &mut a.shape {
+            let n = points.len();
+            if n < 3 {
+                return;
+            }
+            let cx = points.iter().map(|p| p.x).sum::<f32>() / n as f32;
+            let cy = points.iter().map(|p| p.y).sum::<f32>() / n as f32;
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&i, &j| {
+                let ai = (points[i].y - cy).atan2(points[i].x - cx);
+                let aj = (points[j].y - cy).atan2(points[j].x - cx);
+                ai.partial_cmp(&aj).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let new_points: Vec<Pt> = order.iter().map(|&i| points[i]).collect();
+            let new_bulges: Vec<f32> = order
+                .iter()
+                .map(|&i| bulges.get(i).copied().unwrap_or(0.0))
+                .collect();
+            *points = new_points;
+            *bulges = new_bulges;
+        }
+    }
+
+    /// 将选中的边设为弧线（默认曲率）或直线。
+    fn set_edge_curved(&mut self, edge: usize, curved: bool) {
+        let Some(id) = self.annot.selected else { return };
+        self.begin_edit();
+        let Some(a) = self.annot.get_mut(id) else { return };
+        if curved {
+            if let Some((p, q, _)) = a.shape.edge(edge) {
+                let len = p.dist(&q);
+                // 默认弧高约为边长的 15%
+                a.shape.set_edge_bulge(edge, len * 0.15);
+            }
+        } else {
+            a.shape.set_edge_bulge(edge, 0.0);
+        }
+    }
+
+    /// 切换工具（清掉草稿和选中，避免旧工具的半成品状态泄漏）。
+    fn set_tool(&mut self, t: Tool) {
+        self.annot.draft = None;
+        self.annot.selected = None;
+        self.annot.tool = t;
+        self.textsel.clear();
+    }
+
+    fn toggle_continuous(&mut self) {
+        self.continuous_mode = !self.continuous_mode;
+        self.page_textures.clear();
+        self.region_tex.clear();
+        self.region_requested.clear();
+        // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会
+        self.region_unavailable = false;
+        self.region_sent_at = None;
+        self.requested.clear();
+        self.offset = egui::Vec2::ZERO;
+        if self.continuous_mode {
+            let tops = self.page_tops();
+            self.scroll_y = tops.get(self.page_index).copied().unwrap_or(0.0);
+        }
+        self.request_render();
+    }
+
+    // ===== 标注复制/粘贴 =====
+
+    fn copy_annots(&mut self) {
+        let ids = self.annot.selected_ids();
+        if ids.is_empty() {
+            self.toast("先选中标注");
+            return;
+        }
+        let mut clip = Vec::new();
+        for id in ids {
+            if let Some(a) = self.annot.get(id) {
+                if !a.from_pdf {
+                    clip.push((a.shape.clone(), a.style.clone(), a.page));
+                }
+            }
+        }
+        if clip.is_empty() {
+            self.toast("选中的是 PDF 自带标注，不能复制");
+            return;
+        }
+        let n = clip.len();
+        self.annot_clip = clip;
+        self.toast(format!("已复制 {n} 个标注（Ctrl+V 粘贴）"));
+    }
+
+    fn paste_annots(&mut self) {
+        if self.annot_clip.is_empty() {
+            return;
+        }
+        let page = self.page_index;
+        let offset = 10.0 / self.scale.max(0.05);
+        let clip = self.annot_clip.clone();
+        self.begin_edit();
+        self.annot.multi.clear();
+        let mut first = None;
+        for (mut shape, style, _src_page) in clip {
+            translate_shape(&mut shape, offset, -offset);
+            let id = self.annot.add(page, shape, style);
+            first.get_or_insert(id);
+        }
+        self.annot.selected = first;
+        let n = self.annot_clip.len();
+        self.toast(format!("已粘贴 {n} 个标注"));
+    }
+
+    /// 原地复制一份选中标注（偏移一点，方便看出复制成功）。
+    fn duplicate_selected(&mut self) {
+        let Some(id) = self.annot.selected else { return };
+        let (mut shape, style, page) = match self.annot.get(id) {
+            Some(a) if !a.from_pdf => (a.shape.clone(), a.style.clone(), a.page),
+            _ => return,
+        };
+        let d = 8.0 / self.scale.max(0.05);
+        translate_shape(&mut shape, d, -d);
+        self.begin_edit();
+        let nid = self.annot.add(page, shape, style);
+        self.annot.selected = Some(nid);
+        self.toast("已复制一份 (Ctrl+D)");
+    }
+
+    fn bring_to_front(&mut self) {
+        if let Some(id) = self.annot.selected {
+            self.begin_edit();
+            if !self.annot.raise(id) {
+                // 已经在最上层：撤销刚才那次压栈
+                self.annot.undo();
+            }
+        }
+    }
+
+    fn send_to_back(&mut self) {
+        if let Some(id) = self.annot.selected {
+            self.begin_edit();
+            if !self.annot.lower(id) {
+                self.annot.undo();
+            }
+        }
+    }
+
+    /// 标定比例尺时，把尺寸标注的两个端点画出来。
+    ///
+    /// 尺寸线离它被测的两个点偏了一个 `gap`，图上**没有任何可见标记**落在 a/b 上，
+    /// 不给提示根本点不准；这里画空心圈，吸上了就实心 + 光圈。
+    fn paint_calibrate_targets(&self, painter: &egui::Painter, avail: egui::Rect) {
+        let accent = egui::Color32::from_rgb(240, 160, 40);
+        let hit = self.snap_hint;
+        for a in &self.annot.items {
+            if !a.visible || !matches!(a.shape, Shape::Dimension { .. }) {
+                continue;
+            }
+            for cp in a.shape.control_points().into_iter().take(2) {
+                let cp = a.rot_pt(cp);
+                let Some(sp) = self.pdf_to_screen(a.page, cp, avail) else {
+                    continue;
+                };
+                let on = hit.map(|(p, h)| p == a.page && h.dist(&cp) < 1e-3).unwrap_or(false);
+                if on {
+                    painter.circle_filled(sp, 3.5, accent);
+                    painter.circle_stroke(sp, 7.0, egui::Stroke::new(1.0, accent));
+                } else {
+                    painter.circle_stroke(sp, 3.5, egui::Stroke::new(1.2, accent));
+                }
+            }
+        }
+    }
+
+    /// 放大镜：标定比例尺时看清落点（6 倍）。
+    ///
+    /// 内容取自页面纹理的 `uv` 子区域，所以视图旋转、缩放都不影响；
+    /// 十字画在**吸附后**的位置上——看到的十字就是最终落点。
+    fn paint_loupe(&self, painter: &egui::Painter, avail: egui::Rect, cursor: egui::Pos2) {
+        if std::env::var("KURISU_NO_LOUPE").is_ok() {
+            return;
+        }
+        let Some(page) = self.page_at_screen(cursor, avail) else {
+            return;
+        };
+        let Some(tex) = self.page_textures.get(&page) else {
+            return;
+        };
+        let Some((w_pt, h_pt)) = self.page_dims.get(page).copied() else {
+            return;
+        };
+        let Some(raw) = self.screen_to_pdf(page, cursor, avail) else {
+            return;
+        };
+        let target = self
+            .snap_hint
+            .filter(|(p, _)| *p == page)
+            .map(|(_, p)| p)
+            .unwrap_or(raw);
+
+        const SIZE: f32 = 138.0;
+        const ZOOM: f32 = 6.0;
+        let half = SIZE * 0.5;
+        // 默认放在光标左上（避开十字），贴边时翻到右下
+        let mut center = cursor + egui::vec2(-(half + 30.0), -(half + 30.0));
+        if center.x - half < avail.left() + 6.0 {
+            center.x = cursor.x + half + 30.0;
+        }
+        if center.y - half < avail.top() + 6.0 {
+            center.y = cursor.y + half + 30.0;
+        }
+        center.x = center.x.clamp(avail.left() + half + 4.0, avail.right() - half - 4.0);
+        center.y = center.y.clamp(avail.top() + half + 4.0, avail.bottom() - half - 4.0);
+        let rect = egui::Rect::from_center_size(center, egui::vec2(SIZE, SIZE));
+
+        // 取图以**光标**为中心（而不是吸附后的点），这样十字会"跳"到线上，
+        // 一眼就能看出吸附把点拉到了哪儿
+        let ext = SIZE / (self.scale.max(1e-6) * ZOOM);
+        let uv = loupe_uv(raw, ext, w_pt, h_pt);
+        let (u0, v0, u1, v1) = (uv.min.x, uv.min.y, uv.max.x, uv.max.y);
+        if std::env::var("KURISU_LOUPE_DEBUG").is_ok() {
+            eprintln!("LOUPE cursor={cursor:?} raw={:?} target={:?} uv=({u0:.4},{v0:.4})-({u1:.4},{v1:.4}) ext={ext} rect={rect:?}", (raw.x, raw.y), (target.x, target.y));
+        }
+        painter.rect_filled(rect.expand(2.0), 5.0, egui::Color32::from_gray(250));
+        painter.image(
+            tex.tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
+            egui::Color32::WHITE,
+        );
+        // 边框 + 十字（十字的位置 = 最终落点）
+        let accent = egui::Color32::from_rgb(240, 160, 40);
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+        // 吸附点相对光标的偏移（PDF 的 y 向上，屏幕向下）
+        let off = loupe_cross_offset(raw, target, self.scale, ZOOM);
+        let c = (rect.center() + off)
+            .clamp(rect.min + egui::vec2(4.0, 4.0), rect.max - egui::vec2(4.0, 4.0));
+        let arm = 14.0;
+        let line = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(220, 60, 40, 200));
+        painter.line_segment([c - egui::vec2(arm, 0.0), c + egui::vec2(arm, 0.0)], line);
+        painter.line_segment([c - egui::vec2(0.0, arm), c + egui::vec2(0.0, arm)], line);
+        painter.text(
+            rect.left_bottom() + egui::vec2(6.0, -6.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{ZOOM:.0}×"),
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_gray(90),
+        );
+    }
+
+    /// 计算吸附后的点：优先吸附到已有顶点，其次页面像素（全分辨率、亚像素）；
+    /// `Alt` 临时关闭，`Shift` 约束到 45° 倍数（相对 `anchor`）。
+    fn snap_point(&self, page: usize, pt: Pt, anchor: Option<Pt>) -> (Pt, Option<Pt>) {
+        let mods = self.last_modifiers;
+        if !self.snap_enabled || mods.alt {
+            return (pt, None);
+        }
+        // 顶点容差比像素大：尺寸标注的 a/b 在图上**没有可见标记**（尺寸线离它偏了
+        // 一个 gap），半径给小了点上去也够不着，所以给 12 屏幕像素
+        let vtx_tol = 12.0 / self.scale.max(0.05);
+        let px_tol = 9.0 / self.scale.max(0.05);
+
+        // 1) 已有顶点（更"硬"的目标，优先）
+        let mut best: Option<(f32, Pt)> = None;
+        for a in &self.annot.items {
+            if a.page != page || !a.visible || a.locked {
+                continue;
+            }
+            for cp in a.shape.control_points() {
+                let cp = a.rot_pt(cp);
+                let d = cp.dist(&pt);
+                if d <= vtx_tol && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, cp));
+                }
+            }
+        }
+        if let Some((_, cp)) = best {
+            return (cp, Some(cp));
+        }
+
+        // 2) 页面像素边缘（全分辨率 + 亚像素，吸到线的中心而不是边)
+        let mut snapped: Option<Pt> = None;
+        if let (Some(dims), Some(tex)) = (self.page_dims.get(page).copied(), self.page_textures.get(&page)) {
+            let (w_pt, h_pt) = dims;
+            match tex.color.as_ref() {
+                // 这一页的 CPU 像素被省掉了（低内存）：标记一下，下一帧补渲再吸附
+                None => self.color_refill_cell.set(Some(page)),
+                Some(color) => {
+                    if w_pt > 1.0 && h_pt > 1.0 && tex.width_px == self.page_width_px(page) {
+                        let u = (pt.x / w_pt).clamp(0.0, 1.0);
+                        let v = ((h_pt - pt.y) / h_pt).clamp(0.0, 1.0);
+                        let tw = color.resolution()[0] as f32;
+                        let radius_px = (px_tol / w_pt) * tw;
+                        // 阈值 28：图纸上的细线（0.13mm）在 100% 下只有半个像素宽，太严会吸不上
+                        if let Some((su, sv)) = kurisupdf::snap::nearest_line_center(
+                            color.as_ref(),
+                            u,
+                            v,
+                            radius_px.max(2.0),
+                            28.0,
+                        ) {
+                            snapped = Some(Pt::new(su * w_pt, h_pt - sv * h_pt));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = snapped.unwrap_or(pt);
+        // 3) 正交约束
+        if mods.shift {
+            if let Some(a) = anchor {
+                let (dx, dy) = (out.x - a.x, out.y - a.y);
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 1e-3 {
+                    let ang = dy.atan2(dx);
+                    let step = std::f32::consts::FRAC_PI_4;
+                    let snap_ang = (ang / step).round() * step;
+                    out = Pt::new(a.x + len * snap_ang.cos(), a.y + len * snap_ang.sin());
+                }
+            }
+        }
+        let hint = if snapped.is_some() { Some(out) } else { None };
+        (out, hint)
+    }
+
+    /// 导出测量结果 CSV。
+    fn export_csv(&mut self) {
+        let csv = kurisupdf::annotations::measure_csv(
+            &self.annot.items,
+            &self.annot.scale,
+            self.annot.measure_unit,
+            self.annot.style.decimals,
+        );
+        if csv.lines().count() <= 1 {
+            self.toast("没有可导出的测量结果（先画测长/测面）");
+            return;
+        }
+        let name = self
+            .doc_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| format!("{}-测量.csv", s.to_string_lossy()))
+            .unwrap_or_else(|| "测量.csv".to_string());
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&name)
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, csv) {
+            Ok(_) => self.toast(format!("已导出：{}", path.display())),
+            Err(e) => self.toast(format!("导出失败：{e}")),
+        }
+    }
+
+    /// 右侧标注列表：显示/锁定/跳转。
+    fn annot_list_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_annot_list || self.doc.is_none() {
+            return;
+        }
+        egui::Panel::right("annot_list")
+            .resizable(true)
+            .default_size(240.0)
+            .size_range(180.0..=380.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("标注");
+                    ui.label(
+                        egui::RichText::new(format!("{} 个", self.annot.items.len()))
+                            .small()
+                            .weak(),
+                    );
+                });
+                ui.separator();
+
+                let mut jump: Option<(usize, u64)> = None;
+                let mut set_visible: Option<(u64, bool)> = None;
+                let mut set_locked: Option<(u64, bool)> = None;
+                let scale = self.annot.scale.clone();
+                let unit = self.annot.measure_unit;
+                let decimals = self.annot.style.decimals;
+                let selected = self.annot.selected;
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for a in &self.annot.items {
+                        ui.horizontal(|ui| {
+                            let mut vis = a.visible;
+                            if ui
+                                .add(egui::Checkbox::without_text(&mut vis))
+                                .on_hover_text("显示 / 隐藏")
+                                .changed()
+                            {
+                                set_visible = Some((a.id, vis));
+                            }
+                            let mut lk = a.locked;
+                            if ui
+                                .add(egui::Checkbox::without_text(&mut lk))
+                                .on_hover_text("锁定后不可选中/编辑")
+                                .changed()
+                            {
+                                set_locked = Some((a.id, lk));
+                            }
+                            let kind = shape_kind_label(&a.shape);
+                            let mut extra = String::new();
+                            if let Some(v) = kurisupdf::annotations::shape_length_pt(&a.shape) {
+                                if let Some(area) =
+                                    kurisupdf::annotations::shape_area_pt2(&a.shape)
+                                {
+                                    if matches!(
+                                        a.shape,
+                                        Shape::MeasureArea { .. } | Shape::Polygon { .. }
+                                    ) {
+                                        extra = format!(
+                                            " {}²",
+                                            fmt_value(
+                                                pt2_to_units(scale.mm_per_pt, unit, area),
+                                                decimals,
+                                                unit
+                                            )
+                                        );
+                                    } else {
+                                        extra = format!(
+                                            " {}",
+                                            fmt_value(
+                                                pt_to_units(scale.mm_per_pt, unit, v),
+                                                decimals,
+                                                unit
+                                            )
+                                        );
+                                    }
+                                }
+                            }
+                            let label = format!("P{} {kind}{extra}", a.page + 1);
+                            if ui
+                                .selectable_label(selected == Some(a.id), label)
+                                .clicked()
+                            {
+                                jump = Some((a.page, a.id));
+                            }
+                        });
+                    }
+                });
+
+                if let Some((page, id)) = jump {
+                    let style = self.annot.get(id).map(|a| a.style.clone());
+                    self.annot.selected = Some(id);
+                    if let Some(st) = style {
+                        self.annot.style = st;
+                    }
+                    if self.page_index != page {
+                        self.goto_page(page);
+                    }
+                }
+                if let Some((id, v)) = set_visible {
+                    if let Some(a) = self.annot.items.iter_mut().find(|a| a.id == id) {
+                        a.visible = v;
+                    }
+                    self.mark_annotations_dirty();
+                }
+                if let Some((id, l)) = set_locked {
+                    if let Some(a) = self.annot.items.iter_mut().find(|a| a.id == id) {
+                        a.locked = l;
+                    }
+                    self.mark_annotations_dirty();
+                }
+            });
+    }
+
+    /// 把标注写回 PDF（另存为新文件，绝不覆盖源文件）。
+    fn write_back_pdf(&mut self) {
+        let Some(src) = self.doc_path.clone() else {
+            self.toast("先打开一个 PDF");
+            return;
+        };
+        if self.annot.items.iter().all(|a| a.from_pdf) {
+            self.toast("还没有自己的标注，没什么可写回的");
+            return;
+        }
+        let default_name = format!(
+            "{}-annotated.pdf",
+            src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+        );
+        let Some(dst) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        // 不允许覆盖源文件（写坏了原件找不回来）
+        if dst == src {
+            self.toast("请不要覆盖原始 PDF，另存一个新文件名");
+            return;
+        }
+        match kurisupdf::pdfwrite::write_annotations(
+                &src,
+                &dst,
+                &self.annot.items,
+                self.password.as_deref(),
+                &self.symbols,
+            ) {
+            Ok(r) => self.toast(format!(
+                "已写回 {} 个标注{} → {}",
+                r.written,
+                if r.skipped > 0 {
+                    format!("（{} 个形状不支持，已跳过）", r.skipped)
+                } else {
+                    String::new()
+                },
+                dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+            )),
+            Err(e) => self.toast(format!("写回失败：{e}")),
+        }
+    }
+
+    /// 开始一次可撤销的改动：压栈 + 标记待保存。
+    /// 给当前选中的文字加高亮 / 删除线（用"选字模式"拖选出来的范围）。
+    fn mark_text_selection(&mut self, kind: annotations::TextMarkKind) {
+        let Some((a, b)) = self.textsel.range() else {
+            self.toast("先用「选字」模式拖选一段文字");
+            return;
+        };
+        let page = self.textsel.page;
+        let chars = self.page_chars(page);
+        let rows = textsel::line_rects(&chars, a, b);
+        if rows.is_empty() {
+            self.toast("这段文字取不到位置，换个范围试试");
+            return;
+        }
+        let rects: Vec<(Pt, Pt)> = rows
+            .iter()
+            .map(|(l, b, r, t)| (Pt::new(*l, *b), Pt::new(*r, *t)))
+            .collect();
+        let mut style = self.annot.default_style.clone();
+        style.stroke = match kind {
+            annotations::TextMarkKind::Highlight => [255, 224, 0],
+            annotations::TextMarkKind::Strikeout => [230, 40, 40],
+        };
+        style.fill = None;
+        style.opacity = 255;
+        self.begin_edit();
+        let id = self
+            .annot
+            .add(page, annotations::Shape::text_mark(kind, rects), style);
+        self.annot.selected = Some(id);
+        self.annot.tool = Tool::Select;
+        self.toast(format!(
+            "已加{}（{} 行）",
+            kind.label(),
+            self.annot
+                .get(id)
+                .map(|a| a.shape.mark_rects().len())
+                .unwrap_or(0)
+        ));
+    }
+
+    /// 把选中的标注（或全部选中项）设成同一个旋转角。
+    fn rotate_selected(&mut self, rad: f32) {
+        let ids = self.annot.selected_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.begin_edit();
+        for id in ids {
+            if let Some(a) = self.annot.get_mut(id) {
+                a.rot = normalize_angle(rad);
+            }
+        }
+    }
+
+    fn begin_edit(&mut self) {
+        self.annot.push_undo();
+        self.mark_annotations_dirty();
+    }
+
+    /// 标注内容变了：标记待自动保存。
+    fn mark_annotations_dirty(&mut self) {
+        if self.save_path.is_some() {
+            self.save_dirty = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 立即保存项目文件（标注 + 比例尺），返回结果。
+    fn save_project_now(&mut self) {
+        if let Some(path) = &self.save_path {
+            let text = self.annot.to_project_json();
+            match std::fs::write(path, text) {
+                Ok(_) => {
+                    self.save_dirty = None;
+                }
+                Err(e) => {
+                    self.status = format!("保存项目失败：{e}");
+                }
+            }
+        } else if let Some(doc) = &self.doc {
+            // 没有记录路径时用当前文档名（open_pdf 时已设置 save_path）
+            eprintln!("保存项目失败：没有项目文件路径");
+            let _ = doc;
+        }
+    }
+
+    /// 自动保存：用结构哈希判断有没有改动（这样拖动顶点、改样式也能捕获）
+    fn autosave_tick(&mut self) {
+        let Some(path) = self.save_path.clone() else { return };
+        let h = self.annot.user_hash();
+        if h == self.saved_hash {
+            self.save_dirty = None;
+            return;
+        }
+        match self.save_dirty {
+            None => {
+                self.save_dirty = Some(std::time::Instant::now());
+                return;
+            }
+            Some(t) if t.elapsed() < std::time::Duration::from_millis(1500) => return,
+            _ => {}
+        }
+        let text = self.annot.to_project_json();
+        match std::fs::write(&path, text) {
+            Ok(_) => {
+                self.saved_hash = h;
+                self.save_dirty = None;
+            }
+            Err(e) => {
+                self.toast(format!("自动保存失败：{e}"));
+                self.save_dirty = None;
+            }
+        }
+    }
+
+    /// 旧的自动保存实现（保留名字避免重复定义时误删）
+    #[allow(dead_code)]
+    fn autosave_tick_legacy(&mut self) {
+        if let (Some(d), Some(p)) = (self.save_dirty.take(), self.save_path.clone()) {
+            if d.elapsed() > std::time::Duration::from_millis(1500) {
+                let text = self.annot.to_project_json();
+                if std::fs::write(&p, text).is_ok() {
+                    self.status = "已自动保存".to_owned();
+                }
+            } else {
+                self.save_dirty = Some(d);
+            }
+        }
+    }
+
+    /// 把当前样式保存为新建标注的默认样式（写入 exe 同目录）。
+    fn save_style_as_default(&mut self) {
+        self.annot.default_style = self.annot.style.clone();
+        match defaults_path() {
+            Some(path) => match std::fs::write(&path, self.annot.style.to_conf()) {
+                Ok(_) => self.toast(format!("已存为默认样式：{}", path.display())),
+                Err(e) => self.toast(format!("已存为默认样式（写文件失败：{e}）")),
+            },
+            None => self.toast("已存为默认样式（仅本次运行有效）"),
+        }
+    }
+
+    /// 取某页的字符边界（带缓存）。
+    fn page_chars(&mut self, page: usize) -> std::sync::Arc<Vec<textsel::CharBox>> {
+        if let Some(c) = self.chars_cache.get(&page) {
+            return c.clone();
+        }
+        let chars = match &self.doc {
+            Some(doc) => textsel::load_chars(doc, page),
+            None => Vec::new(),
+        };
+        let arc = std::sync::Arc::new(chars);
+        self.chars_cache.insert(page, arc.clone());
+        arc
+    }
+
+    /// 文字选中工具的鼠标处理。
+    fn handle_text_select(
+        &mut self,
+        avail: egui::Rect,
+        mouse: Option<egui::Pos2>,
+        pressed: bool,
+        down: bool,
+        released: bool,
+    ) -> bool {
+        let Some(pos) = mouse else {
+            return false;
+        };
+        if !avail.contains(pos) {
+            return false;
+        }
+        let Some(page) = self.page_at_screen(pos, avail) else {
+            return false;
+        };
+        let Some(pt) = self.screen_to_pdf(page, pos, avail) else {
+            return false;
+        };
+        // 4 屏幕像素对应的 PDF 点
+        let pad = 4.0 / self.scale.max(0.05);
+
+        if pressed {
+            let chars = self.page_chars(page);
+            if let Some(i) = textsel::TextSel::index_at(&chars, pt.x, pt.y, pad) {
+                self.textsel.page = page;
+                self.textsel.anchor = Some(i);
+                self.textsel.focus = Some(i);
+            } else {
+                self.textsel.clear();
+            }
+            return true;
+        }
+        if down && self.textsel.anchor.is_some() && self.textsel.page == page {
+            let chars = self.page_chars(page);
+            if let Some(i) = textsel::TextSel::index_at(&chars, pt.x, pt.y, pad) {
+                self.textsel.focus = Some(i);
+            }
+            return true;
+        }
+        if released && self.textsel.is_active() {
+            // 选完立刻进剪贴板——这个工具的主要用途就是复制
+            self.copy_text_selection();
+            return true;
+        }
+        false
+    }
+
+    /// 显示一条短暂的状态提示（底部浮出，约 1.8 秒后淡出）。
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_time = Some(std::time::Instant::now());
+    }
+
+    /// 把当前文字选中复制到系统剪贴板，返回是否复制了内容。
+    fn copy_text_selection(&mut self) -> bool {
+        let page = self.textsel.page;
+        let text = self
+            .chars_cache
+            .get(&page)
+            .map(|c| self.textsel.text(c))
+            .unwrap_or_default();
+        if text.is_empty() {
+            return false;
+        }
+        let n = text.chars().count();
+        // egui 的 copy_text 依赖 eframe 的 clipboard feature（会带入 Linux 依赖），
+        // 这里直接用 Win32 剪贴板
+        if clipboard::set_text(&text) {
+            self.toast(format!("已复制 {n} 个字"));
+            true
+        } else {
+            self.toast("复制失败：剪贴板被占用");
+            false
+        }
+    }
+
+    /// 底部状态提示（复制成功等），约 1.8 秒后淡出。
+    fn draw_toast(&self, painter: &egui::Painter, avail: egui::Rect, ctx: &egui::Context) {
+        let Some(t0) = self.status_time else { return };
+        let age = t0.elapsed().as_secs_f32();
+        if age > 1.8 || self.status.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let alpha = if age > 1.4 {
+            (((1.8 - age) / 0.4).clamp(0.0, 1.0) * 215.0) as u8
+        } else {
+            215
+        };
+        let galley = painter.layout_no_wrap(
+            self.status.clone(),
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_rgb(245, 245, 245),
+        );
+        let pad = egui::vec2(12.0, 7.0);
+        let size = galley.size() + pad * 2.0;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(avail.center().x - size.x * 0.5, avail.bottom() - size.y - 20.0),
+            size,
+        );
+        painter.rect_filled(rect, 8.0, egui::Color32::from_black_alpha(alpha));
+        painter.galley(rect.min + pad, galley, egui::Color32::WHITE);
+    }
+
+    /// 画文字选中高亮。
+    fn draw_text_selection(&self, painter: &egui::Painter, avail: egui::Rect) {
+        if !self.textsel.is_active() {
+            return;
+        }
+        let page = self.textsel.page;
+        let Some(chars) = self.chars_cache.get(&page) else {
+            return;
+        };
+        textsel::paint_selection(painter, chars, &self.textsel, |x, y| {
+            self.pdf_to_screen(page, Pt::new(x, y), avail)
+        });
+    }
+
+    /// 按当前工具设置鼠标光标（放在帧末统一设置，避免被后续控件覆盖）。
+    fn apply_cursor(&self, ctx: &egui::Context) {
+        let Some(pos) = self.pointer_pos else { return };
+        if !self.last_viewport.contains(pos) {
+            return;
+        }
+        if over_floating(&[self.props_rect, self.editor_rect, self.menu_rect], Some(pos)) {
+            return;
+        }
+        // 指针在拾色器/下拉弹层等上层 egui 区域上时，交给它们自己决定光标
+        if ctx
+            .layer_id_at(pos)
+            .map(|l| l != egui::LayerId::background())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        // 手型：用内嵌位图（张开手掌 / 拖动时握拳）
+        if self.annot.tool == Tool::Hand {
+            let img = self
+                .cursors
+                .pick(ctx.pixels_per_point(), self.pointer_down);
+            ctx.set_cursor_image(Some(img));
+            ctx.set_cursor_icon(egui::CursorIcon::Default);
+            return;
+        }
+        // 其它模式：清掉自定义光标，回到系统光标
+        ctx.set_cursor_image(None);
+        ctx.set_cursor_icon(mode_cursor(self.annot.tool, self.pointer_down));
+    }
+
+    /// 调试用：把当前窗口画面存成 PNG（KURISU_SNAPSHOT=<path>）。
+    fn snap_after_frame(&mut self, _frame: &mut eframe::Frame, ctx: &egui::Context) {
+        static SNAP_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let Some(path) = SNAP_PATH
+            .get_or_init(|| std::env::var("KURISU_SNAPSHOT").ok())
+            .clone()
+        else {
+            return;
+        };
+        // 图已经落盘：这一帧就退出（以前要再等 20 帧，白占着窗口）
+        if SNAP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("SNAPSHOT: 完成，退出");
+            std::process::exit(0);
+        }
+        self.snap_frames += 1;
+        if self.snap_frames == 15 && std::env::var("KURISU_CHECK_TITLEBAR").is_ok() {
+            if let Some((l, t, r, b)) = winbar::window_rect() {
+                println!(
+                    "TITLEBAR 窗口矩形=({l},{t},{r},{b}) 想要={:?} 左上取样={:?} 标题栏取样={:?} 右边缘={:?}",
+                    theme::panel_rgb(self.theme_dark),
+                    winbar::sample_pixel(l + 3, t + 3),
+                    winbar::sample_pixel(l + 60, t + 15),
+                    winbar::sample_pixel(r - 3, t + 200),
+                );
+            }
+        }
+        let at: u32 = std::env::var("KURISU_SNAPSHOT_FRAME")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(20);
+        if self.snap_frames < at {
+            ctx.request_repaint();
+        } else if self.snap_frames == at {
+            {
+                eprintln!("SNAPSHOT: 请求截图 frame={at}");
+                let p2 = path.clone();
+                ctx.request_screenshot(move |image| {
+                    let [w, h] = image.resolution();
+                    let mut rgba = Vec::with_capacity(w * h * 4);
+                    for px in image.pixels() {
+                        rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+                    }
+                    match image::save_buffer(
+                        &p2,
+                        &rgba,
+                        w as u32,
+                        h as u32,
+                        image::ColorType::Rgba8,
+                    ) {
+                        Ok(_) => eprintln!("SNAPSHOT: 已保存 {p2} ({w}x{h})"),
+                        Err(e) => eprintln!("SNAPSHOT: 保存失败 {e}"),
+                    }
+                    SNAP_SAVED.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                ctx.request_repaint();
+            }
+        } else if self.snap_frames <= at + 20 {
+            ctx.request_repaint();
+            if self.snap_frames == at + 20 {
+                eprintln!("SNAPSHOT: 等待超时，关闭");
+            }
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// 属性悬浮窗：选中图形后自动浮在图形旁，指针离开画布或换模式时自动消失。
+    fn props_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.annot.selected else {
+            self.props_rect = None;
+            return;
+        };
+        let Some(a) = self.annot.get(id) else {
+            self.props_rect = None;
+            return;
+        };
+
+        // ---- 自动隐藏：换模式 / 正在画 / 选中图形不在视口内 / 指针离开画布 ----
+        // 离屏截图时没有真指针，退回记录的位置（KURISU_CURSOR 会写它）
+        let pointer = ctx.input(|i| i.pointer.interact_pos()).or(self.pointer_pos);
+        let over_panel = over_floating(&[self.props_rect], pointer);
+        let on_canvas = pointer
+            .map(|p| self.last_viewport.contains(p))
+            .unwrap_or(false);
+
+        let (min, max) = a.shape.bounds();
+        // 文字/标签的 bounds 只覆盖一个点，用估算文字框补全，避免面板压在文字上
+        let (min, max) = match a.shape.text_box(a.style.font_size) {
+            Some((p0, p1)) => (
+                Pt::new(min.x.min(p0.x).min(p1.x), min.y.min(p0.y).min(p1.y)),
+                Pt::new(max.x.max(p0.x).max(p1.x), max.y.max(p0.y).max(p1.y)),
+            ),
+            None => (min, max),
+        };
+        let viewport = self.last_viewport;
+        let screen_box = match (
+            self.pdf_to_screen(a.page, min, viewport),
+            self.pdf_to_screen(a.page, max, viewport),
+        ) {
+            (Some(p0), Some(p1)) => Some(egui::Rect::from_two_pos(p0, p1)),
+            _ => None,
+        };
+        let shape_visible = screen_box.map(|r| viewport.intersects(r)).unwrap_or(false);
+
+        // bench/截图模式强制显示，方便目视检查
+        let auto_hide = self.bench.is_none();
+        let hidden = auto_hide
+            && (!a.shape.is_text() && !shape_visible
+                || matches!(self.annot.tool, Tool::Hand | Tool::TextSelect)
+                || self.annot.draft.is_some()
+                || (!on_canvas && !over_panel));
+
+        if hidden {
+            self.props_rect = None;
+            return;
+        }
+
+        let from_pdf = a.from_pdf;
+        let can_fill = matches!(
+            a.shape,
+            Shape::Rect { .. } | Shape::Ellipse { .. } | Shape::Polygon { .. }
+        );
+        let is_poly = matches!(a.shape, Shape::Polyline { .. } | Shape::Polygon { .. });
+        let is_polygon = matches!(a.shape, Shape::Polygon { .. });
+        let is_label = matches!(a.shape, Shape::Label { .. });
+        // 云线现在是线型，浪的大小只在这时才有意义
+        let is_cloud = a.style.line_style == LineStyle::Cloud;
+        let is_text = a.shape.is_text();
+
+        // ---- 自动定位：不压住图形，也不超出窗口 ----
+        // 高度必须算成常数：取上一帧尺寸的话，尺寸↔位置互相影响会一直抖，
+        // 背景框就会有一行画到外面
+        let base_h = props_panel_height(
+            is_text || is_label,
+            is_poly,
+            self.props_more,
+            a.from_pdf || self.annot.selected_ids().len() > 1,
+        );
+        let size = egui::vec2(PROPS_W, base_h);
+        let shape_rect = screen_box
+            .unwrap_or_else(|| {
+                egui::Rect::from_center_size(viewport.center(), egui::vec2(2.0, 2.0))
+            })
+            .expand(8.0);
+        let (slot, pos) = place_panel(viewport, shape_rect, size, self.props_slot);
+        self.props_slot = slot;
+
+        let mut open = true;
+        let mut close = false;
+
+        // 半透明：能透出下面的图纸，又足够看清字（约 84% 不透明）
+        let base = ctx.style_of(egui::Theme::from_dark_mode(self.theme_dark)).visuals.window_fill;
+        let fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 214);
+        let frame = egui::Frame::window(
+            ctx.style_of(egui::Theme::from_dark_mode(self.theme_dark))
+                .as_ref(),
+        )
+        .fill(fill)
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 2],
+            blur: 10,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(60),
+        });
+        let win = egui::Window::new("属性")
+            .frame(frame)
+            .current_pos(pos)
+            .fixed_pos(pos)
+            .movable(false)
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(PROPS_W - 12.0);
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                ui.spacing_mut().slider_width = 64.0;
+                ui.spacing_mut().interact_size.y = 20.0;
+
+                let sel_count = self.annot.selected_ids().len();
+                if sel_count > 1 {
+                    ui.label(
+                        egui::RichText::new(format!("已选 {sel_count} 个 · 改动会应用到全部"))
+                            .small()
+                            .weak(),
+                    );
+                }
+                if from_pdf {
+                    ui.label(egui::RichText::new("只读").small().weak())
+                        .on_hover_text("来自 PDF 的标注");
+                }
+                ui.add_enabled_ui(!from_pdf, |ui| {
+                    self.props_body(ui, can_fill, is_poly, is_polygon, is_text, is_label, is_cloud);
+                });
+                ui.horizontal(|ui| {
+                    if icons::button(
+                        ui,
+                        "save",
+                        "把当前属性保存为新建标注的默认样式",
+                        !from_pdf,
+                        false,
+                        20.0,
+                    )
+                    .clicked()
+                    {
+                        self.save_style_as_default();
+                    }
+                    if icons::button(ui, "delete", "删除该标注  (Delete)", !from_pdf, false, 20.0)
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+
+        if let Some(inner) = win {
+            self.props_rect = Some(inner.response.rect);
+        }
+        if close {
+            self.annot.delete_selected();
+            self.props_rect = None;
+        } else if !open {
+            self.annot.selected = None;
+            self.annot.sub = SubSel::None;
+            self.props_rect = None;
+            self.annot.style = self.annot.default_style.clone();
+        }
+    }
+
+    /// 属性窗内容：纯控件（色块 / 图标 / 下拉框），说明全部放在悬停提示里。
+    fn props_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        can_fill: bool,
+        is_poly: bool,
+        is_polygon: bool,
+        is_text: bool,
+        is_label: bool,
+        is_cloud: bool,
+    ) {
+        // 行 1：描边色 · 填充开关 · 填充色 · 线型 · 线宽
+        ui.horizontal(|ui| {
+            let mut sc = egui::Color32::from_rgb(
+                self.annot.style.stroke[0],
+                self.annot.style.stroke[1],
+                self.annot.style.stroke[2],
+            );
+            if compact_color_button(ui, ui.scope_id().with("stroke_color"), &mut sc) {
+                self.annot.style.stroke = [sc.r(), sc.g(), sc.b()];
+                self.annot.apply_style_to_selected();
+            }
+            if icons::button(ui, "eyedropper", "吸管：点图纸上的颜色作为描边色", true, self.pick_color == Some(PickTarget::Stroke), 20.0).clicked() {
+                self.pick_color = Some(PickTarget::Stroke);
+            }
+
+            if can_fill {
+                let has_fill = self.annot.style.fill.is_some();
+                if ui
+                    .selectable_label(has_fill, if has_fill { "■" } else { "□" })
+                    .on_hover_text("填充：点击开关")
+                    .clicked()
+                {
+                    self.annot.style.fill = if has_fill {
+                        None
+                    } else {
+                        Some(self.annot.style.stroke)
+                    };
+                    self.annot.apply_style_to_selected();
+                }
+                if let Some(fill) = self.annot.style.fill {
+                    let mut fc = egui::Color32::from_rgb(fill[0], fill[1], fill[2]);
+                    if compact_color_button(ui, ui.scope_id().with("fill_color"), &mut fc) {
+                        self.annot.style.fill = Some([fc.r(), fc.g(), fc.b()]);
+                        self.annot.apply_style_to_selected();
+                    }
+                    if icons::button(
+                        ui,
+                        "eyedropper",
+                        "吸管：点图纸上的颜色作为填充色",
+                        true,
+                        self.pick_color == Some(PickTarget::Fill),
+                        20.0,
+                    )
+                    .clicked()
+                    {
+                        self.pick_color = Some(PickTarget::Fill);
+                    }
+                }
+            }
+
+            let mut ls = self.annot.style.line_style;
+            egui::ComboBox::from_id_salt("line_style")
+                .selected_text(ls.label())
+                .width(52.0)
+                .show_ui(ui, |ui| {
+                    for opt in LineStyle::ALL {
+                        ui.selectable_value(&mut ls, opt, opt.label());
+                    }
+                });
+            if ls != self.annot.style.line_style {
+                self.annot.style.line_style = ls;
+                self.annot.apply_style_to_selected();
+            }
+
+            if num_cursor(&ui
+                .add_sized(egui::vec2(46.0, 20.0),
+                    egui::DragValue::new(&mut self.annot.style.width)
+                        .range(0.3..=20.0)
+                        .speed(0.1),
+                )
+                .on_hover_text("线宽 (pt)"))
+                .changed()
+            {
+                self.annot.apply_style_to_selected();
+            }
+        });
+
+        // 行 2：填充 α · 不透明度 · 字号 · 更多
+        ui.horizontal(|ui| {
+            if can_fill && self.annot.style.fill.is_some() {
+                let r = ui
+                    .add_sized(
+                        egui::vec2(48.0, 20.0),
+                        egui::DragValue::new(&mut self.annot.style.fill_alpha).range(0..=255),
+                    )
+                    .on_hover_text("填充透明度 α（0-255）");
+                if num_cursor(&r).changed() {
+                    self.annot.apply_style_to_selected();
+                }
+            }
+            if num_cursor(&ui
+                .add_sized(
+                    egui::vec2(48.0, 20.0),
+                    egui::DragValue::new(&mut self.annot.style.opacity).range(0..=255),
+                )
+                .on_hover_text("整体不透明度 α（0-255）"))
+                .changed()
+            {
+                self.annot.apply_style_to_selected();
+            }
+            if num_cursor(&ui
+                .add_sized(egui::vec2(38.0, 20.0),
+                    egui::DragValue::new(&mut self.annot.style.font_size)
+                        .range(6.0..=96.0)
+                        .speed(0.5),
+                )
+                .on_hover_text("字号 (pt)"))
+                .changed()
+            {
+                self.annot.apply_style_to_selected();
+            }
+            if ui
+                .selectable_label(self.props_more, "≡")
+                .on_hover_text("更多选项")
+                .clicked()
+            {
+                self.props_more = !self.props_more;
+            }
+        });
+
+        // 行 2.5：旋转角（度）
+        {
+            let mut deg = self
+                .annot
+                .selected
+                .and_then(|id| self.annot.get(id))
+                .map(|a| a.rot.to_degrees())
+                .unwrap_or(0.0);
+            ui.horizontal(|ui| {
+                ui.label("旋转").on_hover_text("选中标注的旋转角（度）");
+                if num_cursor(&ui
+                    .add_sized(
+                        egui::vec2(52.0, 20.0),
+                        egui::DragValue::new(&mut deg)
+                            .speed(1.0)
+                            .range(-180.0..=180.0)
+                            .suffix("°"),
+                    )
+                    .on_hover_text("拖动旋转手柄也可以；按住 Shift 吸附到 15°"))
+                    .changed()
+                {
+                    self.rotate_selected(deg.to_radians());
+                }
+                if ui.small_button("归零").on_hover_text("取消旋转").clicked() {
+                    self.rotate_selected(0.0);
+                }
+            });
+        }
+
+        // 行 3：文字样式（仅文字/标签）
+        if is_text {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new("B").selected(self.annot.style.text_bold).small())
+                    .on_hover_text("加粗")
+                    .clicked()
+                {
+                    self.annot.style.text_bold = !self.annot.style.text_bold;
+                    self.annot.apply_style_to_selected();
+                }
+                if ui
+                    .add(egui::Button::new("I").selected(self.annot.style.text_italic).small())
+                    .on_hover_text("倾斜")
+                    .clicked()
+                {
+                    self.annot.style.text_italic = !self.annot.style.text_italic;
+                    self.annot.apply_style_to_selected();
+                }
+                let mut al = self.annot.style.text_align;
+                egui::ComboBox::from_id_salt("text_align")
+                    .selected_text(al.label())
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for opt in TextAlign::ALL {
+                            ui.selectable_value(&mut al, opt, opt.label());
+                        }
+                    });
+                if al != self.annot.style.text_align {
+                    self.annot.style.text_align = al;
+                    self.annot.apply_style_to_selected();
+                }
+                if ui
+                    .add(egui::Button::new("T").small())
+                    .on_hover_text("编辑文字内容")
+                    .clicked()
+                {
+                    if let Some(id) = self.annot.selected {
+                        if let Some(text) = self.annot.get(id).and_then(|a| a.shape.text().cloned())
+                        {
+                            self.text_editor = Some(TextEditor { id, text });
+                        }
+                    }
+                }
+            });
+        }
+
+        // 行 3b：标签引线（仅标签）
+        if is_label {
+            ui.horizontal(|ui| {
+                let mut anchor = self.annot.style.label_anchor;
+                egui::ComboBox::from_id_salt("label_anchor")
+                    .selected_text(anchor.label())
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for opt in AnchorStyle::ALL {
+                            ui.selectable_value(&mut anchor, opt, opt.label());
+                        }
+                    });
+                if anchor != self.annot.style.label_anchor {
+                    self.annot.style.label_anchor = anchor;
+                    self.annot.apply_style_to_selected();
+                }
+                let mut pin = self.annot.style.label_pin;
+                egui::ComboBox::from_id_salt("label_pin")
+                    .selected_text(pin.label())
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for opt in PinPos::ALL {
+                            ui.selectable_value(&mut pin, opt, opt.label());
+                        }
+                    });
+                if pin != self.annot.style.label_pin {
+                    self.annot.style.label_pin = pin;
+                    self.annot.apply_style_to_selected();
+                }
+            });
+        }
+
+        // 更多
+        if self.props_more {
+            ui.horizontal(|ui| {
+                if can_fill && self.annot.style.fill.is_some() {
+                    let mut fb = self.annot.style.fill_blend == BlendMode::Multiply;
+                    egui::ComboBox::from_id_salt("fill_blend")
+                        .selected_text(if fb { "正片叠底" } else { "覆盖" })
+                        .width(74.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut fb, false, "覆盖");
+                            ui.selectable_value(&mut fb, true, "正片叠底");
+                        });
+                    let nb = if fb {
+                        BlendMode::Multiply
+                    } else {
+                        BlendMode::Normal
+                    };
+                    if nb != self.annot.style.fill_blend {
+                        self.annot.style.fill_blend = nb;
+                        self.annot.apply_style_to_selected();
+                    }
+
+                    let mut eo = self.annot.style.fill_even_odd;
+                    egui::ComboBox::from_id_salt("fill_rule")
+                        .selected_text(if eo { "奇偶" } else { "非零" })
+                        .width(52.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut eo, false, "非零环绕");
+                            ui.selectable_value(&mut eo, true, "奇偶规则");
+                        });
+                    if eo != self.annot.style.fill_even_odd {
+                        self.annot.style.fill_even_odd = eo;
+                        self.annot.apply_style_to_selected();
+                    }
+                }
+                // 描边的「叠加/滤色」是历史占位（只做近似调色，不是真混合），
+                // 已从 UI 移除；填充的真混合在「填充方式」里（正片叠底）。
+                if is_cloud
+                    && num_cursor(&ui
+                        .add_sized(egui::vec2(46.0, 20.0),
+                            egui::DragValue::new(&mut self.annot.style.cloud_scale)
+                                .range(0.3..=4.0)
+                                .speed(0.05),
+                        )
+                        .on_hover_text("云线波浪大小"))
+                        .changed()
+                {
+                    self.annot.apply_style_to_selected();
+                }
+                if ui
+                    .checkbox(&mut self.annot.style.screen_fixed, "")
+                    .on_hover_text("固定屏幕尺寸（不随缩放变化）")
+                    .changed()
+                {
+                    self.annot.apply_style_to_selected();
+                }
+            });
+        }
+
+        // 折线/多边形：长度/面积直接显示在图形上（替代独立的测长/测面工具）
+        if is_poly {
+            ui.horizontal(|ui| {
+                let mut on = self.annot.style.show_measure;
+                if ui
+                    .checkbox(&mut on, if is_polygon { "显示面积" } else { "显示长度" })
+                    .on_hover_text("把长度/面积直接标在图形上（用当前比例尺换算）")
+                    .changed()
+                {
+                    self.annot.style.show_measure = on;
+                    self.annot.apply_style_to_selected();
+                }
+            });
+        }
+
+        // 折线/多边形：节点与边的编辑
+        if is_poly {
+            let sub_edge = if let SubSel::Edge(e) = self.annot.sub {
+                Some(e)
+            } else {
+                None
+            };
+            let sub_vertex = if let SubSel::Vertex(v) = self.annot.sub {
+                Some(v)
+            } else {
+                None
+            };
+            let edge_curved = if let (Some(e), Some(id)) = (sub_edge, self.annot.selected) {
+                self.annot
+                    .get(id)
+                    .map(|a| a.shape.edge_is_curved(e))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            // 用文字按钮，不要纯符号：符号太小又常是灰的，看不出这是节点编辑
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("节点").small().weak())
+                    .on_hover_text("点画布上的顶点/边来选中；双击边也能直接插点");
+                if ui
+                    .add_enabled(sub_edge.is_some(), egui::Button::new("插点").small())
+                    .on_hover_text("在选中的边中点插入一个节点")
+                    .on_disabled_hover_text("先在图上点一下要编辑的边")
+                    .clicked()
+                {
+                    if let Some(e) = sub_edge {
+                        self.insert_vertex_on_edge(e);
+                    }
+                }
+                if ui
+                    .add_enabled(sub_vertex.is_some(), egui::Button::new("删点").small())
+                    .on_hover_text("删除选中的节点")
+                    .on_disabled_hover_text("先在图上点一下节点")
+                    .clicked()
+                {
+                    self.delete_selected_vertex();
+                }
+                if edge_curved {
+                    if ui
+                        .add_enabled(sub_edge.is_some(), egui::Button::new("直线").small())
+                        .on_hover_text("把选中的边改回直线")
+                        .on_disabled_hover_text("先在图上点一下要改的边")
+                        .clicked()
+                    {
+                        if let Some(e) = sub_edge {
+                            self.set_edge_curved(e, false);
+                        }
+                    }
+                } else if ui
+                    .add_enabled(sub_edge.is_some(), egui::Button::new("成弧").small())
+                    .on_hover_text("把选中的边改成弧线")
+                    .on_disabled_hover_text("先在图上点一下要改的边")
+                    .clicked()
+                {
+                    if let Some(e) = sub_edge {
+                        self.set_edge_curved(e, true);
+                    }
+                }
+                if is_polygon {
+                    let self_int = self
+                        .annot
+                        .selected
+                        .and_then(|id| self.annot.get(id))
+                        .map(|a| a.shape.is_self_intersecting())
+                        .unwrap_or(false);
+                    if self_int
+                        && ui
+                            .button("重排")
+                            .on_hover_text("多边形自交：按重心重排顶点")
+                            .clicked()
+                    {
+                        self.reorder_polygon();
+                    }
+                }
+            });
+        }
+    }
+
+    /// 运行时绑定 pdfium.dll（首次运行引导用）。
+    fn try_bind_pdfium(&mut self, path: &std::path::Path) {
+        match Pdfium::bind_to_library(path) {
+            Ok(b) => {
+                self.pdfium = Some(Box::leak(Box::new(Pdfium::new(b))) as &'static Pdfium);
+                self.status = format!("已加载 PDFium：{}", path.display());
+                self.toast("PDFium 已就绪，可以打开 PDF 了");
+            }
+            Err(e) => {
+                self.status = format!("加载失败：{e}");
+                self.toast(format!("加载 PDFium 失败：{e}"));
+            }
+        }
+    }
+
+    /// 找不到 pdfium.dll 时的引导窗。
+    fn empty_state(
+        &mut self,
+        painter: &egui::Painter,
+        avail: egui::Rect,
+        response: &egui::Response,
+        ctx: &egui::Context,
+    ) {
+        // 鼠标进来就变成"可点"的手型
+        if response.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let c = avail.center();
+        let text = if self.theme_dark {
+            egui::Color32::from_gray(215)
+        } else {
+            egui::Color32::from_gray(70)
+        };
+        let dim = if self.theme_dark {
+            egui::Color32::from_gray(140)
+        } else {
+            egui::Color32::from_gray(120)
+        };
+
+        // 应用图标（A 徽记）
+        let badge = 56.0;
+        let badge_rect = egui::Rect::from_center_size(
+            egui::pos2(c.x, c.y - 54.0),
+            egui::vec2(badge, badge),
+        );
+        if let Some(tex) = self.app_icon_tex(ctx, badge) {
+            painter.image(
+                tex.id(),
+                badge_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+
+        painter.text(
+            egui::pos2(c.x, c.y + 8.0),
+            egui::Align2::CENTER_CENTER,
+            "点击任意位置打开 PDF",
+            egui::FontId::proportional(20.0),
+            text,
+        );
+        painter.text(
+            egui::pos2(c.x, c.y + 34.0),
+            egui::Align2::CENTER_CENTER,
+            "也可以 Ctrl+O，或者把 PDF 拖进窗口",
+            egui::FontId::proportional(13.0),
+            dim,
+        );
+        // 状态行（PDFium 没就绪时显示原因）
+        if !self.status.starts_with("就绪") {
+            painter.text(
+                egui::pos2(c.x, c.y + 58.0),
+                egui::Align2::CENTER_CENTER,
+                &self.status,
+                egui::FontId::proportional(12.0),
+                dim,
+            );
+        }
+
+        // 整块画布都能点（用 allocate_rect 的那个 response，避免和画布抢事件）
+        if empty_click_opens(self.doc.is_some(), response.clicked()) {
+            self.open_requested = true;
+            // 空闲时不会自己重绘下一帧，这里必须主动叫一帧，
+            // 否则点了之后对话框要等到下一次鼠标移动才弹出来
+            ctx.request_repaint();
+        }
+    }
+
+    /// 取一张像素尺寸最接近 `px`（屏幕像素）的图标纹理。
+    /// 每个尺寸都是单独超采样渲染的，所以 16px 也是清晰的，不会缩糊。
+    fn app_icon_tex(&mut self, ctx: &egui::Context, px: f32) -> Option<egui::TextureHandle> {
+        let want = (px * ctx.pixels_per_point()).round().max(8.0) as u32;
+        let bucket = *APP_ICON_SIZES
+            .iter()
+            .min_by_key(|s| (**s as i64 - want as i64).abs())?;
+        if let Some(t) = self.app_icon_tex.get(&bucket) {
+            return Some(t.clone());
+        }
+        let bytes = app_icon_bytes(bucket);
+        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (w, h_px) = img.dimensions();
+        let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h_px as usize], img.as_raw());
+        let tex = ctx.load_texture(
+            format!("app-icon-{bucket}"),
+            ci,
+            egui::TextureOptions::LINEAR,
+        );
+        self.app_icon_tex.insert(bucket, tex.clone());
+        Some(tex)
+    }
+
+    fn handle_search_keys(&mut self, ctx: &egui::Context) {
+        if !self.search.has_results() {
+            return;
+        }
+        let (enter, shift) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
+        if enter {
+            let target = if let Some(hit) = self.search.next_hit(!shift) {
+                Some((hit.page, hit.rect))
+            } else {
+                None
+            };
+            if let Some((page, rect)) = target {
+                self.page_index = page;
+                if self.continuous_mode {
+                    // 滚动到命中的位置
+                    let tops = self.page_tops();
+                    let page_top = tops.get(page).copied().unwrap_or(0.0);
+                    let hit_y = (self.page_dims[page].1 - rect.max.y) * self.scale;
+                    self.scroll_y = (page_top + hit_y - self.last_viewport.height() * 0.4).max(0.0);
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+impl Drop for PdfApp {
+    fn drop(&mut self) {
+        // 退出时清掉临时镜像（工作副本的显示副本，不是用户文件）
+        if let Some(w) = self.working.take() {
+            let _ = std::fs::remove_file(&w.temp);
+        }
+        for t in self.tabs.drain(..) {
+            if let Some(st) = t.state {
+                if let Some(w) = st.working {
+                    let _ = std::fs::remove_file(&w.temp);
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for PdfApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // 窗口标题以这里为准（winit 某些路径会用 app_name 覆盖 viewport 标题）
+        if !self.title_sent {
+            self.title_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title("KURISUpdf".to_owned()));
+        }
+        if !self.frame_ready {
+            self.frame_ready = true;
+            titlebar::enable_custom_frame();
+        }
+
+        self.ui_impl(ui);
+        self.snap_after_frame(_frame, &ctx);
+    }
+}
+
+impl PdfApp {
+    /// 界面主体。
+    ///
+    /// 不含任何 eframe 专属操作（窗口标题、边框、截图），所以测试可以拿
+    /// `egui_kittest` 把它离屏渲染出来——不需要真的开一个窗口。
+    fn ui_impl(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        // 点窗口关闭：有没保存的页面改动就先问一句
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.any_unsaved() && !self.close_allowed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_confirm = true;
+            }
+        }
+        // 界面缩放 / 主题
+        ctx.set_zoom_factor(self.ui_scale);
+        if self.theme_applied != Some(self.theme_dark) {
+            theme::apply(&ctx, self.theme_dark);
+            // 窗口栏也刷成同一套颜色（Windows 11；老系统忽略）
+            if std::env::var("KURISU_NO_TITLEBAR").is_err() {
+                winbar::tint(theme::panel_rgb(self.theme_dark), theme::text_rgb(self.theme_dark));
+            }
+            self.theme_applied = Some(self.theme_dark);
+
+        }
+        // 截图核对用：加一条尺寸标注并切到标定工具（KURISU_CALIB_DEMO=1）
+        if std::env::var("KURISU_CALIB_DEMO").map(|v| v == "1").unwrap_or(false)
+            && self.doc_path.is_some()
+            && !CALIB_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let style = self.annot.style.clone();
+            self.annot.add(
+                0,
+                Shape::Dimension {
+                    a: Pt::new(120.0, 480.0),
+                    b: Pt::new(520.0, 480.0),
+                    gap: 26.0,
+                },
+                style,
+            );
+            self.annot.tool = Tool::Calibrate;
+        }
+        // 用户刚操作过（缩放/平移/点按/按键/拖拽）→ 后台活儿（缩略图）先让路。
+        // 纯悬停移动不算，否则只是动鼠标就会一直推迟缩略图。
+        let interacting = ctx.input(|i| {
+            i.events.iter().any(|ev| match ev {
+                egui::Event::PointerMoved(_) => i.pointer.any_down(),
+                _ => true,
+            })
+        });
+        if interacting {
+            pdfguard::note_input();
+        }
+        // 压测用：每帧滚动 KURISU_SCROLL 像素（测连续模式的内存/翻页）
+        if let Ok(v) = std::env::var("KURISU_SCROLL") {
+            if let Ok(px) = v.trim().parse::<f32>() {
+                if let Some(a) = self.last_viewport.is_positive().then_some(self.last_viewport) {
+                    self.continuous_mode = true;
+                    self.scroll_y = (self.scroll_y + px).min(self.doc_height() - a.height());
+                }
+            }
+        }
+        // 截图核对用：直接把缩放设到指定倍数（KURISU_ZOOM=12）
+        if let Ok(v) = std::env::var("KURISU_ZOOM") {
+            // 等视口有了再种（首帧 last_viewport 还是空的，对不准页面中心）
+            let vp_ok = self.last_viewport.is_positive();
+            if vp_ok
+                && self.doc_path.is_some()
+                && !ZOOM_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                if let Ok(z) = v.trim().parse::<f32>() {
+                    self.set_scale(z);
+                    // 对准页面中心，不然 1200% 第一眼是空白边距
+                    let vp = self.last_viewport.size();
+                    if !self.continuous_mode {
+                        let size = self.view_size_px(self.page_index);
+                        if size.x > vp.x {
+                            self.offset.x = -(size.x - vp.x) * 0.5;
+                        }
+                        if size.y > vp.y {
+                            self.offset.y = -(size.y - vp.y) * 0.5;
+                        }
+
+                    }
+                }
+            }
+        }
+        // 截图核对用：在图库符号放上去（KURISU_PLACE_SYMBOL=door-single）
+        if let Ok(id) = std::env::var("KURISU_PLACE_SYMBOL") {
+            if self.doc_path.is_some()
+                && self.last_viewport.is_positive()
+                && !SYMBOL_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                if self.symbols.get(&id).is_some() {
+                    let a = self.annot.add(
+                        self.page_index,
+                        Shape::Symbol {
+                            id,
+                            a: Pt::new(120.0, 200.0),
+                            b: Pt::new(220.0, 300.0),
+                        },
+                        self.annot.style.clone(),
+                    );
+                    self.annot.select_only(a);
+                    self.annot.sub = SubSel::None;
+                }
+            }
+        }
+        // 截图核对用：放一个折线并选中它（看属性面板的「节点编辑」那两行）
+        if std::env::var("KURISU_POLY_DEMO").map(|v| v == "1").unwrap_or(false)
+            && self.doc_path.is_some()
+            && !POLY_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut st = self.annot.style.clone();
+            st.show_measure = true;
+            let id = self.annot.add(
+                0,
+                Shape::polyline(vec![
+                    Pt::new(150.0, 220.0),
+                    Pt::new(360.0, 300.0),
+                    Pt::new(540.0, 240.0),
+                ]),
+                st,
+            );
+            self.annot.selected = Some(id);
+            // 选中第一条边，截图里能看到「插点/成弧」是可用状态
+            self.annot.sub = SubSel::Edge(0);
+        }
+        let bench_t0 = self.bench.as_ref().map(|_| std::time::Instant::now());
+        if let Some(b) = self.bench.as_mut() {
+            if !b.started {
+                b.started = true;
+                self.bench_seed();
+            }
+        }
+        self.collect_render(&ctx);
+        if std::mem::take(&mut self.open_requested) {
+            self.run_cmd(Cmd::Open, &ctx);
+        }
+        self.title_bar(ui, &ctx);
+        self.toolbar(ui, &ctx);
+        self.tab_strip(ui, &ctx);
+        self.viewer(ui, &ctx);
+        self.handle_search_keys(&ctx);
+        self.props_window(&ctx);
+        self.text_editor_window(&ctx);
+        self.calib_window(&ctx);
+        self.symbols_window(&ctx);
+        self.settings_window(&ctx);
+        self.shortcuts_window(&ctx);
+        self.close_confirm_window(&ctx);
+        self.pwd_window(&ctx);
+        self.page_dialog_window(&ctx);
+        if std::env::var("KURISU_MENU_PREVIEW").is_ok() {
+            egui::Window::new("右键菜单预览")
+                .default_pos(egui::pos2(340.0, 130.0))
+                .show(&ctx, |ui| self.canvas_menu_ui(ui));
+            for (i, (title, kind)) in [
+                ("文件菜单", MenuKind::File),
+                ("编辑菜单", MenuKind::Edit),
+                ("页面菜单", MenuKind::Pages),
+                ("设置菜单", MenuKind::Settings),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                egui::Window::new(title)
+                    .default_pos(egui::pos2(600.0 + i as f32 * 225.0, 130.0))
+                    .resizable(false)
+                    .title_bar(false)
+                    .show(&ctx, |ui| {
+                        let _ = self.menu_body(ui, kind);
+                    });
+            }
+        }
+        if std::env::var("KURISU_ICON_SHEET").is_ok() {
+            egui::Window::new("图标总览")
+                .default_width(660.0)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    let mut all = icons::names();
+                    all.sort();
+                    let cols = 8;
+                    let cell = egui::vec2(80.0, 56.0);
+                    let rows = (all.len() + cols - 1) / cols;
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(cell.x * cols as f32, cell.y * rows as f32),
+                        egui::Sense::hover(),
+                    );
+                    for (i, name) in all.iter().enumerate() {
+                        let cx = rect.left() + (i % cols) as f32 * cell.x;
+                        let cy = rect.top() + (i / cols) as f32 * cell.y;
+                        let icon_rect = egui::Rect::from_center_size(
+                            egui::pos2(cx + cell.x * 0.5, cy + 24.0),
+                            egui::vec2(34.0, 34.0),
+                        );
+                        icons::paint(ui.painter(), icon_rect, name, ui.visuals().text_color());
+                        ui.painter().text(
+                            egui::pos2(cx + cell.x * 0.5, cy + 46.0),
+                            egui::Align2::CENTER_CENTER,
+                            *name,
+                            egui::FontId::proportional(9.0),
+                            ui.visuals().weak_text_color(),
+                        );
+                    }
+                });
+        }
+        self.help_window(&ctx);
+        self.pdfium_help_window(&ctx);
+        self.autosave_tick();
+        self.apply_cursor(&ctx);
+
+        if let (Some(b), Some(t0)) = (self.bench.as_mut(), bench_t0) {
+            b.frames += 1;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if b.frames > 3 {
+                b.sum_ms += ms;
+                b.max_ms = b.max_ms.max(ms);
+            }
+            if b.frames >= 63 {
+                eprintln!(
+                    "BENCH: frames={} avg_ms={:.2} max_ms={:.2} annots={}",
+                    b.frames,
+                    b.sum_ms / (b.frames - 3) as f64,
+                    b.max_ms,
+                    self.annot.items.len()
+                );
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+/// 平移一个形状。
+/// 手型工具的自定义光标位图（Photoshop 风格：张开手掌 / 握拳）。
+///
+/// 系统光标里没有「张开的手」，winit 还会把 Grab 映射成四向箭头，
+/// 所以这里内嵌 PNG，用 egui 的自定义光标通道显示。
+struct HandCursors {
+    /// 32px：100% 缩放
+    open_32: egui::CustomCursorImage,
+    closed_32: egui::CustomCursorImage,
+    /// 48px：高 DPI
+    open_48: egui::CustomCursorImage,
+    closed_48: egui::CustomCursorImage,
+}
+
+impl HandCursors {
+    fn load() -> Self {
+        Self {
+            open_32: cursor_image(include_bytes!("../assets/hand_open_32.png")),
+            closed_32: cursor_image(include_bytes!("../assets/hand_closed_32.png")),
+            open_48: cursor_image(include_bytes!("../assets/hand_open_48.png")),
+            closed_48: cursor_image(include_bytes!("../assets/hand_closed_48.png")),
+        }
+    }
+
+    /// 按 DPI 和按下状态取对应位图。
+    fn pick(&self, pixels_per_point: f32, down: bool) -> egui::CustomCursorImage {
+        let hi = pixels_per_point > 1.25;
+        match (hi, down) {
+            (false, false) => self.open_32.clone(),
+            (false, true) => self.closed_32.clone(),
+            (true, false) => self.open_48.clone(),
+            (true, true) => self.closed_48.clone(),
+        }
+    }
+}
+
+/// 把内嵌 PNG 转成 egui 的自定义光标（热点放在手掌中心）。
+fn cursor_image(png: &[u8]) -> egui::CustomCursorImage {
+    let img = image::load_from_memory(png)
+        .expect("内嵌光标位图损坏")
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    egui::CustomCursorImage {
+        rgba: std::sync::Arc::from(img.into_raw().into_boxed_slice()),
+        size: [w as u16, h as u16],
+        // 手掌中心：约 (52%, 62%)
+        hotspot: [
+            (w as f32 * 0.52).round() as u16,
+            (h as f32 * 0.62).round() as u16,
+        ],
+    }
+}
+
+/// 属性条的标称宽度。
+const PROPS_W: f32 = 238.0;
+/// 拾色器弹层大约需要的高度，属性条要给它留出空间。
+const PICKER_ROOM: f32 = 420.0;
+
+/// 计算属性条该放在哪里：不压住图形、不出窗口，并尽量给拾色器留出下方空间。
+/// 返回 (选择的方位, 位置)，方位 0上 1右 2左 3下，用于下次防抖。
+fn place_panel(
+    viewport: egui::Rect,
+    shape_rect: egui::Rect,
+    size: egui::Vec2,
+    slot: usize,
+) -> (usize, egui::Pos2) {
+    let gap = 10.0;
+    let candidates = [
+        egui::pos2(shape_rect.left(), shape_rect.top() - size.y - gap),
+        egui::pos2(shape_rect.right() + gap, shape_rect.top()),
+        egui::pos2(shape_rect.left() - size.x - gap, shape_rect.top()),
+        egui::pos2(shape_rect.left(), shape_rect.bottom() + gap),
+    ];
+    let inside = |p: egui::Pos2| viewport.contains_rect(egui::Rect::from_min_size(p, size));
+    let clear = |p: egui::Pos2| !egui::Rect::from_min_size(p, size).intersects(shape_rect);
+    let room_below = |p: egui::Pos2| p.y + size.y + PICKER_ROOM <= viewport.bottom();
+
+    // 1) 不压图形、不出窗口、还给拾色器留够下方空间
+    for k in 0..4 {
+        let i = (slot + k) % 4;
+        if inside(candidates[i]) && clear(candidates[i]) && room_below(candidates[i]) {
+            return (i, candidates[i]);
+        }
+    }
+    // 2) 只要求不压图形、不出窗口
+    for k in 0..4 {
+        let i = (slot + k) % 4;
+        if inside(candidates[i]) && clear(candidates[i]) {
+            return (i, candidates[i]);
+        }
+    }
+    // 3) 兜底：夹进窗口（图形几乎铺满时允许重叠）
+    let p = candidates[0];
+    let max_y = (viewport.bottom() - size.y - 6.0).max(viewport.top() + 6.0);
+    let max_x = (viewport.right() - size.x - 6.0).max(viewport.left() + 6.0);
+    (
+        0,
+        egui::pos2(
+            p.x.clamp(viewport.left() + 6.0, max_x),
+            p.y.clamp(viewport.top() + 6.0, max_y),
+        ),
+    )
+}
+
+/// 各模式的鼠标光标：标注=箭头/十字，手型=手（拖动时抓握），选字=I 形。
+fn mode_cursor(tool: Tool, _down: bool) -> egui::CursorIcon {
+    match tool {
+        // Windows 上 winit 把 Grab/Grabbing 映射成 IDC_SIZEALL（四向箭头，像个罗盘），
+        // 所以在 Windows 用 Pointer（IDC_HAND，手形）才是真正的"手"。
+        Tool::Hand => egui::CursorIcon::PointingHand,
+        Tool::TextSelect => egui::CursorIcon::Text,
+        Tool::Select => egui::CursorIcon::Default,
+        _ => egui::CursorIcon::Crosshair,
+    }
+}
+
+/// 页面内坐标的旋转（原点在页面左上角，y 向下）。
+///
+/// `size` 是**未旋转**的页面尺寸（像素或点都行）；`rotation` 取 0/90/180/270，
+/// 表示把页面顺时针转多少度显示。返回值仍在"转后"的页面框内。
+pub(crate) fn rot_in_page(size: egui::Vec2, rotation: u16, p: egui::Pos2) -> egui::Pos2 {
+    match rotation % 360 {
+        90 => egui::pos2(size.y - p.y, p.x),
+        180 => egui::pos2(size.x - p.x, size.y - p.y),
+        270 => egui::pos2(p.y, size.x - p.x),
+        _ => p,
+    }
+}
+
+/// `rot_in_page` 的逆运算。
+fn unrot_in_page(size: egui::Vec2, rotation: u16, p: egui::Pos2) -> egui::Pos2 {
+    match rotation % 360 {
+        90 => egui::pos2(p.y, size.y - p.x),
+        180 => egui::pos2(size.x - p.x, size.y - p.y),
+        270 => egui::pos2(size.x - p.y, p.x),
+        _ => p,
+    }
+}
+
+/// 指针是否落在浮动窗（属性面板 / 文字编辑）上。
+///
+/// 只有这两个窗会挡住画布；画布本身绝不能被算成「在 UI 上」。
+fn over_floating(rects: &[Option<egui::Rect>], pos: Option<egui::Pos2>) -> bool {
+    let Some(pos) = pos else { return false };
+    rects
+        .iter()
+        .flatten()
+        .any(|r| r.contains(pos))
+}
+
+/// 标注类型的中文名（用于属性窗标题）。
+pub(crate) fn shape_kind_label(shape: &Shape) -> &'static str {
+    match shape {
+        Shape::Rect { .. } => "矩形",
+        Shape::Symbol { .. } => "图库符号",
+        Shape::Ellipse { .. } => "椭圆",
+        Shape::Line { .. } => "线段",
+        Shape::Arrow { .. } => "箭头",
+        Shape::Polyline { .. } => "折线",
+        Shape::Polygon { .. } => "多边形",
+        Shape::Label { .. } => "标签",
+        Shape::Freehand { .. } => "自由绘制",
+        Shape::Text { .. } => "文字",
+        Shape::MeasureLen { .. } => "测长",
+        Shape::MeasureArea { .. } => "测面积",
+        Shape::Dimension { .. } => "尺寸",
+        Shape::TextMark { kind, .. } => kind.label(),
+    }
+}
+
+pub(crate) fn translate_shape(shape: &mut Shape, dx: f32, dy: f32) {
+    let mv = |p: &mut Pt| {
+        p.x += dx;
+        p.y += dy;
+    };
+    match shape {
+        Shape::Rect { a, b }
+        | Shape::Ellipse { a, b }
+        | Shape::Line { a, b, .. }
+        | Shape::Arrow { a, b, .. }
+        | Shape::Symbol { a, b, .. }
+        => {
+            mv(a);
+            mv(b);
+        }
+        Shape::Polyline { points, .. }
+        | Shape::Polygon { points, .. }
+        | Shape::Freehand { points } => {
+            for p in points.iter_mut() {
+                mv(p);
+            }
+        }
+        Shape::Label { pos, anchor, .. } => {
+            mv(pos);
+            mv(anchor);
+        }
+        Shape::Text { pos, .. } => mv(pos),
+        Shape::TextMark { rects, .. } => {
+            for (a, b) in rects.iter_mut() {
+                mv(a);
+                mv(b);
+            }
+        }
+        Shape::MeasureLen { points }
+        | Shape::MeasureArea { points, .. } => {
+            for p in points.iter_mut() {
+                mv(p);
+            }
+        }
+        Shape::Dimension { a, b, .. } => {
+            mv(a);
+            mv(b);
+        }
+    }
+}
+
+/// 判断形状是否退化（太小，不值得保留）。
+pub(crate) fn is_degenerate(shape: &Shape) -> bool {
+    match shape {
+        Shape::Rect { a, b }
+        | Shape::Ellipse { a, b }
+        | Shape::Line { a, b, .. }
+        | Shape::Arrow { a, b, .. }
+        | Shape::Symbol { a, b, .. }
+        => (a.x - b.x).abs() < 1.5 && (a.y - b.y).abs() < 1.5,
+        Shape::Polyline { points, .. } => points.len() < 2,
+        Shape::Polygon { points, .. } => points.len() < 3,
+        Shape::Freehand { points } => points.len() < 2,
+        Shape::Label { .. } | Shape::Text { .. } => false,
+        Shape::MeasureLen { points } => points.len() < 2,
+        Shape::MeasureArea { points, .. } => points.len() < 3,
+        Shape::Dimension { a, b, .. } => a.dist(b) < 1.5,
+        // 文字标记只要有一行就算有效
+        Shape::TextMark { rects, .. } => rects.is_empty(),
+    }
+}
+
+/// 矩形四个角点（闭合）。
+pub(crate) fn rect_pts(r: egui::Rect) -> Vec<egui::Pos2> {
+    vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+}
+
+/// 椭圆采样点。
+pub(crate) fn ellipse_pts(rect: egui::Rect, n: usize) -> Vec<egui::Pos2> {
+    let c = rect.center();
+    let r = rect.size() * 0.5;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / n as f32 * std::f32::consts::TAU;
+            egui::pos2(c.x + r.x * t.cos(), c.y + r.y * t.sin())
+        })
+        .collect()
+}
+
+/// 云线浪的半径（屏幕像素）。
+pub(crate) fn cloud_bump(scale: f32, style: &Style) -> f32 {
+    (10.0 * scale * style.cloud_scale).clamp(5.0, 160.0)
+}
+
+/// 闭合矩形四角（不重复首点）。
+pub(crate) fn rect_pts_closed(r: egui::Rect) -> Vec<egui::Pos2> {
+    vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+}
+
+/// 把任意闭合折线变成"修订云线"：每条边等分，每段向外画一个半圆浪。
+/// 向外 = 远离图形重心。
+pub(crate) fn cloud_path(points: &[egui::Pos2], bump: f32) -> Vec<egui::Pos2> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let bump = bump.max(3.0);
+    let n = points.len();
+    let mut center = egui::Vec2::ZERO;
+    for p in points {
+        center += p.to_vec2();
+    }
+    center /= n as f32;
+    let center = egui::pos2(center.x, center.y);
+
+    let mut out = Vec::new();
+    for i in 0..n {
+        let p0 = points[i];
+        let p1 = points[(i + 1) % n];
+        let chord = p1 - p0;
+        let seg = chord.length();
+        if seg < 1e-3 {
+            continue;
+        }
+        let dir = chord / seg;
+        let mid = p0.lerp(p1, 0.5);
+        let mut nrm = egui::vec2(-dir.y, dir.x);
+        if nrm.dot(mid - center) < 0.0 {
+            nrm = -nrm;
+        }
+        // 每段一个半圆：段长约 2×半径
+        let steps = (seg / (bump * 2.0)).round().max(1.0) as usize;
+        let arc_pts = 8;
+        for k in 0..steps {
+            let t0 = k as f32 / steps as f32;
+            let t1 = (k + 1) as f32 / steps as f32;
+            let a = p0 + chord * t0;
+            let b = p0 + chord * t1;
+            let c = a.lerp(b, 0.5);
+            let r = (b - a).length() * 0.5;
+            for s in 0..arc_pts {
+                let ang = std::f32::consts::PI * (s as f32 / arc_pts as f32);
+                out.push(egui::pos2(
+                    c.x - dir.x * r * ang.cos() + nrm.x * r * ang.sin(),
+                    c.y - dir.y * r * ang.cos() + nrm.y * r * ang.sin(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+
+/// 标签引线在文字框上的引脚位置。
+pub(crate) fn label_pin_point(r: egui::Rect, target: egui::Pos2, pin: PinPos) -> egui::Pos2 {
+    let side = match pin {
+        PinPos::Auto => {
+            let d = target - r.center();
+            if d.x.abs() > d.y.abs() {
+                if d.x >= 0.0 {
+                    PinPos::Right
+                } else {
+                    PinPos::Left
+                }
+            } else if d.y >= 0.0 {
+                PinPos::Bottom
+            } else {
+                PinPos::Top
+            }
+        }
+        p => p,
+    };
+    let pad = 2.0;
+    match side {
+        PinPos::Left => egui::pos2(r.left(), target.y.clamp(r.top() + pad, r.bottom() - pad)),
+        PinPos::Right => egui::pos2(r.right(), target.y.clamp(r.top() + pad, r.bottom() - pad)),
+        PinPos::Top => egui::pos2(target.x.clamp(r.left() + pad, r.right() - pad), r.top()),
+        PinPos::Bottom => egui::pos2(target.x.clamp(r.left() + pad, r.right() - pad), r.bottom()),
+        PinPos::Auto => r.center(),
+    }
+}
+
+/// 计算虚线在屏幕上的 (实线段, 间隔) 像素长度。
+///
+/// 关键：间隔按屏幕像素算并夹紧，绝不随线宽/缩放成比例缩小。
+/// 否则线宽 0.5、缩放 0.2 时间隔会小到 0.4px，一条长线要画几十万个小段，
+/// 每帧重算重绘会把 UI 卡死。
+pub(crate) fn dash_param(line_style: LineStyle, width_px: f32) -> Option<(f32, f32)> {
+    let (on, off) = line_style.dash_pattern()?;
+    let unit = width_px.max(1.0).clamp(1.0, 4.0);
+    Some((
+        (on * unit).clamp(2.0, 24.0),
+        (off * unit).clamp(2.0, 24.0),
+    ))
+}
+
+/// 把折线按虚线样式切成线段（纯函数，便于测试）。
+///
+/// 为了避免极端参数（间隔极小、线段极长）产生海量小段把 UI 卡死，
+/// 设有硬性最小周期与总段数预算：预算用尽后剩余部分不再细分，
+/// 由调用方按实线补画。
+fn dash_segments(pts: &[egui::Pos2], dash: (f32, f32), budget: usize) -> Vec<[egui::Pos2; 2]> {
+    let on = dash.0.max(1.0) as f64;
+    let off = dash.1.max(1.0) as f64;
+    let period = (on + off).max(3.0);
+    let mut segs: Vec<[egui::Pos2; 2]> = Vec::new();
+    // 累计弧长始终折回一个周期内，避免长折线累计到很大后 f32 精度不够、
+    // 步进量小于该数量级的最小间隔而“原地踏步”造成死循环。
+    let mut acc: f64 = 0.0;
+    for w in pts.windows(2) {
+        let (p0, p1) = (w[0], w[1]);
+        let d = p1 - p0;
+        let seg = d.length() as f64;
+        if seg < 1e-4 {
+            continue;
+        }
+        let dirx = d.x as f64 / seg;
+        let diry = d.y as f64 / seg;
+        let mut t = 0.0f64;
+        // 硬性迭代上限：每像素最多推进一次，彻底杜绝任何浮点不前进的死循环
+        let max_iter = seg as usize + 4;
+        let mut iter = 0usize;
+        while t < seg && segs.len() < budget && iter < max_iter {
+            iter += 1;
+            let phase = acc % period;
+            let step = if phase < on {
+                let draw = (on - phase).min(seg - t);
+                let a = egui::pos2(
+                    (p0.x as f64 + dirx * t) as f32,
+                    (p0.y as f64 + diry * t) as f32,
+                );
+                let b = egui::pos2(
+                    (p0.x as f64 + dirx * (t + draw)) as f32,
+                    (p0.y as f64 + diry * (t + draw)) as f32,
+                );
+                segs.push([a, b]);
+                draw
+            } else {
+                (period - phase).min(seg - t)
+            };
+            let step = step.max(f64::MIN_POSITIVE);
+            t += step;
+            acc = (acc + step) % period;
+        }
+        if segs.len() >= budget {
+            break;
+        }
+    }
+    segs
+}
+
+/// 按虚线样式绘制折线：先切成线段，超出预算则把剩余部分画成实线。
+pub(crate) fn paint_dashed(
+    painter: &egui::Painter,
+    pts: Vec<egui::Pos2>,
+    width: f32,
+    color: egui::Color32,
+    dash: (f32, f32),
+) {
+    const MAX_DASH_SEGMENTS: usize = 600;
+    let stroke = egui::Stroke::new(width, color);
+    let segs = dash_segments(&pts, dash, MAX_DASH_SEGMENTS);
+    let done = segs.len() >= MAX_DASH_SEGMENTS;
+    for s in &segs {
+        painter.line_segment(*s, stroke);
+    }
+    if done {
+        // 预算用尽：从最后一段的终点到折线末尾补一条实线
+        if let Some(last) = pts.last() {
+            let tail_start = segs.last().map(|s| s[1]).unwrap_or(*last);
+            if tail_start.distance(*last) > 0.5 {
+                painter.line_segment([tail_start, *last], stroke);
+            }
+        }
+    }
+}
+
+/// 去掉相邻重复点（逐边采样拼接时会重复端点）。
+pub(crate) fn dedup_pos(pts: Vec<egui::Pos2>) -> Vec<egui::Pos2> {
+    let mut out: Vec<egui::Pos2> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if out
+            .last()
+            .map(|q| (q.x - p.x).abs() > 0.01 || (q.y - p.y).abs() > 0.01)
+            .unwrap_or(true)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// 画箭头头部。
+pub(crate) fn paint_arrow_head(
+    painter: &egui::Painter,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    stroke: egui::Stroke,
+) {
+    let dir = to - from;
+    let len = dir.length();
+    if len < 1e-3 {
+        return;
+    }
+    let unit = dir / len;
+    let perp = egui::vec2(-unit.y, unit.x);
+    let head = (len * 0.18).clamp(6.0, 18.0);
+    let p1 = to - unit * head + perp * head * 0.5;
+    let p2 = to - unit * head - perp * head * 0.5;
+    painter.line_segment([p1, to], stroke);
+    painter.line_segment([p2, to], stroke);
+}
+
+#[cfg(test)]
+mod dash_tests {
+    use kurisupdf::geometry;
+    use super::*;
+    use eframe::egui;
+
+    fn tiny_dash_long_line() -> Vec<egui::Pos2> {
+        vec![egui::pos2(0.0, 0.0), egui::pos2(4000.0, 0.0)]
+    }
+
+    #[test]
+    fn dash_segments_bounded_for_tiny_intervals() {
+        // 线宽 0.5、缩放 0.2 时老代码的间隔约 0.4px；这里直接给最小参数
+        let segs = dash_segments(&tiny_dash_long_line(), (0.8 * 1.0, 2.0 * 1.0 * 0.2), 600);
+        assert!(segs.len() <= 600, "段数必须受预算约束，实际 {}", segs.len());
+        assert!(segs.len() > 20, "点线仍应可见，实际 {}", segs.len());
+    }
+
+    /// 复刻旧实现的步进逻辑（f32、无预算），返回 (迭代次数, 到达位置)。
+    fn legacy_steps(seg: f32, on: f32, off: f32, cap: usize, scale_off: f32) -> (usize, f32) {
+        let on = on * 1.0f32;
+        let off = off * 1.0f32 * scale_off;
+        let period = (on + off).max(0.5);
+        let mut acc = 0.0f32;
+        let mut t = 0.0f32;
+        let mut it = 0usize;
+        while t < seg && it < cap {
+            it += 1;
+            let phase = acc % period;
+            if phase < on {
+                let draw = (on - phase).min(seg - t);
+                t += draw;
+                acc += draw;
+            } else {
+                let skip = (period - phase).min(seg - t);
+                t += skip;
+                acc += skip;
+            }
+        }
+        (it, t)
+    }
+
+    /// 回归测试：旧实现里 f32 步进量小于该数量级的最小间隔时会原地踏步，
+    /// 形成死循环（这就是「点线」假死的真正原因）。
+    #[test]
+    fn legacy_dash_algorithm_stalls_regression() {
+        let cap = 2_000_000;
+        let (it, t) = legacy_steps(1000.0, 0.8, 2.0, cap, 0.2);
+        assert!(it >= cap, "旧实现应在 {t} 处卡死，实际迭代 {it} 次就结束了？");
+        assert!(t < 10.0, "旧实现卡在很近的位置：{t}");
+    }
+
+    /// 新实现必须对超长单段也能在有限时间内结束，并且段数受预算约束。
+    #[test]
+    fn dash_segments_terminates_on_huge_segment() {
+        let line = vec![egui::pos2(0.0, 0.0), egui::pos2(1_000_000.0, 0.0)];
+        let t0 = std::time::Instant::now();
+        let segs = dash_segments(&line, (0.8, 2.0), 600);
+        let dt = t0.elapsed();
+        assert_eq!(segs.len(), 600, "应画满预算后停止");
+        assert!(dt.as_millis() < 200, "百万像素单段耗时 {:?}", dt);
+        // 每段都必须有正长度
+        for s in &segs {
+            assert!(s[0].distance(s[1]) > 1e-4);
+        }
+    }
+
+    #[test]
+    fn dash_segments_never_zero_length() {
+        for dash in [(0.0, 0.0), (0.01, 0.01), (0.8, 2.0)] {
+            let segs = dash_segments(&tiny_dash_long_line(), dash, 600);
+            for s in &segs {
+                assert!(s[0].distance(s[1]) > 1e-4, "不能出现零长段，dash={dash:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dash_segments_terminates_quickly() {
+        // 极端参数下也必须在毫秒级返回（防止再次假死）
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            let _ = dash_segments(&tiny_dash_long_line(), (0.01, 0.01), 600);
+        }
+        assert!(
+            start.elapsed().as_millis() < 500,
+            "50 次极端虚线切分耗时 {:?}，过慢",
+            start.elapsed()
+        );
+    }
+
+    /// 端到端：真跑一帧 egui，统计画布上的图元数量，确保不会爆炸。
+    #[test]
+    fn dotted_line_frame_shape_count_bounded() {
+        let ctx = egui::Context::default();
+        let dots = tiny_dash_long_line();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_dashed(ui.painter(), dots.clone(), 0.5, egui::Color32::RED, (0.8, 0.4));
+        });
+        let shapes = output.shapes.len();
+        // 测试里没有渲染后端，需显式清掉纹理增量，否则 Drop 会 debug_assert
+        output.textures_delta.clear();
+        assert!(shapes < 800, "一帧图元数量过多：{shapes}");
+        assert!(shapes > 10, "点线仍然应该画出来：{shapes}");
+    }
+
+    #[test]
+    fn dash_param_is_safe_across_widths_and_zooms() {
+        for ls in LineStyle::ALL {
+            for w in [0.5f32, 1.0, 2.0, 8.0, 24.0, 100.0] {
+                if let Some((on, off)) = dash_param(ls, w) {
+                    assert!(
+                        (2.0..=24.0).contains(&on) && (2.0..=24.0).contains(&off),
+                        "{ls:?} w={w} 参数越界: on={on} off={off}"
+                    );
+                    assert!(on + off >= 4.0, "周期过小会炸图元: {on}+{off}");
+                }
+            }
+        }
+        assert!(dash_param(LineStyle::Solid, 1.0).is_none());
+    }
+
+    /// 真实场景：整页尺寸的闭合点线多边形（多段、含长边）一帧的图元数量必须有界。
+    #[test]
+    fn dotted_polygon_frame_shape_count_bounded() {
+        let mut pts = Vec::new();
+        for i in 0..40 {
+            let a = i as f32 / 40.0 * std::f32::consts::TAU;
+            pts.push(egui::pos2(1000.0 + 900.0 * a.cos(), 700.0 + 600.0 * a.sin()));
+        }
+        pts.push(pts[0]);
+        let dash = dash_param(LineStyle::Dotted, 0.5).unwrap();
+        assert!(dash.0 + dash.1 >= 4.0);
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_dashed(ui.painter(), pts.clone(), 0.5, egui::Color32::RED, dash);
+        });
+        let shapes = output.shapes.len();
+        output.textures_delta.clear();
+        assert!(shapes < 900, "整页点线图元爆炸：{shapes}");
+    }
+
+    /// 回归：指针停在浮动窗上时必须被识别为「在 egui 上」，
+    /// 否则点属性面板会被当成点画布 → 取消选中 → 属性改动丢失。
+    #[test]
+    fn pointer_over_window_is_detected() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+
+        let mk = |pos: egui::Pos2| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw
+        };
+
+        // 第 1 帧：建立窗口
+        let mut out = ctx.run_ui(mk(egui::pos2(120.0, 120.0)), |ui| {
+            egui::Window::new("w")
+                .fixed_pos(egui::pos2(100.0, 100.0))
+                .fixed_size(egui::vec2(300.0, 200.0))
+                .show(ui.ctx(), |ui| {
+                    ui.label("x");
+                });
+        });
+        out.textures_delta.clear();
+
+        // 第 2 帧：指针在窗口内
+        let mut over_window = false;
+        let mut out = ctx.run_ui(mk(egui::pos2(120.0, 120.0)), |ui| {
+            egui::Window::new("w")
+                .fixed_pos(egui::pos2(100.0, 100.0))
+                .fixed_size(egui::vec2(300.0, 200.0))
+                .show(ui.ctx(), |ui| {
+                    ui.label("x");
+                });
+            over_window = ui.ctx().is_pointer_over_egui();
+        });
+        out.textures_delta.clear();
+        assert!(over_window, "指针在浮动窗上应判定为 over egui");
+
+        // 第 3 帧：指针在画布空白处
+        let mut out = ctx.run_ui(mk(egui::pos2(700.0, 550.0)), |ui| {
+            egui::Window::new("w")
+                .fixed_pos(egui::pos2(100.0, 100.0))
+                .fixed_size(egui::vec2(300.0, 200.0))
+                .show(ui.ctx(), |ui| {
+                    ui.label("x");
+                });
+            let _ = ui.ctx().is_pointer_over_egui();
+        });
+        out.textures_delta.clear();
+        let mut over_canvas = false;
+        let mut out = ctx.run_ui(mk(egui::pos2(700.0, 550.0)), |ui| {
+            egui::Window::new("w")
+                .fixed_pos(egui::pos2(100.0, 100.0))
+                .fixed_size(egui::vec2(300.0, 200.0))
+                .show(ui.ctx(), |ui| {
+                    ui.label("x");
+                });
+            over_canvas = ui.ctx().is_pointer_over_egui();
+        });
+        out.textures_delta.clear();
+        assert!(!over_canvas, "指针在画布空白处不应判定为 over egui");
+    }
+
+    /// 构造一个不依赖 pdfium/窗口的 PdfApp，用于测试交互逻辑。
+    fn test_app() -> PdfApp {
+        PdfApp {
+            pdfium: None,
+            doc: None,
+            rotation: 0,
+            show_settings: false,
+            show_symbols: false,
+            pending_symbol: None,
+            symbol_category: None,
+            page_index: 0,
+            page_count: 1,
+            page_dims: vec![(612.0, 792.0)],
+            dims_known: vec![true],
+            pdf_annots_scanned: std::collections::HashSet::new(),
+            scale: 1.0,
+            offset: egui::Vec2::ZERO,
+            scroll_y: 0.0,
+            renderer: render::Renderer::new(),
+            region_renderer: render::RegionRenderer::new(),
+            symbols: kurisupdf::symbols::SymbolLibrary::builtin(),
+            page_textures: HashMap::new(),
+            region_tex: HashMap::new(),
+            region_requested: HashMap::new(),
+            color_refill: None,
+            color_refill_cell: std::cell::Cell::new(None),
+            region_unavailable: false,
+            region_sent_at: None,
+            requested: HashMap::new(),
+            last_viewport: egui::Rect::NOTHING,
+            sidebar: sidebar::Sidebar::new(),
+            show_sidebar: false,
+            continuous_mode: false,
+            search: search::SearchState::new(),
+            annot: AnnotStore::new(),
+            drag: None,
+            bench: None,
+            props_rect: None,
+            editor_rect: None,
+            menu_rect: None,
+            show_pdf_annots: true,
+            calib_first: None,
+            calib_dialog: None,
+            saved_hash: 0,
+            dim_first: None,
+            snap_hint: None,
+            snap_enabled: true,
+            last_modifiers: egui::Modifiers::default(),
+            pdfium_help_dismissed: false,
+            theme_dark: true,
+            title_sent: false,
+            frame_ready: false,
+            scale_ratio: 100.0,
+            scale_mode: ScaleMode::Pick,
+            opened_at: None,
+            pick_color: None,
+            app_icon_tex: HashMap::new(),
+            open_requested: false,
+            show_shortcuts: false,
+            shortcuts_filter: String::new(),
+            doc_gen: 0,
+            tabs: Vec::new(),
+            active_tab: 0,
+            annot_clip: Vec::new(),
+            password: None,
+            working: None,
+            pending_close: None,
+            close_confirm: false,
+            close_allowed: false,
+            pwd_dialog: None,
+            page_dialog: None,
+            theme_applied: None,
+            ui_scale: 1.0,
+            show_annot_list: false,
+            show_help: false,
+            doc_path: None,
+            save_path: None,
+            save_dirty: None,
+            pointer_pos: None,
+            pointer_down: false,
+            cursors: HandCursors::load(),
+            status_time: None,
+            props_more: false,
+            props_slot: 0,
+            text_editor: None,
+            snap_frames: 0,
+            textsel: textsel::TextSel::default(),
+            chars_cache: HashMap::new(),
+            status: String::new(),
+        }
+    }
+
+    /// 端到端回归：矩形工具「按下 → 拖动 → 松开」必须真的生成一个标注。
+    /// （上一版因为指针门控写错，所有标注操作都被吞掉了。）
+    #[test]
+    fn drawing_a_rect_creates_annotation() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Rect;
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+
+        let p0 = egui::pos2(220.0, 220.0);
+        let p1 = egui::pos2(380.0, 320.0);
+        assert!(app.handle_annotation_input(avail, Some(p0), true, false, true, false));
+        assert!(app.annot.draft.is_some(), "按下后应有草稿");
+        app.handle_annotation_input(avail, Some(p1), false, false, true, false);
+        app.handle_annotation_input(avail, Some(p1), false, false, false, true);
+
+        assert_eq!(app.annot.items.len(), 1, "松开后应生成一个标注");
+        assert!(matches!(app.annot.items[0].shape, Shape::Rect { .. }));
+        assert_eq!(app.annot.selected, Some(app.annot.items[0].id));
+    }
+
+    /// 建筑图库：选一个符号后点画布，必须生成 `Shape::Symbol` 标注（连续放）。
+    #[test]
+    fn placing_a_symbol_creates_symbol_annotation() {
+        let mut app = test_app();
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let Some(def) = app.symbols.all().first().cloned() else {
+            return; // 图库空了就跳过
+        };
+        app.pending_symbol = Some(def.id.clone());
+        app.annot.tool = Tool::Select;
+
+        assert!(app.handle_annotation_input(
+            avail,
+            Some(egui::pos2(400.0, 300.0)),
+            true,
+            false,
+            true,
+            false
+        ));
+        assert_eq!(app.annot.items.len(), 1, "点一下就放一个符号");
+        match &app.annot.items[0].shape {
+            Shape::Symbol { id, a, b } => {
+                assert_eq!(id, &def.id);
+                assert!((b.x - a.x).abs() > 10.0, "放置框不该退化");
+            }
+            other => panic!("放出来的不是符号：{other:?}"),
+        }
+        // 连续放：再点一次又多一个
+        app.handle_annotation_input(avail, Some(egui::pos2(500.0, 340.0)), true, false, true, false);
+        assert_eq!(app.annot.items.len(), 2, "保持选中时可以连续放");
+        // Esc 由快捷键处理；这里确认清除后不再落位
+        app.pending_symbol = None;
+        app.handle_annotation_input(avail, Some(egui::pos2(560.0, 380.0)), true, false, true, false);
+        assert_eq!(app.annot.items.len(), 2, "取消后不该再落位");
+    }
+
+    /// 端到端回归：选中已有标注后，改样式必须落到标注上。
+    #[test]
+    fn style_edit_after_select_reaches_annotation() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Rect;
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let p0 = egui::pos2(220.0, 220.0);
+        let p1 = egui::pos2(380.0, 320.0);
+        app.handle_annotation_input(avail, Some(p0), true, false, true, false);
+        app.handle_annotation_input(avail, Some(p1), false, false, true, false);
+        app.handle_annotation_input(avail, Some(p1), false, false, false, true);
+        let id = app.annot.items[0].id;
+
+        // 选择工具下点中图形 → 同步样式到面板
+        app.annot.tool = Tool::Select;
+        app.handle_annotation_input(avail, Some(egui::pos2(300.0, 270.0)), true, false, true, false);
+        assert_eq!(app.annot.selected, Some(id));
+
+        // 属性窗里改描边 + 填充
+        app.annot.style.stroke = [1, 2, 3];
+        app.annot.style.fill = Some([9, 8, 7]);
+        app.annot.apply_style_to_selected();
+
+        let a = app.annot.get(id).unwrap();
+        assert_eq!(a.style.stroke, [1, 2, 3], "描边改动应落到标注上");
+        assert_eq!(a.style.fill, Some([9, 8, 7]), "填充改动应落到标注上");
+    }
+
+    /// 回归：拖动图形要跟手，且指针拖出画布再回来不能跳。
+    #[test]
+    fn dragging_shape_follows_pointer_without_jumps() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Rect;
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+
+        // 画一个矩形：PDF (100,600)-(200,700) → 屏幕 (200,192)-(300,292)
+        let p0 = egui::pos2(200.0, 192.0);
+        let p1 = egui::pos2(300.0, 292.0);
+        app.handle_annotation_input(avail, Some(p0), true, false, true, false);
+        app.handle_annotation_input(avail, Some(p1), false, false, true, false);
+        app.handle_annotation_input(avail, Some(p1), false, false, false, true);
+        let id = app.annot.items[0].id;
+
+        let center = |app: &PdfApp| {
+            let (a, b) = app.annot.get(id).unwrap().shape.bounds();
+            ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+        };
+        let start = center(&app);
+
+        // 按下矩形中心并向下拖 5 帧，每帧 10px
+        app.annot.tool = Tool::Select;
+        let mut y = 242.0;
+        app.handle_annotation_input(avail, Some(egui::pos2(250.0, y)), true, false, true, false);
+        for _ in 0..5 {
+            y += 10.0;
+            app.handle_annotation_input(avail, Some(egui::pos2(250.0, y)), false, false, true, false);
+        }
+        let moved = center(&app);
+        // 屏幕下移 50px = PDF y 减少 50
+        assert!(
+            (start.1 - moved.1 - 50.0).abs() < 0.5,
+            "拖动应跟手：Δy={}",
+            start.1 - moved.1
+        );
+
+        // 拖出画布（远超底部）→ 被夹在画布边缘，不应该继续飞
+        app.handle_annotation_input(avail, Some(egui::pos2(250.0, 5000.0)), false, false, true, false);
+        let edge = center(&app);
+        assert!(edge.1 < moved.1, "拖出画布时应继续跟到边缘");
+
+        // 指针从边缘（700）回到 300：图形应连续地跟着回移 400，而不是跳到别处
+        app.handle_annotation_input(avail, Some(egui::pos2(250.0, 300.0)), false, false, true, false);
+        let back = center(&app);
+        assert!(
+            (back.1 - (edge.1 + 400.0)).abs() < 1.0,
+            "回到画布内应连续跟手：edge={} back={}",
+            edge.1,
+            back.1
+        );
+
+        app.handle_annotation_input(avail, Some(egui::pos2(250.0, 300.0)), false, false, false, true);
+        assert!(app.drag.is_none(), "松开后应结束拖拽");
+    }
+
+    /// 手型模式下点击画布不应该产生标注
+    #[test]
+    fn hand_tool_does_not_draw() {
+        let app = test_app();
+        assert_eq!(app.annot.tool, Tool::Select);
+        // 手型模式下 viewer 根本不会调用 handle_annotation_input；
+        // 这里验证工具本身不带绘制语义
+        assert!(!Tool::Hand.uses_page_annotation());
+        assert!(!Tool::TextSelect.uses_page_annotation());
+        assert!(Tool::Rect.uses_page_annotation());
+        assert!(Tool::Select.uses_page_annotation());
+    }
+
+    fn sel_app() -> PdfApp {
+        let mut app = test_app();
+        app.annot.tool = Tool::TextSelect;
+        // 两个假字符，覆盖 PDF (99..101, 691..693) 和 (109..111, 691..693)
+        let chars = vec![
+            textsel::CharBox {
+                ch: 'A',
+                left: 99.0,
+                bottom: 691.0,
+                right: 101.0,
+                top: 693.0,
+            },
+            textsel::CharBox {
+                ch: 'B',
+                left: 109.0,
+                bottom: 691.0,
+                right: 111.0,
+                top: 693.0,
+            },
+        ];
+        app.chars_cache.insert(app.textsel.page, std::sync::Arc::new(chars));
+        app
+    }
+
+    /// 剪贴板是全局资源，测试之间要串行
+    static CLIP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 选完文字（松开鼠标）要真的进系统剪贴板
+    #[test]
+    fn text_selection_copies_on_release() {
+        let _guard = CLIP_LOCK.lock().unwrap();
+        // **先**把用户原来的剪贴板内容存下来（后面要原样还回去）
+        let prev = clipboard::get_text();
+        // 屏幕锁定/被独占时系统剪贴板不可访问（连 PowerShell 都失败）：
+        // 这是环境不可用，跳过而不是误报失败
+        if !clipboard::set_text("SENTINEL") {
+            eprintln!("跳过：系统剪贴板当前不可访问");
+            return;
+        }
+        let ctx = egui::Context::default();
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            let mut app = sel_app();
+            // 按下：选中 A
+            app.handle_text_select(avail, Some(egui::pos2(200.0, 200.0)), true, true, false);
+            // 拖动：扩到 B
+            app.handle_text_select(avail, Some(egui::pos2(210.0, 200.0)), false, true, false);
+            // 松开：应当自动复制
+            app.handle_text_select(avail, Some(egui::pos2(210.0, 200.0)), false, false, true);
+            assert!(app.textsel.is_active(), "松开后选中状态应保留");
+        });
+        out.textures_delta.clear();
+
+        let got = clipboard::get_text();
+        if let Some(p) = prev {
+            let _ = clipboard::set_text(&p);
+        }
+        assert_eq!(got.as_deref(), Some("AB"), "松开时应把选中文字写进系统剪贴板");
+    }
+
+    /// Ctrl+C 也能复制
+    #[test]
+    fn ctrl_c_copies_selection() {
+        let _guard = CLIP_LOCK.lock().unwrap();
+        // **先**把用户原来的剪贴板内容存下来（后面要原样还回去）
+        let prev = clipboard::get_text();
+        // 屏幕锁定/被独占时系统剪贴板不可访问（连 PowerShell 都失败）：
+        // 这是环境不可用，跳过而不是误报失败
+        if !clipboard::set_text("SENTINEL") {
+            eprintln!("跳过：系统剪贴板当前不可访问");
+            return;
+        }
+
+        let ctx = egui::Context::default();
+        let mut modifiers = egui::Modifiers::default();
+        modifiers.command = true;
+        modifiers.ctrl = true;
+        let mut raw = egui::RawInput::default();
+        // egui 只从 ModifiersChanged 更新修饰键状态（Key 事件里带的不算）
+        raw.events.push(egui::Event::ModifiersChanged(modifiers));
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+
+        let mut out = ctx.run_ui(raw, |_ui| {
+            let mut app = sel_app();
+            app.textsel.anchor = Some(0);
+            app.textsel.focus = Some(1);
+            app.handle_keys(&ctx);
+        });
+        out.textures_delta.clear();
+
+        let got = clipboard::get_text();
+        if let Some(p) = prev {
+            let _ = clipboard::set_text(&p);
+        }
+        assert_eq!(got.as_deref(), Some("AB"), "Ctrl+C 应把选中文字写进系统剪贴板");
+    }
+
+    /// 端到端：真窗口流程（pdfium 从临时镜像读图）——插入空白页后
+    /// 页面数要立刻 +1，且新页能被 pdfium 渲染出来。
+    #[test]
+    fn inserted_page_shows_up_through_pdfium() {
+        let Some(pdfium) = locate_pdfium().and_then(|p| {
+            Pdfium::bind_to_library(&p).ok().map(Pdfium::new)
+        }) else {
+            eprintln!("跳过：没有 pdfium.dll");
+            return;
+        };
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
+        if !src.exists() {
+            eprintln!("跳过：缺少 test_bookmarks.pdf");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kurisupdf_e2e_page_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("drawing.pdf");
+        std::fs::copy(&src, &work).unwrap();
+        let before = std::fs::read(&work).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.pdfium = Some(Box::leak(Box::new(pdfium)));
+        app.open_pdf(&work, &ctx);
+        let pages = app.page_count;
+        assert!(pages >= 2);
+        // 工作副本是延迟创建的：只是看的时候不该花几百毫秒去解析整份 PDF
+        assert!(app.working.is_none(), "打开时不该建工作副本");
+        app.page_index = 0;
+        app.insert_blank_page(&ctx);
+        assert!(app.working.is_some(), "真正改页面时才建工作副本");
+
+        // 视图已经按新文档重建（来自临时镜像）
+        assert_eq!(app.page_count, pages + 1, "插入后页数要 +1");
+        assert_eq!(app.page_dims.len(), pages + 1);
+        // pdfium 真的能渲染新插入的那一页
+        let doc = app.doc.as_ref().unwrap();
+        let page = doc.pages().get(1).unwrap();
+        let cfg = PdfRenderConfig::new().set_target_width(200);
+        assert!(page.render_with_config(&cfg).is_ok(), "新页应该能渲染");
+        // 原文件依然没动
+        assert_eq!(std::fs::read(&work).unwrap(), before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 真的能键盘输入：把文字喂给 egui 事件流，编辑框要收进去；
+    /// 然后在画布上点一下，内容必须落到标注上（"文字没法输入"的完整回归）。
+    #[test]
+    fn typing_reaches_text_annotation() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Text;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        app.handle_annotation_input(avail, Some(egui::pos2(300.0, 300.0)), true, false, true, false);
+        let id = app.annot.selected.expect("应有新文字");
+
+        let ctx = egui::Context::default();
+        for frame in 0..3 {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            ));
+            if frame == 1 {
+                input.events.push(egui::Event::Text("ABC".into()));
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                app.text_editor_window(ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        let typed = app.text_editor.as_ref().map(|e| e.text.clone()).unwrap_or_default();
+        assert!(typed.contains("ABC"), "键盘输入应该进到编辑框，实际 {typed:?}");
+
+        // 点画布 = 确定
+        app.handle_annotation_input(avail, Some(egui::pos2(700.0, 700.0)), true, false, true, false);
+        assert!(app.text_editor.is_none(), "点画布后编辑框应关闭");
+        let text = app
+            .annot
+            .get(id)
+            .and_then(|a| a.shape.text().cloned())
+            .unwrap_or_default();
+        assert!(text.contains("ABC"), "点画布应把内容写进标注，实际 {text:?}");
+    }
+
+    /// 标签的引线端点（anchor）要能被拖走，且文字框不动。
+    #[test]
+    fn label_leader_endpoint_is_draggable() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Label;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        app.handle_annotation_input(avail, Some(egui::pos2(320.0, 260.0)), true, false, true, false);
+        let id = app.annot.selected.expect("应有新标签");
+        // 先结束文字编辑（放置后会自动打开编辑框）
+        app.handle_annotation_input(avail, Some(egui::pos2(800.0, 800.0)), true, false, true, false);
+        app.annot.selected = Some(id);
+        let (pos0, anchor0) = match &app.annot.get(id).unwrap().shape {
+            Shape::Label { pos, anchor, .. } => (*pos, *anchor),
+            _ => unreachable!(),
+        };
+        let start = app.pdf_to_screen(0, anchor0, avail).unwrap();
+        let target = start + egui::vec2(40.0, 30.0);
+
+        // 按下 → 拖动 → 松开
+        app.handle_annotation_input(avail, Some(start), true, false, true, false);
+        assert!(app.drag.is_some(), "应当抓住了一个手柄");
+        app.handle_annotation_input(avail, Some(target), false, false, true, false);
+        app.handle_annotation_input(avail, Some(target), false, false, false, true);
+
+        let (pos1, anchor1) = match &app.annot.get(id).unwrap().shape {
+            Shape::Label { pos, anchor, .. } => (*pos, *anchor),
+            _ => unreachable!(),
+        };
+        assert!(anchor1.dist(&anchor0) > 5.0, "引线端点应该被拖动了");
+        assert!(pos1.dist(&pos0) < 0.5, "文字框不该跟着动");
+    }
+
+    /// 拖旋转手柄：标注真的转起来了，转完还能命中到新位置。
+    #[test]
+    fn dragging_rotation_handle_turns_annotation() {
+        let mut app = test_app();
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        // 放一个矩形
+        let id = app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 200.0),
+            },
+            Style::default(),
+        );
+        app.annot.selected = Some(id);
+
+        // 旋转手柄在包围盒上边中点上方 26px
+        let up = 26.0 / app.scale.max(1e-6);
+        let (_, hp) = app.annot.rotation_handle(0, up).unwrap();
+        let start = app.pdf_to_screen(0, hp, avail).unwrap();
+        let center = app.pdf_to_screen(0, app.annot.get(id).unwrap().center(), avail).unwrap();
+        // 从正上方拖到正右方 = 顺时针 90°
+        let target = center + (start - center).rot90();
+
+        app.handle_annotation_input(avail, Some(start), true, false, true, false);
+        assert!(matches!(app.drag.as_ref().map(|d| &d.kind), Some(DragKind::Rotate { .. })), "应抓住旋转手柄");
+        app.handle_annotation_input(avail, Some(target), false, false, true, false);
+        app.handle_annotation_input(avail, Some(target), false, false, false, true);
+
+        let rot = app.annot.get(id).unwrap().rot;
+        assert!(
+            (rot - std::f32::consts::FRAC_PI_2).abs() < 0.05,
+            "应该转约 90°，实际 {}°",
+            rot.to_degrees()
+        );
+        // 转完之后点在旋转后的矩形里能选中，在原来的位置选不中
+        let inside_after = app.annot.hit_test(0, Pt::new(200.0, 150.0), 0.5);
+        assert_eq!(inside_after, Some(id), "中心永远在矩形里");
+        let mut app2 = test_app();
+        app2.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 200.0),
+            },
+            Style::default(),
+        );
+        let id2 = app2.annot.items[0].id;
+        app2.annot.items[0].rot = std::f32::consts::FRAC_PI_2;
+        // 原来矩形的右边缘 (290,150)：转 90° 后跑出去了
+        assert_eq!(app2.annot.hit_test(0, Pt::new(290.0, 150.0), 0.5), None);
+        assert_eq!(id2, app2.annot.items[0].id);
+    }
+
+    /// 尺寸数字：mm 下不带单位、去掉多余的小数零。
+    #[test]
+    fn dimension_text_follows_drafting_habit() {
+        let mut app = test_app();
+        app.annot.scale.mm_per_pt = 1.0; // 1pt = 1mm，方便验算
+        let mut style = Style::default();
+        style.decimals = 1;
+        assert_eq!(app.dimension_text(1500.0, &style), "1500");
+        assert_eq!(app.dimension_text(65.5, &style), "65.5");
+        // 不是毫米时保留单位，避免歧义
+        app.annot.measure_unit = annotations::MeasureUnit::Meter;
+        // 1pt = 1000mm = 1m，所以 1500pt = 1500m
+        app.annot.scale.mm_per_pt = 1000.0;
+        assert_eq!(app.dimension_text(1500.0, &style), "1500 m");
+        app.annot.scale.mm_per_pt = 1000.0 / 1000.0; // 1pt = 1m 的千分之一 → 1.5 m
+        assert_eq!(app.dimension_text(1500.0, &style), "1.5 m");
+    }
+
+    /// 选中的文字按行合并成矩形，去掉行尾空白。
+    #[test]
+    fn text_selection_becomes_line_rects() {
+        use textsel::CharBox;
+        let mk = |ch: char, left: f32, bottom: f32| CharBox {
+            ch,
+            left,
+            bottom,
+            right: left + 6.0,
+            top: bottom + 10.0,
+        };
+        let chars = vec![
+            mk('A', 10.0, 100.0),
+            mk('B', 16.0, 100.0),
+            mk(' ', 22.0, 100.0),
+            mk('C', 10.0, 80.0),
+            mk('D', 16.0, 80.0),
+        ];
+        let rows = textsel::line_rects(&chars, 0, 4);
+        assert_eq!(rows.len(), 2, "应该分成两行：{rows:?}");
+        // 第一行去掉行尾空格，右边界到 B 的右边
+        assert!((rows[0].2 - 22.0).abs() < 0.01, "{rows:?}");
+        assert!((rows[1].1 - 80.0).abs() < 0.01, "{rows:?}");
+    }
+
+    /// 高亮标注真的能在页面上画出来（不 panic）且能被选中。
+    #[test]
+    fn text_mark_annotation_is_selectable() {
+        let mut app = test_app();
+        let id = app.annot.add(
+            0,
+            annotations::Shape::text_mark(
+                annotations::TextMarkKind::Highlight,
+                vec![(Pt::new(100.0, 100.0), Pt::new(200.0, 112.0))],
+            ),
+            Style::default(),
+        );
+        assert_eq!(app.annot.hit_test(0, Pt::new(150.0, 106.0), 0.5), Some(id));
+        assert_eq!(shape_kind_label(&app.annot.get(id).unwrap().shape), "高亮");
+    }
+
+    /// 面积文字可以拖到别处（位置可调）。
+    #[test]
+    fn area_label_can_be_dragged() {
+        let mut app = test_app();
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        let id = app.annot.add(
+            0,
+            Shape::MeasureArea {
+                points: vec![
+                    Pt::new(100.0, 100.0),
+                    Pt::new(300.0, 100.0),
+                    Pt::new(300.0, 250.0),
+                ],
+                bulges: vec![0.0; 3],
+            },
+            Style::default(),
+        );
+        app.annot.selected = Some(id);
+        let (center, _px) = app.measure_label_box(app.annot.get(id).unwrap(), avail).unwrap();
+        // 点在文字上按下
+        app.handle_annotation_input(avail, Some(center), true, false, true, false);
+        assert!(
+            matches!(app.drag.as_ref().map(|d| &d.kind), Some(DragKind::LabelMove { .. })),
+            "应抓起面积文字"
+        );
+        let target = center + egui::vec2(60.0, 40.0);
+        app.handle_annotation_input(avail, Some(target), false, false, true, false);
+        app.handle_annotation_input(avail, Some(target), false, false, false, true);
+        let off = app.annot.get(id).unwrap().label_off;
+        // PDF 的 y 向上，屏幕往下拖 → PDF 的 y 变小
+        assert!(off.x > 5.0 && off.y < -5.0, "偏移量应被记录：{off:?}");
+    }
+
+    /// 快捷键总表要能被搜索面板正确渲染：分组非空、名字不重复、关键绑定都在。
+    #[test]
+    fn keymap_is_complete_and_consistent() {
+        assert!(KEYMAP.len() >= 5, "应有文件/编辑/视图/标注/其它 分组");
+        let mut names = std::collections::HashSet::new();
+        let mut bound = 0;
+        for (group, items) in KEYMAP {
+            assert!(!group.is_empty());
+            assert!(!items.is_empty(), "分组 {group} 不能是空的");
+            for (name, keys) in items.iter() {
+                assert!(!name.is_empty() && !keys.is_empty(), "空条目");
+                assert!(names.insert(*name), "重复的功能名：{name}");
+                if *keys != "—" {
+                    bound += 1;
+                }
+            }
+        }
+        assert!(bound > 15, "带快捷键的功能太少：{bound}");
+        // 关键绑定不能在文档里写错
+        let find = |n: &str| {
+            KEYMAP
+                .iter()
+                .flat_map(|(_, items)| items.iter())
+                .find(|(name, _)| *name == n)
+                .map(|(_, k)| *k)
+                .unwrap_or("")
+        };
+        assert_eq!(find("保存（页面改动 + 标注侧车）"), "Ctrl+S");
+        assert_eq!(find("打开 PDF（新标签）"), "Ctrl+O");
+        assert_eq!(find("撤销"), "Ctrl+Z");
+        assert_eq!(find("旋转视图 90°"), "R");
+        assert_eq!(find("适合整页"), "Ctrl+2");
+        assert_eq!(find("适应宽度"), "Ctrl+1");
+        assert_eq!(find("标注模式（选择 / 画图）"), "G");
+        assert_eq!(find("手型模式（拖页面）"), "H");
+        assert_eq!(find("文字模式（选字 / 复制）"), "F");
+        assert_eq!(find("帮助浮层"), "F1");
+        // 标注旋转不提供快捷键
+        // 标注旋转只用手柄/属性面板，不设快捷键
+        assert!(
+            !KEYMAP
+                .iter()
+                .flat_map(|(_, items)| items.iter())
+                .any(|(n, _)| n.contains("旋转标注") || n.contains("旋转选中")),
+            "标注旋转不该有快捷键"
+        );
+    }
+
+    /// G / H / F = 三种浏览模式的快捷键。
+    #[test]
+    fn mode_keys_switch_browse_mode() {
+        use egui::{Key, Modifiers};
+        assert_eq!(mode_shortcut(Key::G), Some(Tool::Select));
+        assert_eq!(mode_shortcut(Key::H), Some(Tool::Hand));
+        assert_eq!(mode_shortcut(Key::F), Some(Tool::TextSelect));
+        assert_eq!(mode_shortcut(Key::A), None);
+
+        let press = |mods: Modifiers, key: Key, app: &mut PdfApp| {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            ));
+            // egui 的修饰键来自 ModifiersChanged 事件，不是 Key 事件里的字段
+            if mods != Modifiers::NONE {
+                input.events.push(egui::Event::ModifiersChanged(mods));
+            }
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            });
+            let mut out = ctx.run_ui(input, |ui| app.apply_mode_keys(ui.ctx()));
+            out.textures_delta.clear();
+        };
+
+        let mut app = test_app();
+        app.annot.tool = Tool::Rect;
+        press(Modifiers::NONE, Key::H, &mut app);
+        assert_eq!(app.annot.tool, Tool::Hand, "H 应切到手型");
+        press(Modifiers::NONE, Key::G, &mut app);
+        assert_eq!(app.annot.tool, Tool::Select, "G 应切到标注模式");
+        press(Modifiers::NONE, Key::F, &mut app);
+        assert_eq!(app.annot.tool, Tool::TextSelect, "F 应切到文字模式");
+
+        // 带 Ctrl 的组合键不能抢（Windows 上 ctrl 就是 command）
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        press(ctrl, Key::H, &mut app);
+        assert_eq!(app.annot.tool, Tool::TextSelect, "Ctrl+H 不该切模式");
+    }
+
+    /// 工具栏里不再有云线工具，云线改成线型。
+    #[test]
+    fn cloud_is_a_line_style_not_a_tool() {
+        assert!(
+            !ORDINARY_TOOLS.iter().any(|(_, icon, _)| *icon == "cloud"),
+            "工具栏不应再有云线按钮"
+        );
+        assert_eq!(annotations::Tool::ALL.len(), 16);
+        assert!(annotations::LineStyle::ALL.contains(&LineStyle::Cloud));
+        assert_eq!(LineStyle::Cloud.label(), "云线");
+        // 线型能存盘再读回来
+        assert_eq!(LineStyle::from_index(LineStyle::Cloud.as_index()), LineStyle::Cloud);
+    }
+
+    /// 云线只是画法不同：命中检测仍按矩形算。
+    #[test]
+    fn cloud_rect_hit_tests_as_rect() {
+        let mut app = test_app();
+        let mut st = Style::default();
+        st.line_style = LineStyle::Cloud;
+        let id = app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 200.0),
+            },
+            st,
+        );
+        assert_eq!(app.annot.hit_test(0, Pt::new(200.0, 150.0), 0.5), Some(id));
+        assert_eq!(app.annot.hit_test(0, Pt::new(200.0, 260.0), 0.5), None);
+    }
+
+    /// 关窗口提示：已保存过就不再问；有没保存的标注改动 / 页面改动才问。
+    #[test]
+    fn adding_annotations_makes_close_ask_to_save() {
+        // 没打开文档：不问
+        assert!(!needs_close_confirm(false, false, false));
+        // 什么都没改：不问
+        assert!(!needs_close_confirm(true, false, false));
+        // 有没保存的标注改动
+        assert!(needs_close_confirm(true, true, false));
+        // 只有页面改动
+        assert!(needs_close_confirm(true, false, true));
+
+        // 端到端：真打开 PDF → 加标注 → 未保存 → 保存后不再问
+        let mut app = test_app();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
+        let Some(pdfium) =
+            locate_pdfium().and_then(|p| Pdfium::bind_to_library(&p).ok().map(Pdfium::new))
+        else {
+            return;
+        };
+        if !src.exists() {
+            return;
+        }
+        let pdfium: &'static Pdfium = Box::leak(Box::new(pdfium));
+        let Ok(doc) = pdfium.load_pdf_from_file(&src, None) else {
+            return;
+        };
+        app.doc = Some(std::sync::Arc::new(doc));
+        // 侧车路径存在（正常打开文件时一定有）
+        app.save_path = Some(
+            std::env::temp_dir().join(format!("kurisupdf_close_{}.kurisu.json", std::process::id())),
+        );
+        // 和打开文档时一样：当前标注就是已保存状态
+        app.saved_hash = app.annot.user_hash();
+        assert!(!app.any_unsaved(), "刚打开不该问");
+
+        // 懒加载的 PDF 自带标注（翻页时才读）不能算"未保存"：
+        // 加一条 from_pdf 的标注，哈希不变 → 仍然不问
+        let before = app.annot.user_hash();
+        let a = annotations::Annotation {
+            id: 999_001,
+            page: 0,
+            shape: Shape::Rect {
+                a: Pt::new(1.0, 1.0),
+                b: Pt::new(2.0, 2.0),
+            },
+            style: Style::default(),
+            content: String::new(),
+            from_pdf: true,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::new(0.0, 0.0),
+        };
+        app.annot.items.push(a);
+        assert_eq!(app.annot.user_hash(), before, "PDF 自带标注不该影响用户哈希");
+        assert!(!app.any_unsaved(), "多读了一页的 PDF 标注，不能算未保存");
+
+        app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(10.0, 10.0),
+                b: Pt::new(100.0, 60.0),
+            },
+            Style::default(),
+        );
+        assert!(app.any_unsaved(), "加完标注还没保存，应该问一句");
+
+        // 存过侧车（自动保存就是这一步）→ 不再问
+        app.saved_hash = app.annot.user_hash();
+        assert!(!app.any_unsaved(), "保存过就不该再问");
+
+        // 再改一次用户自己的标注 → 又要问
+        if let Some(a) = app.annot.items.iter_mut().find(|a| !a.from_pdf) {
+            a.style.stroke = [1, 2, 3];
+        }
+        assert!(app.any_unsaved(), "改了之后又要问");
+    }
+
+    /// 比例尺的两种方式：直接选图纸比例 / 在图上量取。
+    #[test]
+    fn scale_modes_are_consistent() {
+        assert!(matches!(
+            scale_mode_from_desc("两点标定：100.00pt = 10.00 m"),
+            ScaleMode::Measure
+        ));
+        assert!(matches!(
+            scale_mode_from_desc("1:100 手动设置"),
+            ScaleMode::Pick
+        ));
+        assert_eq!(trim_num(100.0), "100");
+        assert_eq!(trim_num(2.5), "2.5");
+        assert_eq!(trim_num(0.5), "0.5");
+        assert_eq!(trim_num(2000.0), "2000");
+
+        // 选一个标准比例 → mm/pt 与说明都要跟着变
+        let mut app = test_app();
+        app.apply_scale_ratio(100.0);
+        assert!((app.annot.scale.mm_per_pt - 25.4 / 72.0 * 100.0).abs() < 1e-4);
+        assert!(app.annot.scale.desc.contains("1:100"), "{}", app.annot.scale.desc);
+        assert!(matches!(app.scale_mode, ScaleMode::Pick));
+        // 标准比例表里都是常用值
+        assert!(STANDARD_SCALES.contains(&100.0));
+        assert!(STANDARD_SCALES.len() >= 15);
+    }
+
+    /// 标定比例尺：点尺寸标注的端点要吸得住。
+    ///
+    /// 尺寸线离被测点偏了一个 `gap`，图上没有可见标记落在 a/b 上，
+    /// 所以顶点容差给到 12 屏幕像素——手抖也不会漏。
+    #[test]
+    fn calibrate_snaps_to_dimension_endpoints() {
+        let mut app = test_app();
+        app.page_dims = vec![(800.0, 600.0)];
+        app.scale = 1.0; // 1 屏幕像素 = 1pt，容差就是 12pt
+        app.snap_enabled = true;
+        app.last_modifiers = egui::Modifiers::default();
+        app.annot.add(
+            0,
+            Shape::Dimension {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 100.0),
+                gap: 20.0,
+            },
+            Style::default(),
+        );
+        // 端点附近 10pt 内：吸到端点**本身**（不是偏了 gap 的尺寸线）
+        let (p, hint) = app.snap_point(0, Pt::new(105.0, 108.0), None);
+        assert!((p.x - 100.0).abs() < 1e-3 && (p.y - 100.0).abs() < 1e-3, "{p:?}");
+        assert!(hint.is_some(), "吸上了要给提示");
+        // 第二个端点 likewise
+        let (p2, _) = app.snap_point(0, Pt::new(294.0, 104.0), None);
+        assert!((p2.x - 300.0).abs() < 1e-3, "{p2:?}");
+        // 超过容差就不吸（这里没有页面位图，只可能吸到顶点）
+        let (p3, h3) = app.snap_point(0, Pt::new(160.0, 160.0), None);
+        assert!((p3.x - 160.0).abs() < 1e-3 && h3.is_none(), "{p3:?}");
+    }
+
+    /// 标定时把尺寸标注的两个端点画出来（不然图上根本没有标记可点）。
+    #[test]
+    fn calibrate_shows_dimension_endpoints() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(800.0, 600.0)];
+        app.scale = 1.0;
+        app.annot.add(
+            0,
+            Shape::Dimension {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 100.0),
+                gap: 20.0,
+            },
+            Style::default(),
+        );
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(900.0, 700.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.paint_calibrate_targets(ui.painter(), avail);
+        });
+        let shapes = out.shapes.len();
+        out.textures_delta.clear();
+        assert_eq!(shapes, 2, "两个端点各一个空心圈：{shapes}");
+    }
+
+    /// 放大镜的 uv 必须和页面网格一致（v 由 PDF 的 y 向上翻成图像向下）。
+    #[test]
+    fn loupe_uv_matches_the_page_mapping() {
+        let (w, h) = (600.0f32, 800.0f32);
+        // 页面正中
+        let r = loupe_uv(Pt::new(300.0, 400.0), 20.0, w, h);
+        assert!((r.center().x - 0.5).abs() < 1e-4);
+        assert!((r.center().y - 0.5).abs() < 1e-4);
+        assert!((r.width() - 20.0 / w).abs() < 1e-4);
+        // 靠上（PDF 的 y 大）→ v 小
+        let top = loupe_uv(Pt::new(300.0, 780.0), 20.0, w, h);
+        assert!(top.center().y < 0.1, "{:?}", top);
+        // 靠下（PDF 的 y 小）→ v 大
+        let bot = loupe_uv(Pt::new(300.0, 20.0), 20.0, w, h);
+        assert!(bot.center().y > 0.9, "{:?}", bot);
+        // 永远 min < max，且不越界
+        for y in [-50.0f32, 0.0, 400.0, 800.0, 900.0] {
+            let r = loupe_uv(Pt::new(0.0, y), 60.0, w, h);
+            assert!(r.min.x >= 0.0 && r.max.x <= 1.0 && r.min.y <= r.max.y);
+        }
+    }
+
+    /// 放大镜里的十字相对光标：向右/向下为正，PDF 的 y 要翻成屏幕的 y。
+    #[test]
+    fn loupe_cross_offset_follows_screen_coordinates() {
+        let off = loupe_cross_offset(Pt::new(10.0, 10.0), Pt::new(12.0, 13.0), 1.0, 6.0);
+        assert!((off.x - 12.0).abs() < 1e-4, "{off:?}"); // 右移 2pt × 6
+        assert!((off.y + 18.0).abs() < 1e-4, "{off:?}"); // PDF y 大 → 屏幕向上
+        // 没吸附时十字在正中
+        let z = loupe_cross_offset(Pt::new(5.0, 5.0), Pt::new(5.0, 5.0), 2.0, 6.0);
+        assert_eq!((z.x, z.y), (0.0, 0.0));
+    }
+
+    /// 属性面板的高度估算要跟着行数走（多一行控件不加高度就会画到框外）。
+    #[test]
+    fn props_panel_height_tracks_extra_rows() {
+        let base = props_panel_height(false, false, false, false);
+        assert_eq!(base, 142.0, "3 行样式 + 底部图标行");
+        assert_eq!(props_panel_height(false, false, true, false), 172.0, "更多");
+        assert_eq!(props_panel_height(true, false, false, false) - base, 26.0, "文字/标签行");
+        assert_eq!(props_panel_height(false, false, false, true) - base, 20.0, "只读/多选小字");
+        assert_eq!(props_panel_height(false, true, false, false) - base, 30.0, "节点编辑行");
+        // 折线选中时最高：三行样式 + 显示长度 + 节点编辑 + 底部图标
+        let poly = props_panel_height(false, true, false, false);
+        assert!(poly > base, "折线要更高：{poly} vs {base}");
+    }
+
+    /// 端到端：折线选中时，属性面板里必须**看得见**节点编辑命令（文字按钮），
+    /// 而且面板实际高度不能超过估算高度（否则会画到背景框外）。
+    #[test]
+    fn props_panel_shows_node_editing_commands() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(800.0, 600.0)];
+        app.scale = 1.0;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(900.0, 700.0));
+        app.annot.style.show_measure = true;
+        let id = app.annot.add(
+            0,
+            Shape::polyline(vec![
+                Pt::new(150.0, 220.0),
+                Pt::new(360.0, 300.0),
+                Pt::new(540.0, 240.0),
+            ]),
+            Style::default(),
+        );
+        app.annot.selected = Some(id);
+        // 指针落在画布上，否则面板会自动隐藏
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1000.0, 780.0),
+        ));
+        raw.events.push(egui::Event::PointerMoved(egui::pos2(400.0, 420.0)));
+
+        let mut found: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                app.props_window(ui.ctx());
+            });
+            let mut v = Vec::new();
+            for c in &out.shapes {
+                texts(&c.shape, &mut v);
+            }
+            found = v;
+            out.textures_delta.clear();
+        }
+        for want in ["节点", "插点", "删点", "成弧"] {
+            assert!(
+                found.iter().any(|t| t == want),
+                "属性面板里没有「{want}」，实际有：{found:?}"
+            );
+        }
+        let h = app.props_rect.expect("面板应该显示出来了").height();
+        let est = props_panel_height(false, true, false, false);
+        assert!(h <= est + 2.0, "实际 {h} 超过估算 {est}（会画到框外）");
+    }
+
+    // ---- 离屏光栅化：不开窗口、不用显卡驱动 ----
+
+    /// 跑几帧界面，把最后一帧光栅化成图片。
+    ///
+    /// 用 `softrender`（纯 CPU）而不是真窗口：不打扰用户，也不依赖驱动。
+    /// 跑 3 帧是为了让字体图集、主题、面板位置都稳定下来。
+    fn offscreen(size: [f32; 2], mut draw: impl FnMut(&mut egui::Ui)) -> kurisupdf::softrender::Canvas {
+        let ctx = egui::Context::default();
+        fonts::setup_chinese_fonts(&ctx);
+        let mut tex = kurisupdf::softrender::Textures::new();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(size[0], size[1]),
+        ));
+        let mut canvas = None;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| draw(ui));
+            canvas = Some(kurisupdf::softrender::render(&ctx, &out, &mut tex, 2));
+            out.textures_delta.clear();
+        }
+        canvas.expect("至少要跑一帧")
+    }
+
+    /// 给离屏测试造一个属性面板环境（不打开 PDF，只测界面）。
+    fn props_demo_app(shape: Shape) -> PdfApp {
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 400.0)];
+        app.scale = 1.0;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(440.0, 460.0));
+        app.pointer_pos = Some(egui::pos2(220.0, 230.0));
+        let id = app.annot.add(0, shape, Style::default());
+        app.annot.selected = Some(id);
+        app
+    }
+
+    /// 面板矩形里"内容最靠下的一行"（比较两种面板的高度）。
+    fn content_bottom(img: &image::RgbaImage, rect: egui::Rect) -> u32 {
+        let (x0, y0) = (rect.left().max(0.0) as u32, rect.top().max(0.0) as u32);
+        let (x1, y1) = (
+            (rect.right() as u32).min(img.width()),
+            (rect.bottom() as u32).min(img.height()),
+        );
+        let base = img.get_pixel(x0 + 6, y0 + 6);
+        let mut bottom = y0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = img.get_pixel(x, y);
+                let d = (p[0] as i32 - base[0] as i32).abs()
+                    + (p[1] as i32 - base[1] as i32).abs()
+                    + (p[2] as i32 - base[2] as i32).abs();
+                if d > 24 {
+                    bottom = bottom.max(y);
+                    break;
+                }
+            }
+        }
+        bottom
+    }
+
+    /// 折线选中时，属性面板必须真的多画出「节点 插点 删点 成弧」那一行。
+    ///
+    /// 纯 CPU 离屏渲染：不开窗口、不抢焦点、不需要显卡。
+    #[test]
+    fn offscreen_node_row_is_really_painted() {
+        let mut poly_app = props_demo_app(Shape::polyline(vec![
+            Pt::new(150.0, 220.0),
+            Pt::new(360.0, 260.0),
+            Pt::new(250.0, 320.0),
+        ]));
+        let mut rect_app = props_demo_app(Shape::Rect {
+            a: Pt::new(160.0, 220.0),
+            b: Pt::new(300.0, 300.0),
+        });
+        let poly = offscreen([440.0, 460.0], |ui| poly_app.props_window(ui.ctx())).image();
+        let rect = offscreen([440.0, 460.0], |ui| rect_app.props_window(ui.ctx())).image();
+
+        // 真的画了东西
+        let distinct = poly
+            .pixels()
+            .map(|p| [p[0], p[1], p[2]])
+            .collect::<std::collections::HashSet<_>>();
+        assert!(distinct.len() > 60, "面板几乎没画东西：{} 种颜色", distinct.len());
+
+        let poly_rect = poly_app.props_rect.expect("折线面板没显示");
+        let rect_rect = rect_app.props_rect.expect("矩形面板没显示");
+        let pb = content_bottom(&poly, poly_rect);
+        let rb = content_bottom(&rect, rect_rect);
+        assert!(
+            pb >= rb + 15,
+            "折线面板应该多出节点编辑那一行：垫底 {pb} vs 矩形 {rb}"
+        );
+        if std::env::var("KURISU_KITTEST_OUT").is_ok() {
+            std::fs::create_dir_all("target/offscreen").ok();
+            poly.save("target/offscreen/props_polyline.png").ok();
+            rect.save("target/offscreen/props_rect.png").ok();
+        }
+    }
+
+    /// 整个界面（工具栏 + 画布 + 面板）都要能离屏渲染。
+    #[test]
+    fn offscreen_full_ui_renders() {
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 400.0)];
+        app.scale = 1.0;
+        // test_app 默认深色，这里验浅栗色主题
+        app.theme_dark = false;
+        app.theme_applied = None;
+        app.pointer_pos = Some(egui::pos2(300.0, 300.0));
+        let img = offscreen([900.0, 620.0], |ui| app.ui_impl(ui)).image();
+        assert_eq!((img.width(), img.height()), (900, 620));
+        let distinct = img
+            .pixels()
+            .map(|p| [p[0], p[1], p[2]])
+            .collect::<std::collections::HashSet<_>>();
+        assert!(distinct.len() > 100, "界面没画出来：{} 种颜色", distinct.len());
+        // 工具栏区域的底色应该是浅栗色系（不是纯白/纯黑）
+        let bar = img.get_pixel(400, 12);
+        assert!(
+            bar[0] > 150 && bar[2] < bar[0],
+            "工具栏底色不对：{bar:?}"
+        );
+        if std::env::var("KURISU_KITTEST_OUT").is_ok() {
+            std::fs::create_dir_all("target/offscreen").ok();
+            img.save("target/offscreen/full_ui.png").ok();
+        }
+    }
+
+    /// 没有位图时画"渲染中"转圈：页面太小就不画，够大就有东西。
+    #[test]
+    fn rendering_hint_respects_room() {
+        let app = test_app();
+        let avail = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let draw = |rect: egui::Rect| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter().with_clip_rect(avail);
+                app.paint_rendering_hint(&p, rect);
+            });
+            let n = out.shapes.len();
+            out.textures_delta.clear();
+            n
+        };
+        let tiny = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(50.0, 50.0));
+        assert_eq!(draw(tiny), 0, "页面太小时不该画提示");
+        let big = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(600.0, 400.0));
+        assert!(draw(big) >= 3, "大页面要画出转圈 + 文字");
+        // 整页比视口大时，提示要落在看得见的那部分
+        let huge = egui::Rect::from_min_size(egui::pos2(-400.0, -2000.0), egui::vec2(1684.0, 2384.0));
+        assert!(draw(huge) >= 3, "超大页面也要画（画在可见部分）");
+    }
+
+    /// 放大到很深时，请求的位图要有限制（否则一张几百 MB、渲好几秒）。
+    #[test]
+    fn render_width_is_capped() {
+        let mut app = test_app();
+        app.page_dims = vec![(1684.0, 2384.0)]; // A1，长宽比 1.415
+        app.scale = 1.0;
+        assert_eq!(app.page_width_px(0), 1684, "正常缩放不裁");
+
+        // 1200%：想要 20208px，但总像素上限把宽度压到 ~4750
+        app.scale = 12.0;
+        let w = app.page_width_px(0) as f32;
+        assert!(w < 20208.0, "不能真按 1200% 整页渲：{w}");
+        let h = app.page_height_px(0);
+        assert!(w * h <= max_render_pixels() * 1.02, "总像素超上限：{w}x{h}");
+        // 长宽比必须和页面一致（否则画出来会变形）
+        assert!((h / w - 2384.0 / 1684.0).abs() < 0.01, "长宽比变了：{w}x{h}");
+
+        // 绝对宽度上限也生效（很窄很长的页面）
+        app.page_dims = vec![(100.0, 5000.0)];
+        app.scale = 32.0;
+        assert!(app.page_width_px(0) <= 8000);
+    }
+
+    /// 缩放时不能把已画好的位图清掉：清了就只剩白底，"过了很久还没有清晰结果"。
+    #[test]
+    fn zooming_keeps_the_old_bitmap_as_backdrop() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(1684.0, 2384.0)];
+        app.dims_known = vec![true];
+        let img = egui::ColorImage::filled([400, 566], egui::Color32::WHITE);
+        let tex = ctx.load_texture("p", img, egui::TextureOptions::LINEAR);
+        app.page_textures.insert(
+            0,
+            PageTex {
+                width_px: 400,
+                tex,
+                color: None,
+            },
+        );
+        app.zoom_at(9.0, Some(egui::pos2(400.0, 300.0)), egui::pos2(220.0, 125.0));
+        assert!(app.scale > 8.0, "应该放大到 900% 附近：{}", app.scale);
+        assert!(
+            app.page_textures.contains_key(&0),
+            "缩放把位图清掉了——用户会看到一片白，等很久"
+        );
+    }
+
+    /// 区域渲染用不了时，必须退回整页渲染（否则永远停在糊的状态）。
+    #[test]
+    fn deep_zoom_falls_back_when_region_render_is_unavailable() {
+        let mut app = test_app();
+        app.page_dims = vec![(1684.0, 2384.0)];
+        app.dims_known = vec![true];
+        app.scale = 9.0;
+        assert!(app.deep_zoom(0));
+        app.region_unavailable = true;
+        assert!(!app.deep_zoom(0), "区域渲染不可用时不该再算深度放大");
+    }
+
+    /// 低内存：非当前页的 CPU 位图会被省掉；切过去时按已有宽度补渲一次（只发一次请求）。
+    #[test]
+    fn switching_page_refills_missing_cpu_image_once() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(595.0, 842.0), (595.0, 842.0)];
+        app.dims_known = vec![true, true];
+        app.page_count = 2;
+        app.last_viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 700.0));
+        let img = egui::ColorImage::filled([400, 566], egui::Color32::WHITE);
+        let tex = ctx.load_texture("p1", img, egui::TextureOptions::LINEAR);
+        app.page_textures.insert(
+            1,
+            PageTex {
+                width_px: 400,
+                tex,
+                color: None, // 省掉了 CPU 位图
+            },
+        );
+        app.page_index = 1;
+        // 吸附发现没有 CPU 像素 → 记在 Cell 里
+        app.color_refill_cell.set(Some(1));
+        app.request_single();
+        assert_eq!(app.color_refill, Some(1), "应该记下要补像素");
+        // 这一页的纹理还不够清（400 < 595），所以会先请一张整页图——它同时带来 CPU 像素
+        let first = *app.requested.get(&1).expect("应该发过请求");
+        assert!(first >= 400, "请求宽度不合理：{first}");
+        // 再跑一帧不会重复发
+        app.request_single();
+        assert_eq!(app.requested.get(&1), Some(&first), "同一页不该重复请求");
+    }
+
+    /// 低内存：连续模式翻开几十页后，页面位图总和不能无限涨。
+    #[test]
+    fn many_pages_do_not_pile_up_textures() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.continuous_mode = true;
+        app.page_count = 60;
+        app.page_dims = vec![(595.0, 842.0); 60];
+        app.dims_known = vec![true; 60];
+        app.page_index = 30;
+        app.last_viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 700.0));
+        // 塞 60 页假纹理，每页 1MP
+        let img = egui::ColorImage::filled([1000, 1000], egui::Color32::WHITE);
+        for page in 0..60usize {
+            let tex = ctx.load_texture(format!("p{page}"), img.clone(), egui::TextureOptions::LINEAR);
+            app.page_textures.insert(
+                page,
+                PageTex {
+                    width_px: 1000,
+                    tex,
+                    color: None,
+                },
+            );
+        }
+        let before: f32 = app.page_textures.len() as f32;
+        app.evict_page_textures();
+        let total: f32 = app
+            .page_textures
+            .values()
+            .map(|t| {
+                let [w, h] = t.tex.resolution();
+                (w * h) as f32
+            })
+            .sum();
+        assert!(total <= cache_pixel_budget() * 1.01, "没腾出内存：{total}");
+        assert!(
+            app.page_textures.len() < before as usize,
+            "一页都没删（{} 页）",
+            app.page_textures.len()
+        );
+        assert!(app.page_textures.contains_key(&30), "当前页不能删");
+    }
+
+    /// 深度放大：要把"屏幕视口"换成"页面上那一块"，且输出像素≈屏幕像素（1:1）。
+    #[test]
+    fn deep_zoom_maps_the_viewport_to_a_page_region() {
+        let mut app = test_app();
+        app.page_dims = vec![(1684.0, 2384.0)];
+        app.dims_known = vec![true];
+        app.scale = 12.0;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1060.0, 735.0));
+        app.last_viewport = avail;
+        assert!(app.deep_zoom(0), "1200% 应该算深度放大");
+
+        let (r, out_w) = app.visible_page_region(0, avail).expect("应该能算出区域");
+        // 1060 屏幕像素 / 12 = 88pt，再加 8% 余量
+        assert!(
+            (r.w - 88.3).abs() < 20.0,
+            "区域宽度不对：{}（想要 88~106）",
+            r.w
+        );
+        assert!(r.right() <= 1684.5 && r.bottom() <= 2384.5, "区域跑出页面了：{r:?}");
+        // 左上角贴着页面边缘，余量只加在右下 → 约 1060×1.08
+        assert!(
+            (out_w as f32 - 1145.0).abs() < 80.0,
+            "输出宽度应该≈视口像素：{out_w}"
+        );
+
+        // 旋转 90°：区域仍然落在页面内，长宽比对调
+        app.rotation = 90;
+        let (r2, _) = app.visible_page_region(0, avail).expect("旋转后也要能算");
+        assert!(r2.right() <= 1684.5 && r2.bottom() <= 2384.5, "旋转后跑出页面：{r2:?}");
+        assert!(r2.h > r2.w, "旋转 90° 后区域应该更高而不是更宽：{r2:?}");
+
+        // 100%：整页图就是清晰的，不该走区域渲染
+        app.rotation = 0;
+        app.scale = 1.0;
+        assert!(!app.deep_zoom(0), "100% 不该算深度放大");
+    }
+
+    /// 页面网格必须铺满屏幕上的页面矩形——高位图宽度有上限，但显示不能变形。
+    #[test]
+    fn page_mesh_fills_the_view_rect() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(1684.0, 2384.0)];
+        app.scale = 12.0; // 1200%：请求宽度会被压到 ~4750，但屏幕上是 20208×28608
+        app.offset = egui::Vec2::ZERO;
+        let img = egui::ColorImage::filled([4, 6], egui::Color32::WHITE);
+        let tex = ctx.load_texture("page", img.clone(), egui::TextureOptions::LINEAR);
+        app.page_textures.insert(
+            0,
+            PageTex {
+                width_px: app.page_width_px(0),
+                tex,
+                color: Some(std::sync::Arc::new(img)),
+            },
+        );
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_single(ui.painter(), avail);
+        });
+        // 找画页面纹理的那个 mesh（顶点数 4）
+        let mut checked = false;
+        for c in &out.shapes {
+            if let egui::Shape::Mesh(m) = &c.shape {
+                if m.vertices.len() == 4 {
+                    let xs: Vec<f32> = m.vertices.iter().map(|v| v.pos.x).collect();
+                    let ys: Vec<f32> = m.vertices.iter().map(|v| v.pos.y).collect();
+                    let (x0, x1) = (
+                        xs.iter().cloned().fold(f32::MAX, f32::min),
+                        xs.iter().cloned().fold(f32::MIN, f32::max),
+                    );
+                    let (y0, y1) = (
+                        ys.iter().cloned().fold(f32::MAX, f32::min),
+                        ys.iter().cloned().fold(f32::MIN, f32::max),
+                    );
+                    let (w, h) = (x1 - x0, y1 - y0);
+                    let page = app.view_size_px(0);
+                    assert!((w - page.x).abs() < 1.0, "mesh 宽度 {w} != 页面宽 {}", page.x);
+                    assert!((h - page.y).abs() < 1.0, "mesh 高度 {h} != 页面高 {}", page.y);
+                    checked = true;
+                }
+            }
+        }
+        out.textures_delta.clear();
+        assert!(checked, "没找到页面纹理的 mesh");
+    }
+
+    /// 缩放时**不丢**旧纹理：新图还没出来之前先拉伸顶上，避免闪白屏。
+    #[test]
+    fn zooming_keeps_the_old_texture() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(595.0, 842.0)];
+        app.scale = 1.0;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let img = egui::ColorImage::filled([595, 842], egui::Color32::WHITE);
+        let tex = ctx.load_texture("t", img.clone(), egui::TextureOptions::LINEAR);
+        app.page_textures.insert(
+            0,
+            PageTex {
+                width_px: 595,
+                tex,
+                color: Some(std::sync::Arc::new(img)),
+            },
+        );
+        app.set_scale(2.0);
+        assert!(
+            app.page_textures.contains_key(&0),
+            "缩放后旧纹理必须留着，否则会先白屏"
+        );
+        // 内存里的原始像素也要在（吸附/吸管用）
+        assert!(app.page_textures[&0].color.as_ref().unwrap().width() == 595);
+    }
+
+    /// 首帧渲染宽度：不要先给一张糊图。
+    #[test]
+    fn first_render_width_avoids_blurry_preview() {
+        let mut app = test_app();
+        app.page_dims = vec![(1684.0, 2384.0)];
+
+        // 布局还没跑过（刚 open）：直接按需要宽度，不猜
+        app.last_viewport = egui::Rect::NOTHING;
+        assert_eq!(app.first_render_width(1684), 1684);
+
+        // 常见情况：页面宽度和窗口差不多 → 一次画到位，没有"先糊后清"
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 900.0));
+        assert_eq!(app.first_render_width(1500), 1500);
+
+        // 深度放大（页面宽度远超窗口）：先给一屏宽的图顶上，但要 ≥ 900
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 900.0));
+        let w = app.first_render_width(9000);
+        assert_eq!(w, 1200, "先用一屏宽度的图顶上");
+        assert!(w < 9000);
+
+        // 窗口很窄时预览图不要小到 900 以下（否则糊得离谱）
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 600.0));
+        assert_eq!(app.first_render_width(9000), 900);
+    }
+
+    /// 快速判断加密：只扫尾部，不能整份解析（打开大图纸时这点很关键）。
+    #[test]
+    fn looks_encrypted_scans_only_the_tail() {
+        let dir = std::env::temp_dir().join(format!("kurisu_enc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 普通 PDF（尾部没有 /Encrypt）
+        let plain = dir.join("plain.pdf");
+        let mut body = b"%PDF-1.7\n".to_vec();
+        body.extend(std::iter::repeat_n(b'x', 200_000));
+        body.extend(b"\ntrailer\n<< /Size 1 >>\n%%EOF\n");
+        std::fs::write(&plain, &body).unwrap();
+        assert!(!kurisupdf::pdfedit::looks_encrypted(&plain));
+
+        // 尾部带 /Encrypt
+        let enc = dir.join("enc.pdf");
+        let mut body = b"%PDF-1.7\n".to_vec();
+        body.extend(std::iter::repeat_n(b'x', 200_000));
+        body.extend(b"\ntrailer\n<< /Encrypt 9 0 R /Size 10 >>\n%%EOF\n");
+        std::fs::write(&enc, &body).unwrap();
+        assert!(kurisupdf::pdfedit::looks_encrypted(&enc));
+
+        // 不存在的文件不能 panic
+        assert!(!kurisupdf::pdfedit::looks_encrypted(&dir.join("nope.pdf")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空画布上点一下 → 记下"该弹打开对话框了"（真正弹窗在下一帧统一处理）。
+    #[test]
+    fn clicking_empty_canvas_asks_to_open() {
+        assert!(!empty_click_opens(true, true), "有文档时点画布不该弹打开");
+        assert!(!empty_click_opens(false, false));
+        assert!(empty_click_opens(false, true));
+
+        let mut app = test_app();
+        assert!(app.doc.is_none(), "这个用例要的是没打开文档的状态");
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let center = screen.center();
+
+        let mut press = |pressed: Option<bool>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events.push(egui::Event::PointerMoved(center));
+            let Some(pressed) = pressed else {
+                let mut out = ctx.run_ui(input, |ui| {
+                    let avail = ui.available_rect_before_wrap();
+                    let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
+                    let painter = ui.painter_at(avail);
+                    app.empty_state(&painter, avail, &resp, ui.ctx());
+                });
+                out.textures_delta.clear();
+                return;
+            };
+            input.events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut out = ctx.run_ui(input, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(avail);
+                app.empty_state(&painter, avail, &resp, ui.ctx());
+            });
+            out.textures_delta.clear();
+        };
+
+        // 先把指针挪进来（交互是以上一帧的 hover 为准），再按下、松开
+        press(None);
+        press(Some(true));
+        press(Some(false));
+        assert!(app.open_requested, "点空画布应该请求打开文件");
+    }
+
+    /// 应用图标就是 DSH kurisu 皮肤里的 Amadeus 徽记：绯红→青绿渐变 + 白色 A。
+    #[test]
+    fn app_icon_is_the_kurisu_badge() {
+        let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
+            .expect("icon.png 应能解码")
+            .to_rgba8();
+        assert_eq!(img.dimensions(), (256, 256), "运行时图标应为 256×256");
+
+        // 圆角外应透明
+        assert_eq!(img.get_pixel(2, 2)[3], 0, "四角要透明");
+        // 左上偏绯红、右下偏青绿（135° 渐变）
+        let tl = img.get_pixel(52, 52);
+        let br = img.get_pixel(204, 204);
+        assert!(tl[3] == 255 && tl[0] > tl[2], "左上应是绯红：{tl:?}");
+        assert!(br[3] == 255 && br[2] > br[0], "右下应是青绿：{br:?}");
+        // 中部有白色的 A
+        let white = (0..256)
+            .flat_map(|y| (0..256).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                let p = img.get_pixel(*x, *y);
+                p[0] > 240 && p[1] > 240 && p[2] > 240 && p[3] == 255
+            })
+            .count();
+        assert!(white > 800, "中间的白色字母太小：{white} 个像素");
+
+        // 每个尺寸都预渲染过，16px 也要有该有的样子
+        for s in APP_ICON_SIZES {
+            let bytes = app_icon_bytes(*s);
+            let im = image::load_from_memory(bytes).unwrap().to_rgba8();
+            assert_eq!(im.dimensions(), (*s, *s), "{s}px 图标尺寸不对");
+            // 预乘/去预乘没做对时会出现"半透明黑边"：alpha 很低但 RGB 全黑
+            let mut dark = 0;
+            for px in im.pixels() {
+                if px[3] > 8 && px[3] < 200 && px[0] < 60 && px[1] < 60 && px[2] < 60 {
+                    dark += 1;
+                }
+            }
+            assert_eq!(dark, 0, "{s}px 图标边缘发黑（预乘 alpha 没处理对）");
+        }
+
+        // 多尺寸 ico：头 6 字节是 ICONDIR，之后每 16 字节一个 ICONDIRENTRY
+        let ico = include_bytes!("../assets/icon.ico");
+        assert_eq!(&ico[0..4], &[0, 0, 1, 0], "ico 魔数不对");
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        assert!(count >= 8, "ico 里的尺寸太少：{count}");
+        for i in 0..count {
+            let off = 6 + i * 16;
+            let w = if ico[off] == 0 { 256 } else { ico[off] as usize };
+            assert!(w >= 16, "出现了过小的尺寸：{w}");
+        }
+    }
+
+    /// 量一下 PDFium 的渲染耗时（首屏快慢的根因判断）。
+    #[test]
+    fn measure_render_cost() {
+        let Some(pdfium) = locate_pdfium().and_then(|p| Pdfium::bind_to_library(&p).ok().map(Pdfium::new)) else {
+            return;
+        };
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
+        let t0 = std::time::Instant::now();
+        let doc = pdfium.load_pdf_from_file(&src, None).unwrap();
+        eprintln!("载入文档 {}ms", t0.elapsed().as_millis());
+        for w in [300, 612, 900, 1836] {
+            let t = std::time::Instant::now();
+            let page = doc.pages().get(0).unwrap();
+            let cfg = PdfRenderConfig::new().set_target_width(w);
+            let _ = page.render_with_config(&cfg).and_then(|b| b.as_image());
+            eprintln!("渲染 {w}px {}ms", t.elapsed().as_millis());
+        }
+    }
+
+    /// 文字工具：单击 → 生成 Text 标注 + 立刻打开编辑框（"文字没法输入"的回归）。
+    #[test]
+    fn text_tool_creates_annotation_and_opens_editor() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Text;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        let pos = egui::pos2(300.0, 300.0);
+        let used = app.handle_annotation_input(avail, Some(pos), true, false, true, false);
+        assert!(used);
+        let id = app.annot.selected.expect("应该选中新建的文字");
+        assert!(matches!(app.annot.get(id).unwrap().shape, Shape::Text { .. }));
+        let ed = app.text_editor.as_ref().expect("应该自动打开文字编辑框");
+        assert_eq!(ed.id, id);
+    }
+
+    /// 标签工具：单击 → 生成 Label（有引线锚点）+ 打开编辑框。
+    #[test]
+    fn label_tool_creates_annotation_and_opens_editor() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Label;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        let pos = egui::pos2(320.0, 260.0);
+        app.handle_annotation_input(avail, Some(pos), true, false, true, false);
+        let id = app.annot.selected.expect("应该选中新建的标签");
+        let click = app.screen_to_pdf(0, pos, avail).unwrap();
+        match &app.annot.get(id).unwrap().shape {
+            Shape::Label { anchor, pos: text_pos, .. } => {
+                assert!(anchor.dist(&click) < 1.5, "锚点应落在点击位置");
+                assert!(
+                    text_pos.x > anchor.x && text_pos.y > anchor.y,
+                    "文字框应在右上方"
+                );
+            }
+            other => panic!("应该是 Label，实际 {other:?}"),
+        }
+        assert!(app.text_editor.is_some());
+    }
+
+    /// 核心行为：页面编辑**只改内存**，原文件在「保存」之前必须一个字节都不变。
+    #[test]
+    fn page_edit_is_in_memory_until_save() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
+        if !src.exists() {
+            eprintln!("跳过：缺少 test_bookmarks.pdf");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kurisupdf_mem_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("drawing.pdf");
+        std::fs::copy(&src, &work).unwrap();
+        let before = std::fs::read(&work).unwrap();
+        let pages_before = kurisupdf::pdfedit::load(&work).unwrap().get_pages().len();
+
+        let mut app = test_app();
+        app.doc_path = Some(work.clone());
+        app.save_path = Some(dir.join("drawing.kurisu.json"));
+        app.working = Some(WorkingDoc {
+            doc: kurisupdf::pdfedit::load(&work).unwrap(),
+            temp: dir.join("mirror.pdf"),
+            dirty: false,
+        });
+        let ctx = egui::Context::default();
+
+        app.insert_blank_page(&ctx);
+
+        // 1) 原文件没被动过
+        assert_eq!(
+            std::fs::read(&work).unwrap(),
+            before,
+            "没点保存之前，原文件必须一个字节都不变"
+        );
+        // 2) 内存里确实多了一页，且标记为脏
+        let mem_pages = app.working.as_ref().unwrap().doc.get_pages().len();
+        assert_eq!(mem_pages, pages_before + 1);
+        assert!(app.working.as_ref().unwrap().dirty);
+        assert!(app.tab_dirty(app.active_tab));
+
+        // 3) 保存之后才落盘
+        app.save_all();
+        let after = std::fs::read(&work).unwrap();
+        assert_ne!(after, before, "保存后文件应该变了");
+        assert_eq!(
+            kurisupdf::pdfedit::load(&work).unwrap().get_pages().len(),
+            pages_before + 1
+        );
+        assert!(!app.working.as_ref().unwrap().dirty, "保存后不该还是脏的");
+        // 4) 第一次保存会留一份备份
+        assert!(dir.join("drawing.bak.pdf").exists(), "应该生成 .bak.pdf 备份");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端：我们加密出来的 PDF，**pdfium（Chrome 同款内核）必须能用密码打开**。
+    /// 这是唯一有说服力的判据 —— lopdf 自己读加密文件是懒加载的。
+    #[test]
+    fn pdfium_can_open_our_encrypted_pdf() {
+        let Some(pdfium) = locate_pdfium().and_then(|p| {
+            Pdfium::bind_to_library(&p)
+                .ok()
+                .map(|b| Pdfium::new(b))
+        }) else {
+            eprintln!("跳过：没有 pdfium.dll");
+            return;
+        };
+        // 用一个真实文件当素材
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
+        if !src.exists() {
+            eprintln!("跳过：缺少 test_bookmarks.pdf");
+            return;
+        }
+        let mut doc = kurisupdf::pdfedit::load(&src).unwrap();
+        let want_pages = doc.get_pages().len();
+
+        let out = std::env::temp_dir().join(format!("kurisupdf_e2e_enc_{}.pdf", std::process::id()));
+        kurisupdf::pdfcrypt::save_encrypted(&doc, &out, "kai-1234").unwrap();
+
+        // 1) 不给密码：打不开
+        assert!(
+            pdfium.load_pdf_from_file(&out, None).is_err(),
+            "没有密码不该能打开加密 PDF"
+        );
+        // 2) 密码错：打不开
+        assert!(
+            pdfium.load_pdf_from_file(&out, Some("nope")).is_err(),
+            "错密码不该能打开"
+        );
+        // 3) 正确密码：能打开，页数一致，而且能真的渲染出内容
+        let opened = pdfium
+            .load_pdf_from_file(&out, Some("kai-1234"))
+            .expect("pdfium 应该能用正确密码打开我们加密的文件");
+        assert_eq!(opened.pages().len() as usize, want_pages);
+        let page = opened.pages().get(0).unwrap();
+        let cfg = PdfRenderConfig::new().set_target_width(400);
+        let img = page.render_with_config(&cfg).and_then(|b| b.as_image()).unwrap();
+        let rgba = img.to_rgba8();
+        let dark = rgba.pixels().filter(|p| p.0[0] < 200).count();
+        assert!(dark > 20, "渲染出来应该有内容（深色像素 {dark}）");
+
+        // 4) 解密后重新保存（不加密）也该正常
+        let _ = std::fs::remove_file(&out);
+
+        // 顺带：明文保存路径不受影响
+        doc.save(&out).unwrap();
+        assert!(pdfium.load_pdf_from_file(&out, None).is_ok());
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// 页码范围解析："1-3,5"，空串=全部，越界/乱写要报错。
+    #[test]
+    fn page_range_parsing() {
+        assert_eq!(PdfApp::parse_page_range("", 5).unwrap(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(PdfApp::parse_page_range("1-3,5", 5).unwrap(), vec![1, 2, 3, 5]);
+        assert_eq!(PdfApp::parse_page_range("3, 3, 1", 5).unwrap(), vec![1, 3]);
+        assert_eq!(PdfApp::parse_page_range("2-2", 5).unwrap(), vec![2]);
+        assert_eq!(PdfApp::parse_page_range("1，4", 5).unwrap(), vec![1, 4]);
+        assert!(PdfApp::parse_page_range("6", 5).is_err(), "越界要报错");
+        assert!(PdfApp::parse_page_range("0", 5).is_err(), "页码从 1 开始");
+        assert!(PdfApp::parse_page_range("3-2", 5).is_err(), "倒序区间要报错");
+        assert!(PdfApp::parse_page_range("abc", 5).is_err());
+    }
+
+    /// 拖动换页序后，标注的页码要跟着这个置换走。
+    #[test]
+    fn page_move_remaps_annotations() {
+        // 第 1 页挪到最后
+        assert_eq!(permute_index(0, 0, 2), 2);
+        assert_eq!(permute_index(1, 0, 2), 0);
+        assert_eq!(permute_index(2, 0, 2), 1);
+        // 最后一页挪到最前
+        assert_eq!(permute_index(2, 2, 0), 0);
+        assert_eq!(permute_index(0, 2, 0), 1);
+        assert_eq!(permute_index(1, 2, 0), 2);
+        // 中间对调
+        assert_eq!(permute_index(1, 1, 3), 3);
+        assert_eq!(permute_index(2, 1, 3), 1);
+        assert_eq!(permute_index(3, 1, 3), 2);
+        assert_eq!(permute_index(0, 1, 3), 0);
+        // 原地不动
+        assert_eq!(permute_index(1, 1, 1), 1);
+    }
+
+    /// 标签页切换必须把「一个文档的全部状态」整体换出换入：
+    /// 页码、缩放、标注都要各自独立，不能串台。
+    #[test]
+    fn tabs_swap_document_state() {
+        let mut app = test_app();
+        app.tabs.push(Tab {
+            title: "a.pdf".into(),
+            path: Some("a.pdf".into()),
+            state: None,
+        });
+        app.active_tab = 0;
+        app.doc_path = Some("a.pdf".into());
+        app.page_index = 3;
+        app.scale = 2.0;
+        let shape = Shape::Rect {
+            a: Pt::new(10.0, 10.0),
+            b: Pt::new(60.0, 40.0),
+        };
+        app.annot.add(3, shape, Style::default());
+
+        // 第二个标签：一开始是空的
+        app.tabs.push(Tab {
+            title: "b.pdf".into(),
+            path: Some("b.pdf".into()),
+            state: None,
+        });
+        app.switch_tab(1);
+        assert_eq!(app.page_index, 0, "新标签应从第一页开始");
+        assert!(app.annot.items.is_empty(), "新标签不该看到别人的标注");
+        assert!(app.doc_path.is_none());
+
+        app.page_index = 7;
+        app.scale = 0.5;
+
+        // 切回第一个：页码/缩放/标注都要回来
+        app.switch_tab(0);
+        assert_eq!(app.page_index, 3);
+        assert_eq!(app.scale, 2.0);
+        assert_eq!(app.annot.items.len(), 1);
+        assert_eq!(app.annot.items[0].page, 3);
+        assert_eq!(app.doc_path.as_deref(), Some(std::path::Path::new("a.pdf")));
+
+        // 关掉当前（第一个）标签：应落到剩下的 b.pdf，且状态是 b 的
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.page_index, 7);
+        assert_eq!(app.scale, 0.5);
+        assert!(app.annot.items.is_empty());
+    }
+
+    /// 工具栏上出现的每个图标名都必须真的存在，否则会画出"看不见的按钮"。
+    #[test]
+    fn every_toolbar_icon_exists() {
+        let app = test_app();
+        let mut used = Vec::new();
+        for group in app.toolbar_groups() {
+            for it in group {
+                if let TKind::Icon { icon, .. } = it {
+                    used.push(icon);
+                }
+            }
+        }
+        assert!(used.len() > 25, "工具栏图标太少，可能没收集到：{used:?}");
+        // 下拉菜单里用到的图标（menu_body 里是字面量，这里列表保持一致）
+        for name in [
+            "open", "save_as", "photo", "export", "close", "undo", "redo", "select_all",
+            "copy", "paste", "delete", "clear", "page_new", "page_import", "rotate", "next",
+            "prev", "file", "edit", "pages",
+        ] {
+            used.push(name);
+        }
+        let mut missing = Vec::new();
+        for name in used {
+            if !icons::exists(name) {
+                missing.push(name);
+            }
+        }
+        assert!(missing.is_empty(), "这些图标不存在：{missing:?}");
+    }
+
+    #[test]
+    fn page_rotation_roundtrip() {
+        let size = egui::vec2(612.0, 792.0);
+        for rot in [0u16, 90, 180, 270] {
+            for p in [
+                egui::pos2(0.0, 0.0),
+                egui::pos2(612.0, 0.0),
+                egui::pos2(0.0, 792.0),
+                egui::pos2(612.0, 792.0),
+                egui::pos2(123.0, 456.0),
+            ] {
+                let r = rot_in_page(size, rot, p);
+                let back = unrot_in_page(size, rot, r);
+                assert!(
+                    (back.x - p.x).abs() < 1e-3 && (back.y - p.y).abs() < 1e-3,
+                    "rot={rot} p={p:?} back={back:?}"
+                );
+            }
+        }
+        // 90°：页面右上角 (612,0) 应转到右下角 (792, 612)（尺寸已互换为 792x612）
+        let r = rot_in_page(size, 90, egui::pos2(612.0, 0.0));
+        assert!((r.x - 792.0).abs() < 1e-3 && (r.y - 612.0).abs() < 1e-3, "{r:?}");
+    }
+
+    /// 旋转后 pdf↔屏幕 往返必须一致（否则标注会画歪、点不中）
+    #[test]
+    fn pdf_screen_roundtrip_under_rotation() {
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        for rot in [0u16, 90, 180, 270] {
+            let mut app = test_app();
+            app.rotation = rot;
+            app.last_viewport = avail;
+            for pt in [
+                Pt::new(10.0, 20.0),
+                Pt::new(300.0, 400.0),
+                Pt::new(612.0, 792.0),
+            ] {
+                let s = app.pdf_to_screen(0, pt, avail).expect("应有屏幕坐标");
+                let back = app.screen_to_pdf(0, s, avail).expect("应能反算");
+                assert!(
+                    (back.x - pt.x).abs() < 0.01 && (back.y - pt.y).abs() < 0.01,
+                    "rot={rot} pt={pt:?} -> screen={s:?} -> back={back:?}"
+                );
+            }
+        }
+    }
+
+    /// 旋转 90° 后页面屏幕矩形宽高互换
+    #[test]
+    fn rotated_page_rect_swaps_size() {
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 1000.0));
+        let mut app = test_app();
+        app.last_viewport = avail;
+        let r0 = app.page_screen_rect(0, avail).unwrap();
+        app.rotation = 90;
+        let r90 = app.page_screen_rect(0, avail).unwrap();
+        assert!((r0.width() - 612.0).abs() < 1.0 && (r0.height() - 792.0).abs() < 1.0);
+        assert!((r90.width() - 792.0).abs() < 1.0 && (r90.height() - 612.0).abs() < 1.0);
+        // 适合页面也要跟着旋转后的尺寸算
+        app.set_scale(1.0);
+        app.fit_page(792.0, 612.0);
+        assert!((app.scale - 1.0).abs() < 0.01, "旋转后刚好铺满，scale={}", app.scale);
+    }
+
+    #[test]
+    fn mode_cursor_matches_tool() {
+        assert_eq!(mode_cursor(Tool::Hand, false), egui::CursorIcon::PointingHand);
+        assert_eq!(mode_cursor(Tool::Hand, true), egui::CursorIcon::PointingHand);
+        assert_eq!(mode_cursor(Tool::TextSelect, false), egui::CursorIcon::Text);
+        assert_eq!(mode_cursor(Tool::Select, false), egui::CursorIcon::Default);
+        assert_eq!(mode_cursor(Tool::Rect, false), egui::CursorIcon::Crosshair);
+        assert_eq!(mode_cursor(Tool::Polygon, false), egui::CursorIcon::Crosshair);
+    }
+
+    /// 端到端：真的跑一帧，检查平台输出里的光标
+    #[test]
+    fn apply_cursor_requests_expected_icons() {
+        for (tool, want, want_image) in [
+            (Tool::Hand, egui::CursorIcon::Default, true),
+            (Tool::TextSelect, egui::CursorIcon::Text, false),
+            (Tool::Select, egui::CursorIcon::Default, false),
+            (Tool::Rect, egui::CursorIcon::Crosshair, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = test_app();
+            app.annot.tool = tool;
+            app.last_viewport =
+                egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(800.0, 600.0));
+            app.pointer_pos = Some(egui::pos2(300.0, 300.0));
+            app.pointer_down = false;
+
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {
+                app.apply_cursor(&ctx);
+            });
+            let icon = out.platform_output.cursor_icon;
+            let has_image = out.platform_output.cursor_image.is_some();
+            out.textures_delta.clear();
+            assert_eq!(icon, want, "工具 {tool:?} 的系统光标不对");
+            assert_eq!(has_image, want_image, "工具 {tool:?} 的自定义光标不对");
+        }
+    }
+
+    /// 手型：松开是张开手掌，按住是握拳，且位图规格合法
+    #[test]
+    fn hand_cursors_are_valid_and_switch_on_press() {
+        let c = HandCursors::load();
+        for (img, name) in [
+            (&c.open_32, "open_32"),
+            (&c.closed_32, "closed_32"),
+            (&c.open_48, "open_48"),
+            (&c.closed_48, "closed_48"),
+        ] {
+            let [w, h] = img.size;
+            assert_eq!(
+                img.rgba.len(),
+                (w as usize) * (h as usize) * 4,
+                "{name} 的 RGBA 长度不对"
+            );
+            assert!(img.hotspot[0] < w && img.hotspot[1] < h, "{name} 热点越界");
+        }
+        // 高 DPI 用 48px，普通 DPI 用 32px
+        assert_eq!(c.pick(1.0, false).size, [32, 32]);
+        assert_eq!(c.pick(2.0, false).size, [48, 48]);
+        // 按下/松开必须是不同的位图
+        assert_ne!(c.pick(1.0, false).rgba, c.pick(1.0, true).rgba);
+    }
+
+    fn vp() -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(1200.0, 800.0))
+    }
+    fn size() -> egui::Vec2 {
+        egui::vec2(PROPS_W, 104.0)
+    }
+
+    /// 属性条不能压住图形，也不能超出窗口
+    #[test]
+    fn panel_never_covers_shape_or_leaves_window() {
+        let cases = [
+            // 中间
+            egui::Rect::from_min_size(egui::pos2(500.0, 300.0), egui::vec2(200.0, 150.0)),
+            // 贴左上
+            egui::Rect::from_min_size(egui::pos2(5.0, 65.0), egui::vec2(120.0, 80.0)),
+            // 贴右下
+            egui::Rect::from_min_size(egui::pos2(1000.0, 700.0), egui::vec2(190.0, 150.0)),
+            // 贴下边
+            egui::Rect::from_min_size(egui::pos2(400.0, 740.0), egui::vec2(300.0, 110.0)),
+            // 又宽又高
+            egui::Rect::from_min_size(egui::pos2(200.0, 400.0), egui::vec2(700.0, 300.0)),
+        ];
+        for shape in cases {
+            let (_, p) = place_panel(vp(), shape, size(), 0);
+            let r = egui::Rect::from_min_size(p, size());
+            assert!(vp().contains_rect(r), "超出窗口: shape={shape:?} panel={r:?}");
+            assert!(!r.intersects(shape), "压住图形: shape={shape:?} panel={r:?}");
+        }
+    }
+
+    /// 图形在窗口上方时，优先放在下面（给拾色器留空间的那种排法）
+    #[test]
+    fn panel_leaves_room_for_color_picker() {
+        let shape = egui::Rect::from_min_size(egui::pos2(300.0, 100.0), egui::vec2(200.0, 80.0));
+        let (_, p) = place_panel(vp(), shape, size(), 0);
+        let r = egui::Rect::from_min_size(p, size());
+        assert!(
+            r.bottom() + PICKER_ROOM <= vp().bottom(),
+            "面板下方空间不足，拾色器会顶出窗口: panel={r:?}"
+        );
+    }
+
+    /// 图形几乎铺满窗口时，至少面板要在窗口内
+    #[test]
+    fn panel_stays_inside_when_shape_fills_view() {
+        let shape = vp().expand(50.0);
+        let (_, p) = place_panel(vp(), shape, size(), 0);
+        let r = egui::Rect::from_min_size(p, size());
+        assert!(vp().contains_rect(r), "面板跑出窗口: {r:?}");
+    }
+
+    /// 回归：没有浮动窗时，画布任何位置都不能被判定为「在窗上」，
+    /// 否则所有标注操作都会被挡掉（上一版就是这么坏掉的）。
+    #[test]
+    fn canvas_clicks_are_never_over_floating() {
+        let pos = egui::pos2(300.0, 300.0);
+        assert!(!over_floating(&[None, None, None], Some(pos)));
+        // 指针位置缺失时也不能拦
+        let props = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(240.0, 200.0));
+        assert!(!over_floating(&[Some(props), None], None));
+
+        assert!(over_floating(&[Some(props)], Some(egui::pos2(150.0, 150.0))));
+        assert!(!over_floating(&[Some(props)], Some(egui::pos2(500.0, 500.0))));
+
+        let editor = egui::Rect::from_min_size(egui::pos2(600.0, 100.0), egui::vec2(300.0, 200.0));
+        assert!(over_floating(
+            &[Some(props), Some(editor)],
+            Some(egui::pos2(650.0, 150.0))
+        ));
+        // 右键菜单也算浮动区，点菜单项不会穿透到画布
+        let menu = egui::Rect::from_min_size(egui::pos2(200.0, 400.0), egui::vec2(160.0, 120.0));
+        assert!(over_floating(&[Some(menu)], Some(egui::pos2(250.0, 450.0))));
+    }
+
+    /// 回归：拾色器这类弹出层（前景 Area）在画布之上，
+    /// 点它不能被当成点画布，否则属性条会被关掉、颜色改不动。
+    #[test]
+    fn popup_layer_is_above_canvas() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let pos = egui::pos2(120.0, 120.0);
+
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(screen);
+        raw.events.push(egui::Event::PointerMoved(pos));
+
+        let draw = |ui: &mut egui::Ui| {
+            // 模拟拾色器弹层
+            egui::Area::new(egui::Id::unique("picker"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos - egui::vec2(10.0, 10.0))
+                .show(ui.ctx(), |ui| {
+                    ui.set_min_size(egui::vec2(120.0, 120.0));
+                    ui.label("picker");
+                });
+        };
+        // 命中测试用的是上一帧的图层矩形，所以跑两帧
+        let mut out = ctx.run_ui(raw.clone(), |ui| draw(ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(raw, |ui| draw(ui));
+        out.textures_delta.clear();
+
+        let canvas = egui::LayerId::background();
+        let over_popup = ctx.layer_id_at(pos);
+        assert!(
+            over_popup.map(|l| l != canvas).unwrap_or(false),
+            "鼠标在弹出层上时应归属弹层，而不是画布（实际 {over_popup:?}）"
+        );
+        // 弹层之外仍是画布
+        let outside = ctx.layer_id_at(egui::pos2(700.0, 550.0));
+        assert_eq!(outside, Some(canvas), "弹层外应还是画布层");
+    }
+
+    #[test]
+    fn cloud_points_bulge_outward_and_are_smooth() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(220.0, 120.0));
+        let bump = 14.0;
+        let pts = cloud_path(&rect_pts_closed(rect), bump);
+        assert!(pts.len() > 40, "云线点太少：{}", pts.len());
+        let mut outside = 0;
+        for p in &pts {
+            // 允许在矩形边上，或向外凸出不超过 bump
+            let dx = (rect.left() - p.x).max(p.x - rect.right()).max(0.0);
+            let dy = (rect.top() - p.y).max(p.y - rect.bottom()).max(0.0);
+            let d = (dx * dx + dy * dy).sqrt();
+            // 波浪半径取决于每条边的等分步长，最多约 bump*1.15
+            assert!(d <= bump * 1.2, "点凸出过多: {p:?} d={d}");
+            if d > 0.5 {
+                outside += 1;
+            }
+        }
+        // 大部分点应该凸在外面（形成波浪），而不是全在矩形边上
+        assert!(
+            outside > pts.len() / 3,
+            "云线几乎没有波浪：outside={outside}/{}",
+            pts.len()
+        );
+        // 相邻点间距应平滑（无锯齿跳变）
+        for w in pts.windows(2) {
+            let d = w[0].distance(w[1]);
+            assert!(d < bump, "相邻点跳变过大: {d}");
+        }
+    }
+
+    #[test]
+    fn label_pin_follows_side_and_auto() {
+        let r = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(80.0, 30.0));
+        let right = egui::pos2(300.0, 110.0);
+        let p = label_pin_point(r, right, PinPos::Auto);
+        assert!((p.x - r.right()).abs() < 1e-3, "auto 应贴在右侧: {p:?}");
+        let p = label_pin_point(r, right, PinPos::Top);
+        assert!((p.y - r.top()).abs() < 1e-3, "top 应贴在上边: {p:?}");
+        let left_target = egui::pos2(-100.0, 120.0);
+        let p = label_pin_point(r, left_target, PinPos::Auto);
+        assert!((p.x - r.left()).abs() < 1e-3, "auto 应贴在左侧: {p:?}");
+    }
+
+    #[test]
+    fn multiply_color_math() {
+        let a = egui::Color32::from_rgba_unmultiplied(255, 128, 0, 255);
+        let b = egui::Color32::from_rgb(128, 128, 128);
+        let m = geometry::multiply_color(a, b);
+        assert!((m.r() as i32 - 128).abs() <= 1, "r={}", m.r());
+        assert!((m.g() as i32 - 64).abs() <= 1, "g={}", m.g());
+        assert_eq!(m.b(), 0);
+        assert_eq!(m.a(), 255);
+    }
+
+    /// 回归：半透明填充色的网格顶点颜色必须与设置的颜色一致
+    /// （之前用了预乘通道，导致颜色被二次预乘、明显发暗）。
+    #[test]
+    fn fill_mesh_keeps_straight_color_with_alpha() {
+        let poly = vec![
+            egui::pos2(0.0, 0.0),
+            egui::pos2(100.0, 0.0),
+            egui::pos2(100.0, 100.0),
+            egui::pos2(0.0, 100.0),
+        ];
+        let want = egui::Color32::from_rgba_unmultiplied(230, 40, 20, 60);
+        let mesh = geometry::fill_mesh(&poly, want, false).unwrap();
+        for v in &mesh.vertices {
+            let [r, g, b, a] = v.color.to_srgba_unmultiplied();
+            // Color32 内部预乘存储，低透明度下往返有量化误差（约 ±5）
+            assert!((r as i32 - 230).abs() <= 6, "r={r}");
+            assert!((g as i32 - 40).abs() <= 6, "g={g}");
+            assert!((b as i32 - 20).abs() <= 6, "b={b}");
+            assert_eq!(a, 60, "alpha 不能变");
+        }
+    }
+
+    /// 正片叠底乘白色应保持原色（alpha 不变）
+    /// 正片叠底网格：必须带上页面纹理和正确的 UV，否则就退化成纯色了
+    #[test]
+    fn fill_mesh_uv_maps_to_page_texture() {
+        let page = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(200.0, 400.0));
+        let poly = vec![
+            egui::pos2(150.0, 150.0),
+            egui::pos2(250.0, 150.0),
+            egui::pos2(250.0, 250.0),
+            egui::pos2(150.0, 250.0),
+        ];
+        let tex = egui::TextureId::User(7);
+        let mesh = geometry::fill_mesh_uv(&poly, egui::Color32::RED, false, tex, |p| {
+            egui::pos2(
+                (p.x - page.left()) / page.width(),
+                (p.y - page.top()) / page.height(),
+            )
+        })
+        .unwrap();
+
+        assert_eq!(mesh.texture_id, tex, "必须绑定页面纹理");
+        for v in &mesh.vertices {
+            let want = egui::pos2(
+                (v.pos.x - page.left()) / page.width(),
+                (v.pos.y - page.top()) / page.height(),
+            );
+            assert!((v.uv.x - want.x).abs() < 1e-5 && (v.uv.y - want.y).abs() < 1e-5);
+            // UV 必须落在页面范围内（否则会采样到边缘/空白）
+            assert!((0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y));
+        }
+    }
+
+    #[test]
+    fn multiply_white_is_identity_with_alpha() {
+        let a = egui::Color32::from_rgba_unmultiplied(200, 100, 50, 80);
+        let m = geometry::multiply_color(a, egui::Color32::WHITE);
+        let (x, y) = (a.to_srgba_unmultiplied(), m.to_srgba_unmultiplied());
+        assert_eq!(x, y);
+    }
+
+    #[test]
+    fn fill_mesh_sampled_multiplies_vertex_colors() {
+        let poly = vec![
+            egui::pos2(0.0, 0.0),
+            egui::pos2(100.0, 0.0),
+            egui::pos2(100.0, 100.0),
+            egui::pos2(0.0, 100.0),
+        ];
+        let base = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 255);
+        let mesh = geometry::fill_mesh_sampled(&poly, base, false, |_| {
+            egui::Color32::from_rgb(128, 128, 128)
+        })
+        .unwrap();
+        for v in &mesh.vertices {
+            assert_eq!(v.color.r(), 128);
+            assert_eq!(v.color.a(), 255);
+        }
+    }
+
+    #[test]
+    fn straight_edge_samples_two_points() {
+        let a = Pt::new(0.0, 0.0);
+        let b = Pt::new(100.0, 0.0);
+        assert_eq!(Shape::sample_arc(a, b, 0.0).len(), 2);
+        assert_eq!(Shape::sample_arc(a, b, 0.2).len(), Shape::ARC_SAMPLES + 1);
+    }
+
+    #[test]
+    fn straight_edge_midpoint_is_center() {
+        let s = Shape::polygon(vec![
+            Pt::new(0.0, 0.0),
+            Pt::new(100.0, 0.0),
+            Pt::new(50.0, 80.0),
+        ]);
+        let m = s.edge_midpoint(0).unwrap();
+        assert!((m.x - 50.0).abs() < 1e-3 && m.y.abs() < 1e-3, "实际 {m:?}");
+    }
+}

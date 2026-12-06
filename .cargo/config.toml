@@ -1,0 +1,7 @@
+# 静态链接 C 运行时：产出的 exe 不依赖 VC++ 运行库（vcruntime140.dll），
+# 拷到任意 Windows 10/11 上都能直接跑 —— 绿色软件的最后一块拼图。
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
