@@ -723,11 +723,9 @@ impl PdfApp {
         for p in &pts {
             painter.circle_filled(*p, 2.5, color);
         }
-        // 总长 + 每段值（总长在质心，段值在中点）
+        // 每段的值写在自己的中点上方
         let text_color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 255);
         let font = egui::FontId::proportional(self.font_px(style));
-        let mut cx = 0.0f32;
-        let mut cy = 0.0f32;
         for w in pts.windows(2) {
             let (a, b) = (w[0], w[1]);
             let len_pt = (b - a).length() / self.scale.max(1e-6);
@@ -740,22 +738,22 @@ impl PdfApp {
                 font.clone(),
                 text_color,
             );
-            cx += mid.x;
-            cy += mid.y;
         }
-        if !pts.is_empty() {
-            cx /= pts.len() as f32;
-            cy /= pts.len() as f32;
+        // 折线才另写一个总长（两点时总长就是那一段，写两遍是重的）。
+        // 位置：折线的水平中点、最高点再往上一点 —— 不能再拿"段中点"去平均，
+        // 那样坐标会被算成一半长，总长会飘到页面左上角去。
+        if pts.len() > 2 {
+            let cx = pts.iter().map(|p| p.x).sum::<f32>() / pts.len() as f32;
+            let top = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let total: f32 = points.windows(2).map(|w| w[0].dist(&w[1])).sum();
+            painter.text(
+                egui::pos2(cx, top - 20.0) + off,
+                egui::Align2::CENTER_CENTER,
+                self.measure_text(total, false, style),
+                egui::FontId::proportional(self.font_px(style) * 1.25),
+                text_color,
+            );
         }
-        let total: f32 = points.windows(2).map(|w| w[0].dist(&w[1])).sum();
-        let t = self.measure_text(total, false, style);
-        painter.text(
-            egui::pos2(cx, cy - 18.0) + off,
-            egui::Align2::CENTER_CENTER,
-            t,
-            egui::FontId::proportional(self.font_px(style) * 1.25),
-            text_color,
-        );
     }
 
     pub(crate) fn paint_measure_area(
