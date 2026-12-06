@@ -223,9 +223,10 @@ impl PdfFfi {
         width_px: i32,
         abort: &dyn Fn() -> bool,
     ) -> Option<egui::ColorImage> {
-        let (pw, ph, rot) = self.page_size(page)?;
-        // 带 /Rotate 的页面交给别的路径（我们的矩阵不处理页面自带旋转）
-        if rot % 4 != 0 || pw <= 0.0 || ph <= 0.0 {
+        // page_size 给的是**显示尺寸**（pdfium 的 FPDF_GetPageWidth 已经算上 /Rotate），
+        // 所以下面的条带也都在显示坐标系里切，render_region 负责把旋转叠进矩阵。
+        let (pw, ph, _rot) = self.page_size(page)?;
+        if pw <= 0.0 || ph <= 0.0 {
             return None;
         }
         let width_px = width_px.max(1);
@@ -285,9 +286,6 @@ impl PdfFfi {
         }
         // 与其它线程的 PDFium 调用串行（见 pdfguard）
         let _guard = crate::pdfguard::lock();
-        // 带 /Rotate 的页面：pdfium 只在 `FPDF_RenderPageBitmap` 里自动转，
-        // `...WithMatrix` 不转。这类页面直接放弃（退回整页渲染），
-        // 免得自己算旋转算错——工程图绝大多数 /Rotate = 0。
         let page_handle = unsafe {
             let p = (self.fns.load_page)(self.doc, page as i32);
             if p.is_null() {
@@ -295,11 +293,20 @@ impl PdfFfi {
             }
             p
         };
-        let rot = unsafe { (self.fns.get_page_rotation)(page_handle) };
-        if rot % 4 != 0 {
+        let rot = unsafe { (self.fns.get_page_rotation)(page_handle) }.rem_euclid(4);
+        // pdfium 报的宽高是**旋转后**的显示尺寸；矩阵吃的是**未旋转**的内容坐标，
+        // 所以这里先把内容尺寸还原出来，再把 /Rotate 叠进矩阵。
+        let (dw, dh) = unsafe {
+            (
+                (self.fns.get_page_width)(page_handle),
+                (self.fns.get_page_height)(page_handle),
+            )
+        };
+        if dw <= 0.0 || dh <= 0.0 {
             unsafe { (self.fns.close_page)(page_handle) };
             return None;
         }
+        let (uw, uh) = if rot % 2 == 1 { (dh, dw) } else { (dw, dh) };
 
         let mut buf = vec![0xFFu8; (out_w as usize) * (out_h as usize) * 4];
         let bitmap = unsafe {
@@ -320,13 +327,46 @@ impl PdfFfi {
         let sy = out_h as f32 / region.h;
         // **实测**：`...WithMatrix` 的"页面坐标"是 y 向下、原点在左上角，
         // 和位图行序一致，所以直接线性映射即可（用 y 向上的写法会渲染成倒立）。
-        let matrix = sys::Matrix {
-            a: sx,
-            b: 0.0,
-            c: 0.0,
-            d: sy,
-            e: -region.x * sx,
-            f: -region.y * sy,
+        //
+        // `region` 在**显示坐标系**里（左上原点、y 向下、尺寸 dw×dh）。
+        // 旋转 r 的显示→内容映射：
+        //   r=1（顺时针 90°）：(x,y) → (uh - y, x)
+        //   r=2（180°）      ：(x,y) → (uw - x, uh - y)
+        //   r=3（顺时针 270°）：(x,y) → (y, uw - x)
+        // 把"内容 → 位图"这一串复合起来，就得到下面四个矩阵。
+        let matrix = match rot {
+            1 => sys::Matrix {
+                a: 0.0,
+                b: sy,
+                c: -sx,
+                d: 0.0,
+                e: sx * (uh - region.x),
+                f: -sy * region.y,
+            },
+            2 => sys::Matrix {
+                a: -sx,
+                b: 0.0,
+                c: 0.0,
+                d: -sy,
+                e: sx * (uw - region.x),
+                f: sy * (uh - region.y),
+            },
+            3 => sys::Matrix {
+                a: 0.0,
+                b: -sy,
+                c: sx,
+                d: 0.0,
+                e: -sx * region.x,
+                f: sy * (uw - region.y),
+            },
+            _ => sys::Matrix {
+                a: sx,
+                b: 0.0,
+                c: 0.0,
+                d: sy,
+                e: -region.x * sx,
+                f: -region.y * sy,
+            },
         };
         let clip = sys::RectF {
             left: 0.0,
@@ -490,39 +530,112 @@ mod tests {
         assert!(mean < 6.0, "分块拼接和整页渲染差别太大：{mean:.2}");
     }
 
-    /// TASK-02：带 `/Rotate` 的页面必须被区域渲染**拒绝**（退回整页渲染），
-    /// 而不是自己瞎算旋转画出歪图。
+    /// 带 `/Rotate` 的页面：区域渲染必须和 pdfium-render 自动转出来的结果一致。
+    ///
+    /// 以前这里会直接拒绝（矩阵不处理旋转），于是这类图纸的深度放大只能退回整页渲染，
+    /// 放大到像素上限之后就越看越糊。
     #[test]
-    fn rotated_pages_are_refused_by_region_rendering() {
+    fn rotated_page_region_matches_rotated_full_render() {
         let Some(dll) = pdfium_path() else {
             eprintln!("跳过：没有 pdfium.dll");
             return;
         };
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_rot90.pdf");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_rot90.pdf");
         if !fixture.exists() {
             eprintln!("跳过：没有 test_rot90.pdf");
             return;
         }
-        // 必须先由 pdfium-render 初始化库（见 `open` 里的说明），否则 FPDF_LoadPage 会崩
+        // 必须先由 pdfium-render 初始化库（见 `open` 里的说明）
         let _pdfium = crate::pdfffi::pdfium_shared(&dll);
-        let ffi = match PdfFfi::open(&dll, &fixture, None) {
-            Some(f) => f,
-            None => return,
-        };
-        let (w, h, rot) = ffi.page_size(0).expect("读不到页面尺寸");
-        assert!(w > 0.0 && h > 0.0, "页面尺寸应该有效");
-        assert_eq!(rot % 4, 1, "/Rotate 90 应该读成 1（0..3 的四分之一圈）");
 
-        let whole = Region { x: 0.0, y: 0.0, w, h };
+        let (dw, dh, img) = {
+            let _guard = crate::pdfguard::lock();
+            let pdfium = crate::pdfffi::pdfium_shared(&dll);
+            let doc = pdfium.load_pdf_from_file(fixture.to_str().unwrap(), None).unwrap();
+            let page = doc.pages().get(0).unwrap();
+            let size = (page.width().value, page.height().value);
+            let img = page
+                .render_with_config(
+                    &pdfium_render::prelude::PdfRenderConfig::new().set_target_width(400),
+                )
+                .unwrap()
+                .as_image()
+                .unwrap()
+                .to_rgba8();
+            (size.0, size.1, img)
+        };
+        let (fw, fh) = (img.width() as i32, img.height() as i32);
+
+        let Some(ffi) = PdfFfi::open(&dll, &fixture, None) else {
+            eprintln!("跳过：FFI 打不开");
+            return;
+        };
+        let (pw, ph, rot) = ffi.page_size(0).expect("读不到页面尺寸");
+        assert_eq!(rot % 4, 1, "/Rotate 90 应该读成 1");
+        // pdfium 报的宽高就是显示尺寸（已经按 /Rotate 换过）
         assert!(
-            ffi.render_region(0, whole, 200, 200).is_none(),
-            "带旋转的页面不能走区域渲染"
+            (pw - dw).abs() < 0.5 && (ph - dh).abs() < 0.5,
+            "page_size 应该是显示尺寸：{pw}x{ph} vs {dw}x{dh}"
         );
-        assert!(
-            ffi.render_page_strips(0, 200, &|| false).is_none(),
-            "分块整页渲染也要拒绝，让调用方退回 pdfium-render"
-        );
+        // 显示尺寸必须是横向的（A4 竖版纸 + /Rotate 90）
+        assert!(pw > ph, "旋转后的页面应该是横向：{pw}x{ph}");
+
+        let mean_diff = |a: &egui::ColorImage| -> (f64, i64) {
+            let (mut sum, mut n) = (0i64, 0i64);
+            for y in 1..fh - 1 {
+                for x in 1..fw - 1 {
+                    let p = a[(x as usize, y as usize)];
+                    let d = best_diff(&img, x as u32, y as u32, p);
+                    sum += d as i64;
+                    n += 1;
+                }
+            }
+            (sum as f64 / n.max(1) as f64, n)
+        };
+
+        // 整页区域渲染（显示坐标系）对上自动旋转的整页渲染
+        let whole = Region { x: 0.0, y: 0.0, w: pw, h: ph };
+        let ours = ffi.render_region(0, whole, fw, fh).expect("旋转页面的区域渲染失败");
+        let (mean, _) = mean_diff(&ours);
+        eprintln!("/Rotate 90 整页：mean={mean:.2}");
+        assert!(mean < 8.0, "旋转后的区域渲染和整页渲染差太多：mean={mean:.2}");
+
+        // 分块整页渲染（会走同一套矩阵，但按条带切）也要对得上
+        let strips = ffi
+            .render_page_strips(0, fw, &|| false)
+            .expect("旋转页面的分块渲染失败");
+        assert_eq!(strips.resolution(), [fw as usize, fh as usize], "分块渲染尺寸不对");
+        let (mean2, _) = mean_diff(&strips);
+        eprintln!("/Rotate 90 分块：mean={mean2:.2}");
+        assert!(mean2 < 8.0, "分块渲染和整页渲染差太多：mean={mean2:.2}");
+
+        // 局部区域：取右下角一块，内容方向和位置都要对
+        let region = Region {
+            x: pw * 0.35,
+            y: ph * 0.25,
+            w: pw * 0.4,
+            h: ph * 0.5,
+        };
+        let out = ffi
+            .render_region(0, region, (fw as f32 * 0.4) as i32, (fh as f32 * 0.5) as i32)
+            .expect("旋转页面的子区域渲染失败");
+        let (mut sum, mut n) = (0i64, 0i64);
+        for y in 1..(out.resolution()[1] as i32) - 1 {
+            for x in 1..(out.resolution()[0] as i32) - 1 {
+                let p = out[(x as usize, y as usize)];
+                let d = best_diff(
+                    &img,
+                    ((fw as f32 * 0.35) as i32 + x) as u32,
+                    ((fh as f32 * 0.25) as i32 + y) as u32,
+                    p,
+                );
+                sum += d as i64;
+                n += 1;
+            }
+        }
+        let mean3 = sum as f64 / n.max(1) as f64;
+        eprintln!("/Rotate 90 子区域：mean={mean3:.2}");
+        assert!(mean3 < 4.0, "旋转页面的子区域对不上：mean={mean3:.2}");
     }
 
     #[test]
