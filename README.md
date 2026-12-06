@@ -104,7 +104,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 ### 测试
 
 ```bash
-cargo test                                              # 204 个单元/集成测试
+cargo test                                              # 207 个单元/集成测试
 powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # 端到端自验收，exit 0 即通过
 ```
 
@@ -150,7 +150,7 @@ scripts/           构建、自验收、打包
 | [交互](docs/interaction.md) | 模式、工具、属性条、光标、快捷键 |
 | [测量与吸附](docs/measure.md) | 比例尺、标定、亚像素吸附原理 |
 | [标注模型](docs/annotation-model.md) | 数据结构、手柄语义 |
-| [测试](docs/testing.md) | 204 个测试清单、调试开关 |
+| [测试](docs/testing.md) | 207 个测试清单、调试开关 |
 | [规格](docs/sdd/) | 需求 / 设计 / 任务（SDD） |
 | [审视报告](docs/review.md) | 缺陷、性能、UI 打磨清单 |
 

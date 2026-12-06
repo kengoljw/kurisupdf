@@ -34,6 +34,13 @@ pub struct Sidebar {
     _thumb_thread: Option<thread::JoinHandle<()>>,
     /// 尚未开始生成的缩略图任务（等首页画完再发，避免和首页渲染抢 pdfium）
     pending_doc: Option<Arc<PdfDocument<'static>>>,
+    /// 当前文档的页数：缩略图列表按它来铺，**不等渲染结果**
+    /// （否则某页渲染失败或还没渲染完，这一页就从列表里凭空消失、页码也错位）
+    page_count: usize,
+    /// 每页的高宽比（h/w），给还没出图的页占位用。拿不到锁就留 None
+    page_aspect: Vec<Option<f32>>,
+    /// 页面尺寸还没采到（打开文档时渲染线程正握着锁，只能等它松手，见 tick）
+    aspect_pending: bool,
     /// 书签还没解析（PDFium 忙时推迟，见 pdfguard）
     bookmarks_dirty: bool,
     /// 当前文档（书签延迟解析时要用）
@@ -78,6 +85,9 @@ impl Sidebar {
             bookmarks_expanded: true,
             _thumb_thread: handle,
             pending_doc: None,
+            page_count: 0,
+            page_aspect: Vec::new(),
+            aspect_pending: false,
             bookmarks_dirty: false,
             doc_ref: None,
             drag_from: None,
@@ -90,6 +100,11 @@ impl Sidebar {
         self.bookmarks.clear();
         self.bookmarks_dirty = true;
         self.doc_ref = Some(doc.clone());
+        // 页数在打开文档时就定下来：缩略图列表按它铺满，不等渲染结果
+        self.page_count = doc.pages().len() as usize;
+        // 页面尺寸晚点再采：此刻渲染线程已经在画首页、锁肯定不在我们手上（见 tick）
+        self.page_aspect = vec![None; self.page_count];
+        self.aspect_pending = true;
         self.parse_bookmarks(doc);
         // 缩略图先攒着：等首页画出来再开始，不然会和首页渲染抢 PDFium（首屏会明显变慢）
         self.pending_doc = Some(doc.clone());
@@ -97,6 +112,16 @@ impl Sidebar {
 
     /// 每帧调一次：补上还欠的活（PDFium 忙时被推迟的书签解析）。
     pub fn tick(&mut self) {
+        // 占位框要按真实页尺寸铺，才不会在缩略图出来时跳一下。
+        // 采样要碰 PDFium，所以一直等到锁空出来（渲染线程休息的那一帧）。
+        if self.aspect_pending {
+            if let Some(doc) = self.doc_ref.clone() {
+                if let Some(aspects) = sample_page_aspects(&doc, self.page_count) {
+                    self.page_aspect = aspects;
+                    self.aspect_pending = false;
+                }
+            }
+        }
         if self.bookmarks_dirty {
             if let Some(doc) = self.doc_ref.clone() {
                 self.parse_bookmarks(&doc);
@@ -115,7 +140,7 @@ impl Sidebar {
             return;
         };
         if let Some(tx) = &self.req_tx {
-            let page_count = doc.pages().len() as usize;
+            let page_count = self.page_count;
             for page in 0..page_count {
                 let _ = tx.send(ThumbRequest {
                     page,
@@ -223,30 +248,88 @@ impl Sidebar {
         let released = ui.ctx().input(|i| i.pointer.any_released());
         let mut dragging = self.drag_from.is_some();
 
+        // 列表按**页数**铺，不按“已生成的纹张”铺：
+        // 后者会让还没渲染/渲染失败的页凭空消失，页码也跟着错位（拖动换页序会改错页）。
+        let count = self.page_count;
+        if count == 0 {
+            ui.weak("（无可显示的页面）");
+            return None;
+        }
+        let textures = self.thumb_textures.clone();
+        // 占位框的默认比例：优先用文档自己的页尺寸，其次用已知纹张，最后猜一个 A 型横向
+        let fallback_aspect = self
+            .page_aspect
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .or_else(|| {
+                textures
+                    .values()
+                    .next()
+                    .map(|t| t.resolution_vec2().y / t.resolution_vec2().x.max(1.0))
+            })
+            .filter(|a| *a > 0.01)
+            .unwrap_or(1.414);
+
         // 鼠标拖动默认不会滚屏（DragScroll::OnTouch），所以拖拽换页序不会和滚屏抢
         egui::ScrollArea::vertical()
             .id_salt("thumbs")
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    let mut ordered: Vec<(usize, egui::TextureHandle)> = self
-                        .thumb_textures
-                        .iter()
-                        .map(|(p, t)| (*p, t.clone()))
-                        .collect();
-                    ordered.sort_by_key(|(p, _)| *p);
-                    for (page, tex) in ordered {
-                        let size = tex.resolution_vec2();
-                        let aspect = size.y / size.x.max(1.0);
+                    for page in 0..count {
+                        let aspect = self
+                            .page_aspect
+                            .get(page)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(fallback_aspect);
                         let w = ui.available_width().min(200.0);
                         let h = w * aspect;
 
-                        let resp = ui
-                            .add(
-                                egui::Image::new(&tex)
-                                    .fit_to_exact_size(egui::vec2(w, h))
-                                    .sense(egui::Sense::click_and_drag()),
-                            )
-                            .on_hover_text(format!("第 {} 页（拖动可调整页序）", page + 1));
+                        let resp = match textures.get(&page) {
+                            Some(tex) => {
+                                let size = tex.resolution_vec2();
+                                let h = w * (size.y / size.x.max(1.0));
+                                let resp = ui
+                                    .add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(egui::vec2(w, h))
+                                            .sense(egui::Sense::click_and_drag()),
+                                    )
+                                    .on_hover_text(format!("第 {} 页（拖动可调整页序）", page + 1));
+                                resp
+                            }
+                            None => {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(w, h),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                let painter = ui.painter();
+                                let visuals = ui.visuals();
+                                painter.rect_filled(rect, 3.0, visuals.faint_bg_color);
+                                painter.rect_stroke(
+                                    rect,
+                                    3.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        visuals.weak_text_color().gamma_multiply(0.45),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("{}", page + 1),
+                                    egui::FontId::proportional(15.0),
+                                    visuals.weak_text_color(),
+                                );
+                                resp.on_hover_text(format!(
+                                    "第 {} 页（缩略图生成中，拖动可调整页序）",
+                                    page + 1
+                                ))
+                            }
+                        };
 
                         if resp.drag_started() {
                             self.drag_from = Some(page);
@@ -364,17 +447,19 @@ impl Sidebar {
 }
 
 fn thumb_loop(rx: mpsc::Receiver<ThumbRequest>, tx: mpsc::Sender<ThumbResult>) {
-    while let Ok(req) = rx.recv() {
+    // 队列里存的是「还没做的页」。**绝不能丢弃请求**：一次 begin_thumbs 会把整份
+    // 文档的每一页都排进来，丢掉一条就有整页永远没有缩略图（表现为「明明 2 页却只
+    // 显示 1 个缩略图」，图纸越大、首页渲染越慢越容易撞上）。
+    let mut queue: std::collections::VecDeque<ThumbRequest> = std::collections::VecDeque::new();
+    loop {
+        let Some(req) = next_request(&rx, &mut queue) else { break };
+
         // 缩略图是后台活儿：有区域图在等、或者用户刚在缩放/平移，就先让路。
         // （否则一张密集图纸的缩略图要解析整页，能把区域图压住好几秒）
-        while !kurisupdf::pdfguard::background_allowed(400) {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            // 期间放弃这一张也没关系：下次打开还会再请求
-            if rx.try_recv().is_ok() {
-                // 有新请求进来就直接切到它，免得卡在旧的上面
-                break;
-            }
-        }
+        // 让路期间到达的请求只入队、不丢弃；当前这张做完再按顺序做。
+        yield_to_foreground(&rx, &mut queue, || {
+            kurisupdf::pdfguard::background_allowed(400)
+        });
         // 缩略图和页面渲染同时调用 PDFium 会崩（PDFium 不是线程安全的库），
         // 所以所有 PDFium 调用都要经过这把全局锁。
         let _guard = kurisupdf::pdfguard::lock();
@@ -408,5 +493,117 @@ fn thumb_loop(rx: mpsc::Receiver<ThumbRequest>, tx: mpsc::Sender<ThumbResult>) {
             page: req.page,
             image: color,
         });
+    }
+}
+
+/// 取下一个要做的请求：队列里有就直接给，没有才阻塞等通道。
+fn next_request<T>(rx: &mpsc::Receiver<T>, queue: &mut std::collections::VecDeque<T>) -> Option<T> {
+    loop {
+        if let Some(req) = queue.pop_front() {
+            return Some(req);
+        }
+        // 阻塞之前先把已经排队的收干（避免把一条刚到的丢掉）
+        drain_queue(rx, queue);
+        if queue.is_empty() {
+            match rx.recv() {
+                Ok(req) => queue.push_back(req),
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// 把通道里此刻能拿到的请求全部搬进队列（一条都不丢）。
+fn drain_queue<T>(rx: &mpsc::Receiver<T>, queue: &mut std::collections::VecDeque<T>) {
+    while let Ok(req) = rx.try_recv() {
+        queue.push_back(req);
+    }
+}
+
+/// 让路：`allowed()` 为假期间小睡，**只把新请求入队、绝不丢弃**。
+///
+/// 老实现在这里用 `try_recv().is_ok()` 把排到队的一条请求吃掉了 ——
+/// 一次 `begin_thumbs` 会把整份文档每页各排一条，于是被吃掉的那页
+/// 永远不会有缩略图（用户看到的「明明 2 页却只有 1 个缩略图」）。
+fn yield_to_foreground<T>(
+    rx: &mpsc::Receiver<T>,
+    queue: &mut std::collections::VecDeque<T>,
+    allowed: impl Fn() -> bool,
+) {
+    while !allowed() {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        drain_queue(rx, queue);
+    }
+}
+
+/// 采样每页的高宽比（h/w），给还没出图的页占位用。
+///
+/// 只读页面尺寸，不做光栅化；拿不到锁（渲染线程正在忙）就整份留空，
+/// 由 `show_thumbnails` 用已知纹张或默认比例兑付——绝不阻塞 UI 线程。
+fn sample_page_aspects(doc: &PdfDocument<'static>, count: usize) -> Option<Vec<Option<f32>>> {
+    let mut out = vec![None; count];
+    let _guard = kurisupdf::pdfguard::try_lock()?;
+    // 图纸集的页尺寸几乎一致，采前 24 页足够，避免把 500 页文档全扫一遍
+    for (i, slot) in out.iter_mut().enumerate().take(24) {
+        if let Ok(page) = doc.pages().get(i as i32) {
+            let (w, h) = (page.width().value, page.height().value);
+            if w > 1.0 && h > 1.0 {
+                *slot = Some(h / w);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// 让路期间到达的请求必须全部保留。
+    ///
+    /// 回归用例：老实现用 `try_recv().is_ok()` "看看有没有新请求"，
+    /// 拿到的那一条就被吃掉了 —— 一次 begin_thumbs 把每页各排一条，
+    /// 于是被吃掉的那页永远没有缩略图（表现为「2 页的文档只显示 1 个缩略图」）。
+    #[test]
+    fn yielding_never_drops_queued_requests() {
+        let (tx, rx) = mpsc::channel::<usize>();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+
+        // 第一页已经在手上（正在做），其余 3 页在通道里排队
+        let ticks = std::cell::Cell::new(0);
+        yield_to_foreground(&rx, &mut queue, || {
+            ticks.set(ticks.get() + 1);
+            if ticks.get() == 1 {
+                // 让路的第一轮：3 条请求同时到达
+                tx.send(1).unwrap();
+                tx.send(2).unwrap();
+                tx.send(3).unwrap();
+            }
+            // 让路 3 轮后放行
+            ticks.get() >= 3
+        });
+
+        let kept: Vec<usize> = queue.iter().copied().collect();
+        assert_eq!(kept, vec![1, 2, 3], "让路期间排队的请求一条都不能丢");
+    }
+
+    /// 队列非空时不该阻塞等通道（否则插入的请求会被卡住）。
+    #[test]
+    fn next_request_prefers_the_queue() {
+        let (_tx, rx) = mpsc::channel::<usize>();
+        let mut queue: VecDeque<usize> = VecDeque::from(vec![7, 8]);
+        assert_eq!(next_request(&rx, &mut queue), Some(7));
+        assert_eq!(next_request(&rx, &mut queue), Some(8));
+        assert!(queue.is_empty());
+    }
+
+    /// 通道关闭且队列空了 → 线程该退出，而不是死等。
+    #[test]
+    fn next_request_ends_when_the_channel_closes() {
+        let (tx, rx) = mpsc::channel::<usize>();
+        drop(tx);
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        assert_eq!(next_request(&rx, &mut queue), None);
     }
 }
