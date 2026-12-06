@@ -502,8 +502,18 @@ impl PdfApp {
             }
             TKind::Zoom => {
                 let has_doc = self.doc.is_some();
+                // 提示里说清"现在这块是区域图还是整页图"：
+                // 深度放大时如果区域渲染被关掉，画面就只能按整页上限拉伸，看着"不重绘"
+                let mut tip = "缩放（Ctrl+滚轮、Ctrl+= / Ctrl+-）".to_string();
+                let deep = self.doc.is_some() && self.deep_zoom(self.page_index);
+                if deep && self.region_unavailable {
+                    tip.push_str("\n深度放大：区域清晰化暂不可用，已按整页最大分辨率显示");
+                } else if deep {
+                    tip.push_str("\n深度放大：只渲染视口这一块，1200% 也清晰");
+                }
                 ui.add_enabled_ui(has_doc, |ui| {
-                    ui.menu_button(
+                    let _ = ui
+                        .menu_button(
                         egui::RichText::new(format!("{:.0}%", self.scale * 100.0)).monospace(),
                         |ui| {
                             ui.set_min_width(120.0);
@@ -514,6 +524,8 @@ impl PdfApp {
                                 ("150%", 1.5),
                                 ("200%", 2.0),
                                 ("400%", 4.0),
+                                ("800%", 8.0),
+                                ("1200%", 12.0),
                             ] {
                                 if ui.button(label).clicked() {
                                     self.set_scale(s);
@@ -534,7 +546,9 @@ impl PdfApp {
                                 ui.close();
                             }
                         },
-                    );
+                    )
+                        .response
+                        .on_hover_text(tip);
                 });
                 None
             }

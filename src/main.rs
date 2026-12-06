@@ -828,6 +828,11 @@ pub mod dimstd {
 /// 预渲染的图标尺寸（每个都单独超采样生成，见 assets/make_app_icon.py）。
 pub static APP_ICON_SIZES: &[u32] = &[16, 24, 32, 48, 64, 96, 128, 256];
 
+/// 区域渲染的排障日志（`KURISU_REGION_LOG=1` 或 `KURISU_TIMING=1` 时打开）。
+fn region_log() -> bool {
+    std::env::var("KURISU_REGION_LOG").is_ok() || std::env::var("KURISU_TIMING").is_ok()
+}
+
 /// 取对应尺寸的图标 PNG 字节。
 fn app_icon_bytes(size: u32) -> &'static [u8] {
     match size {
@@ -1197,6 +1202,17 @@ struct PdfApp {
     region_unavailable: bool,
     /// 区域请求发出的时间，用来判断"等了太久"
     region_sent_at: Option<std::time::Instant>,
+    /// 连续"等了太久又一条结果都没回"的次数。结果一回就清零
+    region_stall: u32,
+    /// 等多久算"太久"：按实测往返动态放宽，大图纸上 3 秒根本不够
+    region_wait_s: f32,
+    /// 硬失败（区域渲染明确返回失败：打不开第二份文档 / 页面带 /Rotate）。
+    /// 这种才值得"整份文档都别试了"；单纯的慢不算
+    region_hard_fail: bool,
+    /// 最近一次区域图往返毫秒（只用于日志与放宽等待阈值）
+    region_rtt_ms: u32,
+    /// 上一次"自动重试区域渲染"的时间（兜底用，见 collect_render）
+    region_retry_at: Option<std::time::Instant>,
     /// 同上，但吸附函数是 `&self`，只能先记在 Cell 里
     color_refill_cell: std::cell::Cell<Option<usize>>,
     /// 已发起但未完成的渲染请求：page -> 请求宽度
@@ -1415,6 +1431,11 @@ impl PdfApp {
             color_refill_cell: std::cell::Cell::new(None),
             region_unavailable: false,
             region_sent_at: None,
+            region_stall: 0,
+            region_wait_s: 3.0,
+            region_hard_fail: false,
+            region_rtt_ms: 0,
+            region_retry_at: None,
             requested: HashMap::new(),
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
@@ -2201,6 +2222,9 @@ impl PdfApp {
         self.region_requested.clear();
         // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会
         self.region_unavailable = false;
+        self.region_hard_fail = false;
+        self.region_stall = 0;
+        self.region_wait_s = 3.0;
         self.region_sent_at = None;
                 self.requested.clear();
 
@@ -2387,6 +2411,9 @@ impl PdfApp {
             return;
         }
         self.scale = new;
+        // 换了个缩放级别 = 换了一块要渲染的区域：之前"太慢"的判断不该跨级别沿用。
+        // 硬失败（打不开第二份文档 / 页面带 /Rotate）才继续不试。
+        self.retry_region_after_slow();
         // 旧纹理**不丢**：新图还没出来之前，先把旧的拉伸顶上，
         // 比"清空 → 一片白 → 等新图"好得多（以前这里会闪白屏）
         self.requested.clear();
@@ -2398,6 +2425,7 @@ impl PdfApp {
         self.ensure_page_dims(index);
         self.page_index = index;
         self.offset = egui::Vec2::ZERO;
+        self.retry_region_after_slow();
         if self.continuous_mode {
             // 滚动到该页顶部
             let tops = self.page_tops();
@@ -2492,6 +2520,61 @@ impl PdfApp {
     }
 
     /// 单页模式：只渲染当前页。
+    /// 收到一条区域渲染结果之后记一笔。
+    ///
+    /// 只要有一条结果回到主线程（哪怕是被下一帧顶掉的那条），就说明这条管道是活的：
+    /// 清掉"卡住"计数，并把等待阈值按实测往返放宽 —— 大图纸一次要一两秒很正常，
+    /// 固定 3 秒会误判。抽成方法是为了能单测。
+    fn region_result_arrived(&mut self, is_current: bool, has_image: bool, round_trip_ms: u128) {
+        self.region_stall = 0;
+        if is_current && has_image && round_trip_ms > 0 {
+            self.region_rtt_ms = round_trip_ms as u32;
+            self.region_wait_s = (3.0f32)
+                .max(4.0 * round_trip_ms as f32 / 1000.0)
+                .min(30.0);
+        }
+        self.region_sent_at = if self.region_requested.is_empty() {
+            None
+        } else {
+            Some(std::time::Instant::now())
+        };
+    }
+
+    /// 等区域图等超时了：重新发一次；连续几次都没有任何结果才算走不通。
+    ///
+    /// 抽成方法是为了能单测（`collect_render` 要 egui 上下文）。
+    fn region_wait_timeout(&mut self) {
+        self.region_stall += 1;
+        self.region_requested.clear();
+        self.region_sent_at = None;
+        if region_log() {
+            eprintln!(
+                "REGION 超过 {:.1}s 没有结果（第 {} 次），重新发一次",
+                self.region_wait_s, self.region_stall
+            );
+        }
+        // 连着几次都一条结果都没有，才认定这条路真的卡死
+        if self.region_stall >= 3 {
+            self.region_unavailable = true;
+            if region_log() {
+                eprintln!("REGION 连续无结果，本次退回整页渲染（换缩放/翻页会重试）");
+            }
+        }
+        self.requested.clear();
+        self.request_render();
+    }
+
+    /// 允许"上次因为慢而放弃"的区域渲染再试一次。
+    ///
+    /// 硬失败（区域渲染明确返回失败）不在此列：那种重试也是白试。
+    fn retry_region_after_slow(&mut self) {
+        if self.region_unavailable && !self.region_hard_fail {
+            self.region_unavailable = false;
+            self.region_stall = 0;
+            self.region_sent_at = None;
+        }
+    }
+
     /// 区域渲染需要的信息（dll 路径 + PDF 路径 + 密码）。
     fn region_src(&self) -> Option<render::RegionSrc> {
         Some(render::RegionSrc {
@@ -2589,9 +2672,15 @@ impl PdfApp {
             return None;
         }
         let (region, out_w) = self.visible_page_region(page, avail)?;
-        // 已有的区域图：盖住了且够清 -> 不重复请求
+        // 已有的区域图：盖住了**而且分辨率够**才不重复请求。
+        //
+        // 这里必须比"每页面点的纹理像素数"，不能比纹理的总宽度：
+        // 区域图的宽度永远≈视口宽度（与缩放无关），拿它比就等于说"只要有区域图就够清"。
+        // 那样第一块区域图出来以后，再怎么放大都不会重新渲染——"放大到某一档就不重绘"。
         if let Some(rt) = self.region_tex.get(&page) {
-            if rt.region.covers(&region, 2.0) && (rt.width_px as f32) >= out_w as f32 * 0.9 {
+            let need_per_pt = out_w as f32 / region.w.max(1e-6);
+            let have_per_pt = rt.width_px as f32 / rt.region.w.max(1e-6);
+            if rt.region.covers(&region, 2.0) && have_per_pt >= need_per_pt * 0.95 {
                 return None;
             }
         }
@@ -2741,8 +2830,8 @@ impl PdfApp {
                 .unwrap_or(0);
             if is_current {
                 self.region_requested.remove(&result.page);
-                self.region_sent_at = None;
             }
+            self.region_result_arrived(is_current, result.image.is_some(), round_trip);
 
             match result.image {
                 // 区域渲染失败（打不开第二份文档、带 /Rotate 的页面等）：退回整页。
@@ -2750,6 +2839,10 @@ impl PdfApp {
                 None => {
                     if !result.cancelled {
                         self.region_unavailable = true;
+                        self.region_hard_fail = true;
+                        if region_log() {
+                            eprintln!("REGION 区域渲染返回失败，本次退回整页渲染");
+                        }
                     }
                 }
                 Some(image) => {
@@ -2800,15 +2893,27 @@ impl PdfApp {
     }
 
     fn collect_render(&mut self, ctx: &egui::Context) {
-        // 区域图等了太久还没来（打不开第二份文档、或者渲染线程卡住）：
-        // 放弃区域渲染，退回整页渲染，宁可糊也别一直没反应
-        if let Some(t) = self.region_sent_at {
-            if t.elapsed().as_secs_f32() > 3.0 && !self.region_requested.is_empty() {
-                eprintln!("区域渲染超时，退回整页渲染");
-                self.region_unavailable = true;
-                self.region_requested.clear();
-                self.requested.clear();
+        // 兜底：深度放大、又想用区域图、还曾经因为"慢"放弃过 —— 每 2 秒再试一次。
+        // 有这条兜底，"放大到某一档以后一直是糊的"就不可能变成永久状态。
+        if self.region_unavailable && !self.region_hard_fail && self.doc_path.is_some() {
+            let due = self
+                .region_retry_at
+                .map(|t| t.elapsed().as_secs_f32() > 2.0)
+                .unwrap_or(true);
+            if due {
+                self.region_retry_at = Some(std::time::Instant::now());
+                self.retry_region_after_slow();
                 self.request_render();
+            }
+        }
+        // 区域图等了太久还没来（渲染线程卡住 / 请求被顶掉以后没补上）。
+        //
+        // 注意这里**不能一超时就永久关掉区域渲染**：连续缩放、平移时每一帧的请求都会
+        // 被下一帧顶掉，三秒内可能一条"当前"结果都没回来——旧代码就是这样把整份文档
+        // 的区域渲染一票否决的，于是"放大到某一档之后再怎么放大都不重绘"。
+        if let Some(t) = self.region_sent_at {
+            if t.elapsed().as_secs_f32() > self.region_wait_s && !self.region_requested.is_empty() {
+                self.region_wait_timeout();
             }
         }
         // 还有活在渲染（任一渲染线程）：保持刷新，转圈/「清晰化中」才会动，
@@ -4787,6 +4892,35 @@ impl PdfApp {
                 }
             }
         }
+        // 截图核对用：按顺序逐级放大（KURISU_ZOOM_SEQ=4,8,12），每级停 40 帧。
+        // 用来验证"放大之后会不会重新渲染区域图"——只设一次 KURISU_ZOOM 是测不出来的：
+        // 那时还没有旧区域图可复用，走不到那条判断。
+        if let Ok(seq) = std::env::var("KURISU_ZOOM_SEQ") {
+            if self.doc_path.is_some() && self.last_viewport.is_positive() {
+                use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+                static TICK: AtomicU32 = AtomicU32::new(0);
+                static STEP: AtomicUsize = AtomicUsize::new(0);
+                let steps: Vec<f32> = seq
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<f32>().ok())
+                    .collect();
+                let t = TICK.fetch_add(1, Ordering::Relaxed);
+                if t % 40 == 39 {
+                    if let Some(z) = steps.get(STEP.load(Ordering::Relaxed)) {
+                        self.set_scale(*z);
+                        let vp = self.last_viewport.size();
+                        let size = self.view_size_px(self.page_index);
+                        if size.x > vp.x {
+                            self.offset.x = -(size.x - vp.x) * 0.5;
+                        }
+                        if size.y > vp.y {
+                            self.offset.y = -(size.y - vp.y) * 0.5;
+                        }
+                        STEP.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         // 截图核对用：在图库符号放上去（KURISU_PLACE_SYMBOL=door-single）
         if let Ok(id) = std::env::var("KURISU_PLACE_SYMBOL") {
             if self.doc_path.is_some()
@@ -5656,6 +5790,11 @@ mod dash_tests {
             color_refill_cell: std::cell::Cell::new(None),
             region_unavailable: false,
             region_sent_at: None,
+            region_stall: 0,
+            region_wait_s: 3.0,
+            region_hard_fail: false,
+            region_rtt_ms: 0,
+            region_retry_at: None,
             requested: HashMap::new(),
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
@@ -6861,6 +7000,89 @@ mod dash_tests {
         assert!(!app.deep_zoom(0), "区域渲染不可用时不该再算深度放大");
     }
 
+    /// 放大以后必须重新渲染区域图：已有那块"更大、但每点像素更少"的图不能拿来顶。
+    ///
+    /// 回归用例：旧实现比较的是纹理总宽度（≈视口宽度，与缩放无关），
+    /// 于是第一块区域图出来之后就再也不请求了——用户看到的"放大到某一档就不重绘"。
+    #[test]
+    fn deeper_zoom_asks_for_a_sharper_region() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(1684.0, 2384.0)];
+        app.dims_known = vec![true];
+        app.page_count = 1;
+        app.doc_path = Some(std::path::PathBuf::from("dummy.pdf"));
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 760.0));
+        let avail = egui::Rect::from_min_size(egui::pos2(200.0, 120.0), egui::vec2(1000.0, 760.0));
+
+        // 先来一块"覆盖整页、但只有 0.5 像素/点"的区域图（相当于 400% 时渲的）
+        let img = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
+        let tex = ctx.load_texture("region-old", img, egui::TextureOptions::LINEAR);
+        app.region_tex.insert(
+            0,
+            RegionTex {
+                region: Region {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1684.0,
+                    h: 2384.0,
+                },
+                width_px: 842,
+                tex,
+            },
+        );
+
+        // 放大到 1200%：屏幕像素/点 变成 ~0.59，旧图只有 0.5 —— 不够清，必须重渲
+        app.scale = 12.0;
+        app.region_requested.clear();
+        let _ = app.region_request_if_needed(0, avail);
+        assert!(
+            app.region_requested.contains_key(&0),
+            "放大后应该重新请求区域图，而不是继续用旧的拉伸"
+        );
+    }
+
+    /// 反过来：已有的区域图分辨率够、也盖得住，就不该重复请求（别把渲染线程压死）。
+    #[test]
+    fn sharp_enough_region_is_not_re_requested() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(1684.0, 2384.0)];
+        app.dims_known = vec![true];
+        app.page_count = 1;
+        app.doc_path = Some(std::path::PathBuf::from("dummy.pdf"));
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 760.0));
+        let avail = egui::Rect::from_min_size(egui::pos2(200.0, 120.0), egui::vec2(1000.0, 760.0));
+
+        // 12 像素/点（正好是 1200% 需要的密度），盖住整页。
+        // 纹理本身给个小的就行：判断只读 width_px / region 这两个元数据。
+        let img = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
+        let tex = ctx.load_texture("region-sharp", img, egui::TextureOptions::LINEAR);
+        app.region_tex.insert(
+            0,
+            RegionTex {
+                region: Region {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1684.0,
+                    h: 2384.0,
+                },
+                width_px: 1684 * 12,
+                tex,
+            },
+        );
+
+        app.scale = 12.0;
+        app.region_requested.clear();
+        let _ = app.region_request_if_needed(0, avail);
+        assert!(
+            !app.region_requested.contains_key(&0),
+            "已经够清就不该再请求，否则一直在白渲"
+        );
+    }
+
     /// 低内存：非当前页的 CPU 位图会被省掉；切过去时按已有宽度补渲一次（只发一次请求）。
     #[test]
     fn switching_page_refills_missing_cpu_image_once() {
@@ -7206,6 +7428,86 @@ mod dash_tests {
             let w = if ico[off] == 0 { 256 } else { ico[off] as usize };
             assert!(w >= 16, "出现了过小的尺寸：{w}");
         }
+    }
+
+    /// 区域渲染"等超时"以后不能一票否决：一次超时只是重新发一次请求，
+    /// 连着三次都没有任何结果才退回整页渲染。
+    ///
+    /// 回归用例：旧代码第一次超时就 `region_unavailable = true`，
+    /// 于是整份文档再也不会清晰化 —— 用户看到的就是"放大到某一档之后不再重绘"。
+    #[test]
+    fn region_timeout_is_retried_before_falling_back() {
+        let mut app = test_app();
+        app.region_unavailable = false;
+        app.region_hard_fail = false;
+        app.region_stall = 0;
+        app.region_sent_at = Some(std::time::Instant::now());
+
+        app.region_wait_timeout();
+        assert!(!app.region_unavailable, "第一次超时不该关掉区域渲染");
+        assert_eq!(app.region_stall, 1);
+        assert!(app.region_sent_at.is_none(), "超时后要清掉计时，重新起算");
+
+        app.region_wait_timeout();
+        assert!(!app.region_unavailable, "第二次超时仍然该继续试");
+        assert_eq!(app.region_stall, 2);
+
+        app.region_wait_timeout();
+        assert!(app.region_unavailable, "连续三次一条结果都没有，才退回整页");
+    }
+
+    /// 换缩放级别时，之前"因为慢而放弃"的结论要作废，重新给区域渲染一个机会。
+    #[test]
+    fn zoom_change_retries_slow_region_rendering() {
+        let mut app = test_app();
+        app.region_unavailable = true;
+        app.region_hard_fail = false;
+        app.region_stall = 3;
+        app.set_scale(4.0);
+        assert!(!app.region_unavailable, "换了缩放级别应该重新试区域渲染");
+        assert_eq!(app.region_stall, 0);
+    }
+
+    /// 硬失败（区域渲染明确返回失败：打不开第二份文档、页面带 /Rotate）不该反复重试。
+    #[test]
+    fn hard_region_failure_is_not_retried_on_zoom() {
+        let mut app = test_app();
+        app.region_unavailable = true;
+        app.region_hard_fail = true;
+        app.set_scale(5.0);
+        assert!(app.region_unavailable, "硬失败重试也是白试");
+        app.retry_region_after_slow();
+        assert!(app.region_unavailable);
+    }
+
+    /// 结果回来了（哪怕是被顶掉的那一条）就说明管道是活的：卡住计数清零。
+    #[test]
+    fn any_region_result_clears_the_stall_counter() {
+        let mut app = test_app();
+        app.region_stall = 3;
+        app.region_requested.insert(7, (Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 100));
+        app.region_sent_at = Some(std::time::Instant::now());
+        // 被顶掉的那条（is_current = false）也算"管道活着"
+        app.region_result_arrived(false, false, 900);
+        assert_eq!(app.region_stall, 0, "有结果回来就不该再算卡住");
+        assert!(
+            app.region_sent_at.is_some(),
+            "还有未完成的请求，计时应该重新起算"
+        );
+    }
+
+    /// 一次慢了 1.6 秒的区域渲染，会把"等多久算太久"的阈值放宽到 6.4 秒，
+    /// 免得下一次正常但慢的结果又被误判成卡住。
+    #[test]
+    fn slow_region_result_widens_the_timeout() {
+        let mut app = test_app();
+        app.region_wait_s = 3.0;
+        app.region_result_arrived(true, true, 1600);
+        assert!(app.region_wait_s > 6.0, "阈值应随实测往返放宽：{}", app.region_wait_s);
+        assert_eq!(app.region_rtt_ms, 1600);
+        // 有上限，别放到天荒地老
+        app.region_result_arrived(true, true, 60_000);
+        assert!(app.region_wait_s <= 30.0);
     }
 
     /// 量一下 PDFium 的渲染耗时（首屏快慢的根因判断）。
