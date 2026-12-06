@@ -4562,8 +4562,9 @@ impl PdfApp {
             egui::Color32::from_gray(120)
         };
 
-        // 应用图标（图纸 + 尺寸线）
-        let badge = 68.0;
+        // 应用图标（A 徽记）
+        // 64 是预渲染档位里真正有的一张：按 1:1 画出来，不做任何缩放
+        let badge = 64.0;
         let badge_rect = egui::Rect::from_center_size(
             egui::pos2(c.x, c.y - 58.0),
             egui::vec2(badge, badge),
@@ -4611,13 +4612,18 @@ impl PdfApp {
         }
     }
 
-    /// 取一张像素尺寸最接近 `px`（屏幕像素）的图标纹理。
-    /// 每个尺寸都是单独超采样渲染的，所以 16px 也是清晰的，不会缩糊。
+    /// 取一张够用的图标纹理（`px` 是逻辑尺寸，内部换算成屏幕像素）。
+    /// 每个尺寸都是单独超采样渲染的，所以 16px 也是清晰的。
+    ///
+    /// 挑「不小于需要的那一档」而不是「最接近的」：宁可把 64 缩到 56，
+    /// 也不要把 48 放大到 56 —— 放大一定糊，那正是空状态徽记看着粗糙的原因。
     fn app_icon_tex(&mut self, ctx: &egui::Context, px: f32) -> Option<egui::TextureHandle> {
         let want = (px * ctx.pixels_per_point()).round().max(8.0) as u32;
-        let bucket = *APP_ICON_SIZES
+        let bucket = APP_ICON_SIZES
             .iter()
-            .min_by_key(|s| (**s as i64 - want as i64).abs())?;
+            .copied()
+            .find(|s| *s >= want)
+            .unwrap_or(*APP_ICON_SIZES.last()?);
         if let Some(t) = self.app_icon_tex.get(&bucket) {
             return Some(t.clone());
         }
@@ -7150,57 +7156,30 @@ mod dash_tests {
         assert!(app.open_requested, "点空画布应该请求打开文件");
     }
 
-    /// 应用图标：栗色圆角方块 + 一张折角纸 + 一条双箭头尺寸线 + 一个标注红点。
+    /// 应用图标就是 DSH kurisu 皮肤里的 Amadeus 徽记：绯红→青绿渐变 + 白色 A。
     #[test]
-    fn app_icon_is_the_plan_badge() {
+    fn app_icon_is_the_kurisu_badge() {
         let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
             .expect("icon.png 应能解码")
             .to_rgba8();
         assert_eq!(img.dimensions(), (256, 256), "运行时图标应为 256×256");
 
-        // 圆角外应透明（第 3 行就已经在圆角里，取更靠外的角）
-        assert_eq!(img.get_pixel(1, 1)[3], 0, "四角要透明");
-        // 背景是栗色渐变：左上更深，右下更亮，两边都是 R>G>B
-        let tl = img.get_pixel(30, 30);
-        let br = img.get_pixel(226, 226);
-        for (name, p) in [("左上", tl), ("右下", br)] {
-            assert_eq!(p[3], 255, "{name}应当是实心的");
-            assert!(
-                p[0] > p[1] && p[1] > p[2],
-                "{name}应是栗色（R>G>B）：{p:?}"
-            );
-        }
-        assert!(
-            tl[0] < br[0] && tl[2] < br[2],
-            "左边深、右边亮，135° 渐变方向不对：{tl:?} vs {br:?}"
-        );
-        // 纸面：米色、面积够大（这就是图标的主体）
-        let paper = (0..256)
+        // 圆角外应透明
+        assert_eq!(img.get_pixel(2, 2)[3], 0, "四角要透明");
+        // 左上偏绯红、右下偏青绿（135° 渐变）
+        let tl = img.get_pixel(52, 52);
+        let br = img.get_pixel(204, 204);
+        assert!(tl[3] == 255 && tl[0] > tl[2], "左上应是绯红：{tl:?}");
+        assert!(br[3] == 255 && br[2] > br[0], "右下应是青绿：{br:?}");
+        // 中部有白色的 A
+        let white = (0..256)
             .flat_map(|y| (0..256).map(move |x| (x, y)))
             .filter(|(x, y)| {
                 let p = img.get_pixel(*x, *y);
-                p[3] == 255 && p[0] > 235 && p[1] > 225 && p[2] > 205
+                p[0] > 240 && p[1] > 240 && p[2] > 240 && p[3] == 255
             })
             .count();
-        assert!(paper > 12000, "纸面太小：{paper} 个像素");
-        // 尺寸线：纸面上应有成片的深栗色（箭头 + 横线）
-        let ink = (0..256)
-            .flat_map(|y| (0..256).map(move |x| (x, y)))
-            .filter(|(x, y)| {
-                let p = img.get_pixel(*x, *y);
-                p[3] == 255 && p[0] < 150 && p[1] < 110 && p[2] < 80
-            })
-            .count();
-        assert!(ink > 400, "尺寸线太细了：{ink} 个像素");
-        // 标注红点：要有相当一片偏红的实心像素（不是渐变里的褐）
-        let red = (0..256)
-            .flat_map(|y| (0..256).map(move |x| (x, y)))
-            .filter(|(x, y)| {
-                let p = img.get_pixel(*x, *y);
-                p[3] == 255 && p[0] > 150 && p[1] < 90 && p[2] < 80
-            })
-            .count();
-        assert!(red > 300, "右上角的标注红点没画出来：{red} 个像素");
+        assert!(white > 800, "中间的白色字母太小：{white} 个像素");
 
         // 每个尺寸都预渲染过，16px 也要有该有的样子
         for s in APP_ICON_SIZES {
