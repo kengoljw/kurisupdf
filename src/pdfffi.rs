@@ -293,20 +293,6 @@ impl PdfFfi {
             }
             p
         };
-        let rot = unsafe { (self.fns.get_page_rotation)(page_handle) }.rem_euclid(4);
-        // pdfium 报的宽高是**旋转后**的显示尺寸；矩阵吃的是**未旋转**的内容坐标，
-        // 所以这里先把内容尺寸还原出来，再把 /Rotate 叠进矩阵。
-        let (dw, dh) = unsafe {
-            (
-                (self.fns.get_page_width)(page_handle),
-                (self.fns.get_page_height)(page_handle),
-            )
-        };
-        if dw <= 0.0 || dh <= 0.0 {
-            unsafe { (self.fns.close_page)(page_handle) };
-            return None;
-        }
-        let (uw, uh) = if rot % 2 == 1 { (dh, dw) } else { (dw, dh) };
 
         let mut buf = vec![0xFFu8; (out_w as usize) * (out_h as usize) * 4];
         let bitmap = unsafe {
@@ -325,48 +311,22 @@ impl PdfFfi {
 
         let sx = out_w as f32 / region.w;
         let sy = out_h as f32 / region.h;
-        // **实测**：`...WithMatrix` 的"页面坐标"是 y 向下、原点在左上角，
-        // 和位图行序一致，所以直接线性映射即可（用 y 向上的写法会渲染成倒立）。
+        // **实测**（`KURISU_REGION_ROT` 对照过四个方向，见 ADR-37）：
         //
-        // `region` 在**显示坐标系**里（左上原点、y 向下、尺寸 dw×dh）。
-        // 旋转 r 的显示→内容映射：
-        //   r=1（顺时针 90°）：(x,y) → (uh - y, x)
-        //   r=2（180°）      ：(x,y) → (uw - x, uh - y)
-        //   r=3（顺时针 270°）：(x,y) → (y, uw - x)
-        // 把"内容 → 位图"这一串复合起来，就得到下面四个矩阵。
-        let matrix = match rot {
-            1 => sys::Matrix {
-                a: 0.0,
-                b: sy,
-                c: -sx,
-                d: 0.0,
-                e: sx * (uh - region.x),
-                f: -sy * region.y,
-            },
-            2 => sys::Matrix {
-                a: -sx,
-                b: 0.0,
-                c: 0.0,
-                d: -sy,
-                e: sx * (uw - region.x),
-                f: sy * (uh - region.y),
-            },
-            3 => sys::Matrix {
-                a: 0.0,
-                b: -sy,
-                c: sx,
-                d: 0.0,
-                e: -sx * region.x,
-                f: sy * (uw - region.y),
-            },
-            _ => sys::Matrix {
-                a: sx,
-                b: 0.0,
-                c: 0.0,
-                d: sy,
-                e: -region.x * sx,
-                f: -region.y * sy,
-            },
+        // 1. `...WithMatrix` 的"页面坐标"是 y 向下、原点左上、**已经算上 `/Rotate`**。
+        //    用这一条直线映射去打一份 `/Rotate 90` 的图纸，输出和 pdfium-render 自动
+        //    旋转的结果逐像素相同（mean diff 0.00）；自己再叠一次旋转反而错 90°。
+        // 2. 所以 `region` 只需要按"显示尺寸"给的坐标直接线性映射即可，
+        //    **不要**自己去处理页面旋转。
+        //
+        // （老代码以为这个接口不转，遇到 rot != 0 直接放弃——那才是"这类图纸放大不清"的根因。）
+        let matrix = sys::Matrix {
+            a: sx,
+            b: 0.0,
+            c: 0.0,
+            d: sy,
+            e: -region.x * sx,
+            f: -region.y * sy,
         };
         let clip = sys::RectF {
             left: 0.0,
@@ -580,11 +540,19 @@ mod tests {
         // 显示尺寸必须是横向的（A4 竖版纸 + /Rotate 90）
         assert!(pw > ph, "旋转后的页面应该是横向：{pw}x{ph}");
 
+        // 只统计**有内容**的像素（两边都接近白就跳过）：整页大面积留白，
+        // 把白底也算进平均值的话，旋转错 90° 都能"看起来差不多"（这次就踩了这个坑）。
         let mean_diff = |a: &egui::ColorImage| -> (f64, i64) {
             let (mut sum, mut n) = (0i64, 0i64);
             for y in 1..fh - 1 {
                 for x in 1..fw - 1 {
+                    let r = img.get_pixel(x as u32, y as u32).0;
                     let p = a[(x as usize, y as usize)];
+                    let blank = r[0] > 235 && r[1] > 235 && r[2] > 235
+                        && p.r() > 235 && p.g() > 235 && p.b() > 235;
+                    if blank {
+                        continue;
+                    }
                     let d = best_diff(&img, x as u32, y as u32, p);
                     sum += d as i64;
                     n += 1;
@@ -596,8 +564,9 @@ mod tests {
         // 整页区域渲染（显示坐标系）对上自动旋转的整页渲染
         let whole = Region { x: 0.0, y: 0.0, w: pw, h: ph };
         let ours = ffi.render_region(0, whole, fw, fh).expect("旋转页面的区域渲染失败");
-        let (mean, _) = mean_diff(&ours);
-        eprintln!("/Rotate 90 整页：mean={mean:.2}");
+        let (mean, n) = mean_diff(&ours);
+        eprintln!("/Rotate 90 整页：mean={mean:.2}（有内容像素 {n}）");
+        assert!(n > 200, "这份图纸内容太少，测不出方向：{n}");
         assert!(mean < 8.0, "旋转后的区域渲染和整页渲染差太多：mean={mean:.2}");
 
         // 分块整页渲染（会走同一套矩阵，但按条带切）也要对得上

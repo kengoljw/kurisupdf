@@ -32,7 +32,7 @@
 | `symbols` | `SymbolPath`（0..1 归一化 y-up）+ `SymbolDef::place` + `SymbolLibrary` | 路径归一化；sidecar 只存 `id` |
 | `layout` | 页排列/可见页计算 | 无 PDFium 依赖 |
 | `render` | 请求通道 + 两个渲染线程 + `RegionRenderer` | 结果按 `gen` 丢弃旧代次；**busy 计数器必须与"实际发送的结果数"一致**（见 review #1） |
-| `pdfffi` | `Region` + `PdfFfi`（LoadLibrary/GetProcAddress/区域渲染/分块整页） | 所有 PDFium 调用持 `pdfguard` 锁；`/Rotate` 已折进矩阵（显示坐标系进、内容坐标出） |
+| `pdfffi` | `Region` + `PdfFfi`（LoadLibrary/GetProcAddress/区域渲染/分块整页） | 所有 PDFium 调用持 `pdfguard` 锁；`/Rotate` 由 `...WithMatrix` 自己处理，region 用显示坐标直接映射 |
 | `pdfedit` | 读页面尺寸/标注/加密探测 | 懒加载，open 不解析全文 |
 | `pdfwrite` | 标注写回 PDF | 不直接写用户原文件（内存副本 + 手动保存） |
 | `pdfcrypt` | R4 + AES-128（/O /U /密钥/对象密钥） | 只做标准安全处理器，不做证书/公钥 |
