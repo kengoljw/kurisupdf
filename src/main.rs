@@ -12,6 +12,7 @@ mod app_files;
 mod app_input;
 mod app_view;
 mod clipboard;
+mod demo;
 mod doc_state;
 mod fonts;
 mod icons;
@@ -49,6 +50,8 @@ static SYMBOL_DEMO_SEEDED: std::sync::atomic::AtomicBool =
 static ZOOM_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 折线演示也只种一次（`KURISU_POLY_DEMO`）。
 static POLY_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// README 说明图的演示标注也只种一次（`KURISU_DEMO`，见 `demo.rs`）
+static ANNOT_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 属性面板的高度估算（像素）。
 ///
@@ -4797,6 +4800,15 @@ impl PdfApp {
                     self.annot.select_only(a);
                     self.annot.sub = SubSel::None;
                 }
+            }
+        }
+        // 截图核对用：README 说明图用的演示标注（KURISU_DEMO=legend|plan|symbols）
+        if let Ok(which) = std::env::var("KURISU_DEMO") {
+            if self.doc_path.is_some()
+                && self.last_viewport.is_positive()
+                && !ANNOT_DEMO_SEEDED.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                demo::seed(self, which.trim());
             }
         }
         // 截图核对用：放一个折线并选中它（看属性面板的「节点编辑」那两行）

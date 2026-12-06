@@ -19,8 +19,10 @@ kurisupdf 是一个看工程图的工具。A0 总图、施工图、装配图丢�
 它只有一个 exe 和几包依赖：不写注册表、不进 `%APPDATA%`、不装 VC++ 运行库，解压到 U 盘里换台机器照样开。
 
 <p align="center">
-  <a href="docs/img/main.png"><img src="docs/img/main.png" width="900" alt="主界面：连续滚动、缩略图侧栏、工具栏"></a>
+  <a href="docs/img/plan.png"><img src="docs/img/plan.png" width="900" alt="在主界面里给一张平面图做审图批注"></a>
 </p>
+
+这是它平常的样子：云线圈出要改的楼梯间，引线标签写清要求，箭头指到具体柱位，绿色的那两处是照比例尺量出来的长度和面积。
 
 ## 下载与开始使用
 
@@ -29,13 +31,27 @@ kurisupdf 是一个看工程图的工具。A0 总图、施工图、装配图丢�
 
 打开图纸时侧栏会先把全部页列出来，缩略图随后填进去。放大不会变糊，也不会为了看清一条尺寸线吃你几百 MB 内存——1200% 下只渲染视口里那一小块，几十毫秒出图，这对只有 8G 内存的办公机挺要紧。想转过来看就按 `R`，那只是视图旋转，不动文件。
 
+## 标注模块长什么样
+
+<p align="center">
+  <img src="docs/img/annot.png" width="540" alt="标注模块的十四种形状">
+</p>
+
+上面这十四样东西都是这个模块自己画的，不是贴图：每条线都是矢量，能拖节点、能旋转、能改线型和叠放顺序；写回 PDF 时变成标准注解，别人用 Acrobat、Foxit 或者手机预览都看得见，也能再选中。
+
+这张图本身也是可重现的：底图由 `assets/make_demo_plan.py` 画出来，标注由 `src/demo.rs` 铺上去，跑一遍脚本就能重出——改了标注模型、换了配色，一眼就能看出示意图还对不对。
+
 ## 你会用到的几件事
 
 测量：先选比例尺（`1:100` 这类），或者用两点标定。吸附落在线中心而不是线边缘，旁边有个 6 倍放大镜帮你确认。尺寸标注按 ISO 129-1 的起止符号和数字基线画；面积标签按 GB/T 50001-2010 写成 `面积 12.35 sqm`。量完可以导出 CSV。
 
 批注：直线、箭头、逐边带弧的折线、带填充的凹多边形、矩形、椭圆、文字、引线标签、手绘、云线（当线型用）。选中文字能直接标高亮和删除线，写回时是标准注解。多选、拖节点、加删点、旋转、调图层都在属性栏里。
 
-建筑图库按 `Ctrl+Shift+Y`，门、窗之类的符号点一下再点到图上，落下来就是矢量标注，放多大都不糊。侧栏与图库见[图库说明](docs/symbol-library.md)。
+建筑图库按 `Ctrl+Shift+Y`，门、窗之类的符号点一下再点到图上，落下来就是矢量标注，放多大都不糊；侧车文件里只存符号名，以后改符号路径不用重存图纸。细节见[图库说明](docs/symbol-library.md)。
+
+<p align="center">
+  <img src="docs/img/symbols.png" width="760" alt="建筑图库面板与放到图上的门窗符号">
+</p>
 
 文件：多标签同开几份图，页面提取、拆分、插入、删除、换序、旋转，导出每页 PNG，标注写回标准注解，加密 PDF 也能直接打开（复用原密码），自己也能加密导出。
 
@@ -58,6 +74,7 @@ kurisupdf 不联网。打开、渲染、测量、批注、写回都在你的机�
 - [构建](docs/build.md) · [架构](docs/architecture.md) · [交互与快捷键](docs/interaction.md) · [测量与吸附](docs/measure.md) · [标注模型](docs/annotation-model.md)
 - 为什么这么做、踩过哪些坑：[关键决策记录](docs/decisions.md)（33 条）和[缺陷审视](docs/review.md)
 - 测试怎么跑：[测试说明](docs/testing.md)。207 个测试，含离屏渲染整界面做像素回归
+- 上面的示意图怎么重出：`python assets/make_demo_plan.py` 画底图，程序加 `KURISU_DEMO=legend|plan|symbols` 铺标注
 - 发现问题请[提 issue](https://github.com/kengoljw/kurisupdf/issues/new)
 
 ## 许可
