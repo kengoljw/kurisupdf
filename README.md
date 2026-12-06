@@ -73,7 +73,7 @@ kurisupdf 不联网。打开、渲染、测量、批注、写回都在你的机�
 
 - [构建](docs/build.md) · [架构](docs/architecture.md) · [交互与快捷键](docs/interaction.md) · [测量与吸附](docs/measure.md) · [标注模型](docs/annotation-model.md)
 - 为什么这么做、踩过哪些坑：[关键决策记录](docs/decisions.md)（33 条）和[缺陷审视](docs/review.md)
-- 测试怎么跑：[测试说明](docs/testing.md)。207 个测试，含离屏渲染整界面做像素回归
+- 测试怎么跑：[测试说明](docs/testing.md)。214 个测试，含离屏渲染整界面做像素回归
 - 上面的示意图怎么重出：`python assets/make_demo_plan.py` 画底图，程序加 `KURISU_DEMO=legend|plan|symbols` 铺标注
 - 发现问题请[提 issue](https://github.com/kengoljw/kurisupdf/issues/new)
 
