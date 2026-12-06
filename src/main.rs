@@ -1217,6 +1217,8 @@ struct PdfApp {
     color_refill_cell: std::cell::Cell<Option<usize>>,
     /// 已发起但未完成的渲染请求：page -> 请求宽度
     requested: HashMap<usize, i32>,
+    /// 整页渲染失败后的退避时间：(page, width) -> 下次允许重试的时刻
+    render_retry_at: HashMap<(usize, i32), std::time::Instant>,
     /// 上一帧视口尺寸（用于发起渲染请求）
     last_viewport: egui::Rect,
     sidebar: sidebar::Sidebar,
@@ -1437,6 +1439,7 @@ impl PdfApp {
             region_rtt_ms: 0,
             region_retry_at: None,
             requested: HashMap::new(),
+            render_retry_at: HashMap::new(),
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
             show_sidebar: true,
@@ -2222,6 +2225,7 @@ impl PdfApp {
         self.region_requested.clear();
         // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会
         self.region_unavailable = false;
+        self.render_retry_at.clear();
         self.region_hard_fail = false;
         self.region_stall = 0;
         self.region_wait_s = 3.0;
@@ -2501,6 +2505,9 @@ impl PdfApp {
         }
 
         self.scale = new;
+        if region_log() {
+            eprintln!("CLR requested (set_scale -> {new:.3})");
+        }
         // **不清纹理**：旧位图先拉伸顶着，区域图等新的到了再换。
         // （以前每滚一格都清空，结果"缩放到 900% 之后很久都没有清晰结果"）
         self.requested.clear();
@@ -2698,6 +2705,17 @@ impl PdfApp {
         None
     }
 
+    /// 这一页这个宽度的整页渲染，刚才失败过还在退避期内吗？
+    ///
+    /// 没有退避时，一次"被顶掉"就会变成每帧重发一次请求 → 又顶掉 → 永远渲不完
+    /// （这份 A2 图纸就是卡在这上面，只看到「渲染中…」）。
+    fn render_backoff_active(&self, page: usize, width: i32) -> bool {
+        self.render_retry_at
+            .get(&(page, width))
+            .map(|t| t.elapsed().as_millis() < 800)
+            .unwrap_or(false)
+    }
+
     fn request_single(&mut self) {
         let page = self.page_index;
         self.ensure_page_dims(page);
@@ -2740,7 +2758,8 @@ impl PdfApp {
             } else {
                 need
             };
-            if self.requested.get(&page) != Some(&target) {
+            let backing_off = self.render_backoff_active(page, target);
+            if self.requested.get(&page) != Some(&target) && !backing_off {
                 self.requested.insert(page, target);
                 reqs.push(render::RenderReq {
                     page,
@@ -2752,6 +2771,20 @@ impl PdfApp {
         }
 
         if !reqs.is_empty() {
+            if region_log() {
+                for r in &reqs {
+                    eprintln!(
+                        "REQ 页{} 宽{} gen={} (needed {} have {} deep {} scale {:.2})",
+                        r.page + 1,
+                        r.width_px,
+                        r.gen,
+                        need,
+                        have,
+                        deep,
+                        self.scale
+                    );
+                }
+            }
             self.renderer.request_batch(reqs);
         }
     }
@@ -2931,6 +2964,15 @@ impl PdfApp {
             if result.gen != self.doc_gen {
                 continue;
             }
+            // 被顶掉的结果**不要**动在途标记：标记属于"后发的那一批"，
+            // 清掉它主线程就会以为没人要了，于是每帧重发一次 → 又顶掉 → 永远渲不完。
+            // （这就是"这份图纸一直转圈、只有『渲染中…』"的死循环）
+            if result.cancelled {
+                if region_log() {
+                    eprintln!("RES 页{} 宽{} 被顶掉（不动在途标记）", result.page + 1, result.width_px);
+                }
+                continue;
+            }
             // 校验宽度：等于当前需要的宽度 → 采用；小于 → 当预览图采用（随后补全清）；
             // 大于 → 过期（缩放变小了），丢弃
             let expected = self.page_width_px(result.page);
@@ -2971,7 +3013,19 @@ impl PdfApp {
                 continue;
             }
 
-            // 无论成功与否都清除在途标记，允许后续重试
+            // 真失败（不是被顶掉）才清在途标记，并记下时间做退避：
+            // 不限制的话，一次渲不完就会每帧重发一次，把整页渲染永远顶掉。
+            if result.image.is_none() {
+                self.render_retry_at
+                    .insert((result.page, result.width_px), std::time::Instant::now());
+                if region_log() {
+                    eprintln!(
+                        "RES 页{} 宽{} 渲染失败，退避 800ms 再试",
+                        result.page + 1,
+                        result.width_px
+                    );
+                }
+            }
             self.requested.remove(&result.page);
 
             if let Some(image) = result.image {
@@ -5796,6 +5850,7 @@ mod dash_tests {
             region_rtt_ms: 0,
             region_retry_at: None,
             requested: HashMap::new(),
+            render_retry_at: HashMap::new(),
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
             show_sidebar: false,
@@ -7508,6 +7563,28 @@ mod dash_tests {
         // 有上限，别放到天荒地老
         app.region_result_arrived(true, true, 60_000);
         assert!(app.region_wait_s <= 30.0);
+    }
+
+    /// 整页渲染失败后要退避：否则每帧重发一次请求，把正在渲的那一次顶掉，
+    /// 页面永远渲不完（只看到「渲染中…」）。
+    #[test]
+    fn failed_full_render_backs_off_before_retrying() {
+        let mut app = test_app();
+        app.render_retry_at.clear();
+        assert!(!app.render_backoff_active(0, 800), "还没失败过，不该退避");
+        app.render_retry_at
+            .insert((0, 800), std::time::Instant::now());
+        assert!(app.render_backoff_active(0, 800), "刚失败过，应该退避");
+        assert!(
+            !app.render_backoff_active(0, 400),
+            "别的宽度是另一次尝试，不该被牵连"
+        );
+        // 把时间往前拨到退避期之外
+        app.render_retry_at.insert(
+            (0, 800),
+            std::time::Instant::now() - std::time::Duration::from_millis(800),
+        );
+        assert!(!app.render_backoff_active(0, 800), "过了退避期要允许重试");
     }
 
     /// 量一下 PDFium 的渲染耗时（首屏快慢的根因判断）。

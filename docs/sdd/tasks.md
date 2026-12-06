@@ -11,7 +11,7 @@
 
 - **TASK-01** [REQ-012] 给 `pdfcrypt` 加一条已知答案测试向量（/O /U /文件密钥各一）。
   验收：`cargo test --lib pdfcrypt` 通过；若与参考值不符则修并记 ADR。
-- **TASK-02** [REQ-002] ~~确认 `/Rotate` 页面的回退行为~~ → 已改为直接支持：旋转折进区域渲染矩阵（ADR-37）。
+- **TASK-02** [REQ-002] ~~确认 `/Rotate` 页面的回退行为~~ → 已改为直接支持：接口本身会转，删掉拒绝即可（ADR-37）。
   验收：旋转 90°/180° 的 PDF 打开、缩放、截图正常。
 - **TASK-03** [NFR-005] 用低内存环境（`KURISU_CACHE_MP=12`）跑 selftest，确认预算生效。
   验收：`KURISU_CACHE_MP=12 powershell scripts/selftest.ps1` exit 0，峰值内存下降。

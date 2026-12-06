@@ -42,7 +42,7 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 > 历史教训：这两个复制测试原来先写 `SENTINEL` 再读"原内容"，等于把 `SENTINEL` 当成了用户原内容 ——
 > 跑完测试剪贴板里就剩 `SENTINEL`。现在先读后写，并有 `cargo test` 前后的实测记录。
 
-## 测试清单（214 个）
+## 测试清单（215 个）
 
 ### lib（118 个）
 

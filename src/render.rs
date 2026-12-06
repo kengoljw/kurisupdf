@@ -254,6 +254,8 @@ fn render_loop(
         batch.sort_by_key(|r| r.page);
 
         for req in batch {
+            // 这一条是不是"被新批次顶掉"（不是渲染失败）。见下面的 cancelled 说明。
+            let mut superseeded = false;
             // 区域渲染走独立线程（RegionRenderer），这里只渲整页
             let image = match req.region {
                 None => {
@@ -273,16 +275,24 @@ fn render_loop(
                     let chunked = ffi.as_ref().and_then(|f| {
                         let t = std::time::Instant::now();
                         let img = f.render_page_strips(req.page, req.width_px, &abort);
-                        if std::env::var("KURISU_TIMING").is_ok() && img.is_some() {
+                        if std::env::var("KURISU_TIMING").is_ok() {
                             eprintln!(
-                                "TIMING 分块整页 页{} 宽{} 用时{}ms",
+                                "TIMING 分块整页 页{} 宽{} 用时{}ms -> {}",
                                 req.page + 1,
                                 req.width_px,
-                                t.elapsed().as_millis()
+                                t.elapsed().as_millis(),
+                                if img.is_some() { "OK" } else { "失败/被打断" }
                             );
                         }
                         img
                     });
+                    if std::env::var("KURISU_TIMING").is_ok() && ffi.is_none() {
+                        eprintln!(
+                            "TIMING 分块渲染没有可用句柄（ffi={} failed={}），走 pdfium-render 整页",
+                            ffi.is_none(),
+                            ffi_failed
+                        );
+                    }
                     match chunked {
                         Some(img) => Some(img),
                         None => {
@@ -290,6 +300,10 @@ fn render_loop(
                             // （render_one 不会中途放弃，会把白烧锁）；整页失败/带
                             // /Rotate 的页面才走 render_one 兜底。
                             if req_gen.load(Ordering::Relaxed) != my_gen {
+                                // 被新批次顶掉了：按"取消"回报，**不能**当失败。
+                                // 当成失败的话，主线程会去清在途标记、立刻重发，
+                                // 又把正在渲染的那一次顶掉 —— 大图纸上永远渲不完。
+                                superseeded = true;
                                 None
                             } else {
                                 render_one(doc, req.page, req.width_px)
@@ -307,7 +321,7 @@ fn render_loop(
                     gen: req.gen,
                     region: req.region,
                     image,
-                    cancelled: false,
+                    cancelled: superseeded,
                 })
                 .is_err()
             {
