@@ -1,6 +1,6 @@
 [package]
 name = "kurisupdf"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 description = "kurisupdf — 绿色版 PDF 图纸批注与测量工具"
 license = "Apache-2.0"
