@@ -6,6 +6,7 @@ pub mod icons;
 pub mod icons_data;
 pub mod layout;
 pub mod mem;
+pub mod pagecache;
 pub mod pdfcrypt;
 pub mod pdfguard;
 pub mod pdfffi;

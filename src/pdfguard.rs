@@ -26,6 +26,12 @@ static URGENT: AtomicBool = AtomicBool::new(false);
 /// 最近一次用户操作（毫秒，自进程启动）
 #[cfg(windows)]
 static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+/// 整页渲染/区域渲染正在干活：后台的缩略图先别抢锁。
+///
+/// 密集图纸一页要渲 3~5 秒，缩略图线程正好在这时插进来会把它挤到七八秒
+/// （用户看到的就是"翻页要等很久"）。主线程每帧把两个渲染器的忙碌状态写进来。
+#[cfg(windows)]
+static FOREGROUND: AtomicBool = AtomicBool::new(false);
 
 /// 独占 PDFium（阻塞）。只给后台线程用。
 #[cfg(windows)]
@@ -69,11 +75,17 @@ fn elapsed_ms() -> u64 {
 /// 否则用户停手前后台永远开不了工。
 #[cfg(windows)]
 pub fn background_allowed(idle_ms: u64) -> bool {
-    if urgent() {
+    if urgent() || FOREGROUND.load(Ordering::Relaxed) {
         return false;
     }
     let last = LAST_INPUT_MS.load(Ordering::Relaxed);
     last == 0 || elapsed_ms().saturating_sub(last) >= idle_ms
+}
+
+/// 主线程每帧调用：整页/区域渲染在途时，后台缩略图让路。
+#[cfg(windows)]
+pub fn set_foreground(busy: bool) {
+    FOREGROUND.store(busy, Ordering::Relaxed);
 }
 
 /// 尝试独占 PDFium。主线程用：拿不到就这一帧先不调用。

@@ -395,6 +395,7 @@ impl PdfApp {
                 &src,
                 &dst,
                 &self.annot.items,
+                &self.annot.hidden_pdf,
                 self.password.as_deref(),
                 &self.symbols,
             ) {

@@ -1178,6 +1178,17 @@ struct PdfApp {
     dims_known: Vec<bool>,
     /// 哪些页的 PDF 自带标注已经读过（懒加载：翻到哪页读哪页）
     pdf_annots_scanned: std::collections::HashSet<usize>,
+    /// PDF 标注的颜色（/C）：key = (路径, 修改时间, 大小)。
+    ///
+    /// pdfium 对带外观流的高亮/FreeText 读不出 /C（会返回失败），
+    /// pdfium-render 的回退又把标注当页面对象读，结果是黑色——用户看到"高亮全变灰"。
+    /// 直接从对象字典读 /C，整份文件只解析一次。
+    pdf_annot_colors: Option<(
+        std::path::PathBuf,
+        std::time::SystemTime,
+        u64,
+        Vec<annotations::PageAnnots>,
+    )>,
     /// 渲染缩放比例，1.0 = 72 DPI
     scale: f32,
     /// 单页模式的平移偏移
@@ -1290,6 +1301,9 @@ struct PdfApp {
     opened_at: Option<std::time::Instant>,
     /// 吸管：点击画布取色后填到这里（None = 不在取色）
     pick_color: Option<PickTarget>,
+    /// 打开对话框在后台线程跑（阻塞式对话框会把这一帧卡住：界面不重绘，
+    /// 最大化过渡/对话框抢焦点时标题栏就会画出残帧）。
+    open_dialog_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     /// 应用图标纹理（按像素尺寸分档缓存，取最接近的预渲染版本，任何 DPI 都不糊）
     app_icon_tex: HashMap<u32, egui::TextureHandle>,
     /// 空画布被点了一下：本帧结束后弹"打开文件"
@@ -1424,6 +1438,8 @@ impl PdfApp {
             page_dims: Vec::new(),
             dims_known: Vec::new(),
             pdf_annots_scanned: std::collections::HashSet::new(),
+            pdf_annot_colors: None,
+            open_dialog_rx: None,
             scale: 1.0,
             offset: egui::Vec2::ZERO,
             scroll_y: 0.0,
@@ -2250,9 +2266,8 @@ impl PdfApp {
                 // 内容流，20 页的图纸就是 600ms 起步（大图纸打开慢的主因）。
                 // 其余页在真正显示时再补读（见 collect_render）。
                 self.annot.items.clear();
-                self.annot.load_page_from_pdf(&doc, 0);
                 self.pdf_annots_scanned.clear();
-                self.pdf_annots_scanned.insert(0);
+                self.scan_page_annots(&doc, 0);
                 phase("读 PDF 自带标注(首页)", &mut mark);
                 self.annot.selected = None;
                 self.annot.draft = None;
@@ -2309,9 +2324,63 @@ impl PdfApp {
             return;
         }
         let Some(doc) = self.doc.clone() else { return };
-        if self.annot.load_page_from_pdf(&doc, page) {
+        self.scan_page_annots(&doc, page);
+    }
+
+    /// 读某一页的 PDF 自带标注（含颜色）。
+    fn scan_page_annots(&mut self, doc: &std::sync::Arc<pdfium_render::prelude::PdfDocument<'static>>, page: usize) {
+        // 先看这一页有没有标注：没有就不必解析整份文件（A0 图纸要几百毫秒）
+        let count = {
+            let Some(_guard) = pdfguard::try_lock() else {
+                return;
+            };
+            doc.pages()
+                .get(page as i32)
+                .map(|p| p.annotations().iter().count())
+                .unwrap_or(0)
+        };
+        if count == 0 {
+            self.pdf_annots_scanned.insert(page);
+            return;
+        }
+        let colors = self.annot_colors_for(page);
+        let disp = self.page_dims.get(page).copied().unwrap_or((0.0, 0.0));
+        if self
+            .annot
+            .load_page_from_pdf(doc, page, colors.as_ref(), disp)
+        {
             self.pdf_annots_scanned.insert(page);
         }
+    }
+
+    /// 取某一页标注的 /C 颜色（整份文件只解析一次，按路径+修改时间+大小失效）。
+    fn annot_colors_for(
+        &mut self,
+        page: usize,
+    ) -> Option<annotations::PageAnnots> {
+        let path = self.doc_path.clone()?;
+        let md = std::fs::metadata(&path).ok()?;
+        let mtime = md.modified().ok()?;
+        let len = md.len();
+        let fresh = matches!(
+            &self.pdf_annot_colors,
+            Some((p, m, l, _)) if *p == path && *m == mtime && *l == len
+        );
+        if !fresh {
+            let t = std::time::Instant::now();
+            let v = annotations::read_annot_info(&path)?;
+            if std::env::var("KURISU_TIMING").is_ok() {
+                eprintln!(
+                    "TIMING 读标注信息 {}ms，{} 页",
+                    t.elapsed().as_millis(),
+                    v.len()
+                );
+            }
+            self.pdf_annot_colors = Some((path, mtime, len, v));
+        }
+        self.pdf_annot_colors
+            .as_ref()
+            .and_then(|(_, _, _, v)| v.get(page).cloned())
     }
 
     /// 首次显示某页时要渲染的宽度。
@@ -2976,10 +3045,11 @@ impl PdfApp {
         }
         // 还有活在渲染（任一渲染线程）：保持刷新，转圈/「清晰化中」才会动，
         // 也避免"看起来卡住"（之前偶发：等结果时没有重绘请求，界面就停住了）
+        let rendering = self.renderer.is_busy() || self.region_renderer.is_busy();
+        pdfguard::set_foreground(rendering);
         if !self.requested.is_empty()
             || !self.region_requested.is_empty()
-            || self.renderer.is_busy()
-            || self.region_renderer.is_busy()
+            || rendering
         {
             ctx.request_repaint();
         }
@@ -3054,6 +3124,9 @@ impl PdfApp {
             self.requested.remove(&result.page);
 
             if let Some(image) = result.image {
+                // 这一页已经有整页图了：侧栏缩略图直接缩它，别再排一次 PDFium 渲染
+                // （密集图纸一页 3~4 秒，重复渲一次就是翻页慢一倍）
+                self.sidebar.provide_thumb(ctx, result.page, &image);
                 // CPU 拷贝只给当前页（吸附/吸管用），其余页只留纹理
                 let color = (result.page == self.page_index).then(|| std::sync::Arc::new(image.clone()));
                 let tex = ctx.load_texture(
@@ -3072,16 +3145,44 @@ impl PdfApp {
                 if result.page == self.page_index {
                     // 整页图落下来了，CPU 像素也跟着有了
                     self.color_refill = None;
+                    // 预加载下一页：用户看完这页多半会往下翻。提前渲好之后翻过去就是
+                    // 现成的（密集图纸一页要 5 秒，不预加载就得当场等）。
+                    // 不插 requested 的话下一帧又会重复请求，所以先记上；
+                    // 用户翻页时 request_single 看到 requested 里已有这一页，不会重发，
+                    // 正在渲的预加载会直接把图交上来。
+                    let next = result.page + 1;
+                    if next < self.page_count
+                        && !self.page_textures.contains_key(&next)
+                        && !self.requested.contains_key(&next)
+                    {
+                        let target = self.page_width_px(next);
+                        self.requested.insert(next, target);
+                        self.renderer.request_batch(vec![render::RenderReq {
+                            page: next,
+                            width_px: target,
+                            gen: self.doc_gen,
+                            region: None,
+                        }]);
+                    }
                 }
                 self.evict_page_textures();
                 // 这一页真的画出来了：补读它的 PDF 自带标注（懒加载）
                 self.scan_pdf_annots(result.page);
-                // 首页出来了，再让侧边栏开始画缩略图
-                self.sidebar.begin_thumbs();
-                // 顺手预热下一页的页面句柄：翻过去时就不用再付 400ms 的冷加载
-                if result.page + 1 < self.page_count && result.page == self.page_index {
-                    self.renderer.warm_page(result.page + 1);
+                // 首页出来了，再让侧边栏开始画缩略图。
+                // 当前页和下一页不排缩略图：它们的整页图马上就出来（或者用户马上要翻过去），
+                // 直接从整页图缩（provide_thumb）比再跑一遍 PDFium 快得多。
+                // 这一份文档的第 2 页有 48 万个绘图对象，单是渲一张缩略图就要 4 秒，
+                // 排在翻页前面就是"翻到第 2 页要等十几秒"的主因之一。
+                let mut pending: Vec<usize> = self.requested.keys().copied().collect();
+                pending.push(self.page_index);
+                if self.page_index + 1 < self.page_count {
+                    pending.push(self.page_index + 1);
                 }
+                self.sidebar.set_pending_pages(pending);
+                self.sidebar.begin_thumbs();
+                // 不预热下一页：预热就是一次 FPDF_LoadPage（密集图纸 1~3 秒）并且要抢
+                // PDFium 锁。实测它经常排在缩略图后面等 7 秒，用户这时翻页就被它堵住；
+                // 而翻页渲染本来就要 LoadPage，早付晚付成本一样。去掉后翻页反而更快。
                 if std::env::var("KURISU_TIMING").is_ok() && result.page == 0 {
                     eprintln!(
                         "TIMING 首页出图 {}ms（宽度 {}，{}）",
@@ -3758,6 +3859,7 @@ impl PdfApp {
                 &src,
                 &dst,
                 &self.annot.items,
+                &self.annot.hidden_pdf,
                 self.password.as_deref(),
                 &self.symbols,
             ) {
@@ -5067,6 +5169,18 @@ impl PdfApp {
             }
         }
         self.collect_render(&ctx);
+        // 后台"打开"对话框的结果
+        if let Some(rx) = self.open_dialog_rx.take() {
+            match rx.try_recv() {
+                Ok(Some(path)) => self.open_in_tab(&path, &ctx),
+                Ok(None) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.open_dialog_rx = Some(rx);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         if std::mem::take(&mut self.open_requested) {
             self.run_cmd(Cmd::Open, &ctx);
         }
@@ -5865,6 +5979,8 @@ mod dash_tests {
             page_dims: vec![(612.0, 792.0)],
             dims_known: vec![true],
             pdf_annots_scanned: std::collections::HashSet::new(),
+            pdf_annot_colors: None,
+            open_dialog_rx: None,
             scale: 1.0,
             offset: egui::Vec2::ZERO,
             scroll_y: 0.0,

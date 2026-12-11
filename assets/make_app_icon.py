@@ -106,6 +106,40 @@ def premultiplied_resize(img, size):
     return out
 
 
+def bleed_edges(img):
+    """把半透明边缘像素的 RGB 换成邻近不透明像素的颜色（alpha 保持不变）。
+
+    **为什么**：Lanczos 缩放有负瓣，边缘处预乘色会过冲；再除回 alpha 时，
+    alpha 很小而色值被顶到 255，边缘就出现一圈白（在浅色背景上就是"白边"）。
+    图标工具链的标准做法不是改 alpha，而是把颜色"渗"过去——只动 RGB，
+    alpha 一像素不改，形状和抗锯齿完全不变。
+    """
+    w, h = img.size
+    src = img.load()
+    out = img.copy()
+    dst = out.load()
+    for y in range(h):
+        for x in range(w):
+            a = src[x, y][3]
+            if a == 0 or a >= 250:
+                continue
+            acc = [0, 0, 0]
+            n = 0
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < w and 0 <= ny < h:
+                        r, g, b, na = src[nx, ny]
+                        if na >= 250:
+                            acc[0] += r
+                            acc[1] += g
+                            acc[2] += b
+                            n += 1
+            if n:
+                dst[x, y] = (acc[0] // n, acc[1] // n, acc[2] // n, a)
+    return out
+
+
 def write_ico(path, frames, sizes):
     """自己拼 ICO：PIL 的 ICO 保存会把 256 那张缩放成所有尺寸，
     把按尺寸预渲染的清晰度全丢掉（16/24/32 尤其明显）。这里每档塞自己的 PNG。"""
@@ -152,7 +186,7 @@ def render(size):
     ty = (big - th) / 2.0 - box[1] - big * 0.012
     draw.text((tx, ty), "A", font=font, fill=(255, 255, 255, 255))
 
-    return premultiplied_resize(icon_big, size)
+    return bleed_edges(premultiplied_resize(icon_big, size))
 
 
 def main():

@@ -224,7 +224,15 @@ fn render_loop(
 
         // 预热放在批次**之后**处理（先干用户要的活），而且只在后台空闲时做：
         // 一页的 `FPDF_LoadPage` 要 400ms，正忙着的时候做等于和用户抢锁。
+        // 这一页已经在待渲染队列里：渲染本身会 LoadPage，预热等于再抢一次锁
+        let already_queued = |p: usize| {
+            latest_batch.as_ref().is_some_and(|b| b.iter().any(|r| r.page == p))
+                || pending_full.iter().any(|r| r.page == p)
+        };
         if let (Some(p), true) = (warm, latest_batch.is_none()) {
+            if already_queued(p) {
+                // 跳过：整页渲染马上会做这件事
+            } else {
             // 只在**真的闲着**的时候预热：一页 400~900ms 的锁，用户正在缩放时做就是添堵
             if crate::pdfguard::background_allowed(1200) {
                 if ffi.is_none() && !ffi_failed {
@@ -245,6 +253,7 @@ fn render_loop(
                         );
                     }
                 }
+            }
             }
         }
 
@@ -293,6 +302,33 @@ fn render_loop(
         for req in batch {
             // 这一条是不是"被新批次顶掉"（不是渲染失败）。见下面的 cancelled 说明。
             let mut superseeded = false;
+            // 磁盘缓存：同一份文件、同一页、同一宽度渲出来的底图是不变的。
+            // 密集图纸一页 4~5 秒，命中就省掉整趟 PDFium。
+            let cache_path = match (&req.region, src.as_ref()) {
+                (None, Some(s)) => crate::pagecache::slot(&s.pdf, req.page, req.width_px),
+                _ => None,
+            };
+            if let Some(p) = cache_path.as_ref() {
+                if let Some(img) = crate::pagecache::load(p) {
+                    if std::env::var("KURISU_TIMING").is_ok() {
+                        eprintln!("TIMING 页{} 宽{} 命中磁盘缓存", req.page + 1, req.width_px);
+                    }
+                    if tx
+                        .send(RenderResult {
+                            page: req.page,
+                            width_px: req.width_px,
+                            gen: req.gen,
+                            region: req.region,
+                            image: Some(img),
+                            cancelled: false,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            }
             // 区域渲染走独立线程（RegionRenderer），这里只渲整页
             let image = match req.region {
                 None => {
@@ -350,6 +386,13 @@ fn render_loop(
                 }
                 Some(_) => None,
             };
+
+            // 刚渲好的整页图落盘（被顶掉的不算）
+            if let (Some(img), Some(p)) = (image.as_ref(), cache_path.as_ref()) {
+                if !superseeded {
+                    crate::pagecache::store(p.clone(), img);
+                }
+            }
 
             if tx
                 .send(RenderResult {
