@@ -727,12 +727,23 @@ impl PdfApp {
     pub(crate) fn run_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
         match cmd {
             Cmd::Open => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("PDF 文档", &["pdf"])
-                    .pick_file()
-                {
-                    self.open_in_tab(&path, ctx);
+                // 对话框放后台线程：阻塞式 pick_file() 会把当前这一帧卡住，
+                // 窗口在最大化过渡/对话框抢焦点时就会停在一张残帧上
+                // （用户看到标题栏空白、按钮只露出半截）。
+                if self.open_dialog_rx.is_none() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.open_dialog_rx = Some(rx);
+                    std::thread::Builder::new()
+                        .name("open-dialog".into())
+                        .spawn(move || {
+                            let path = rfd::FileDialog::new()
+                                .add_filter("PDF 文档", &["pdf"])
+                                .pick_file();
+                            let _ = tx.send(path);
+                        })
+                        .ok();
                 }
+                let _ = ctx;
             }
             Cmd::Sidebar => {
                 self.show_sidebar = !self.show_sidebar;

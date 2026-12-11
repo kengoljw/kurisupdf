@@ -51,6 +51,9 @@ pub struct Sidebar {
     pending_move: Option<(usize, usize)>,
     /// 已经排过队的缩略图页号（避免每帧重复请求）
     thumb_requested: std::collections::HashSet<usize>,
+    /// 主线程正在整页渲染的页号：这些页马上就有整页图，缩略图直接由它缩出来，
+    /// 不要再排一次 PDFium 渲染（密集图纸一页要好几秒，重复渲一次等于翻页慢一倍）
+    pending_pages: std::collections::HashSet<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,7 +98,61 @@ impl Sidebar {
             drag_from: None,
             pending_move: None,
             thumb_requested: std::collections::HashSet::new(),
+            pending_pages: std::collections::HashSet::new(),
         }
+    }
+
+    /// 告诉侧栏：这些页主线程正在渲整页图，缩略图别再单独排一次渲染。
+    pub fn set_pending_pages(&mut self, pages: impl IntoIterator<Item = usize>) {
+        self.pending_pages.clear();
+        self.pending_pages.extend(pages);
+    }
+
+    /// 用已经渲好的整页图直接生成缩略图（几毫秒，不碰 PDFium）。
+    pub fn provide_thumb(&mut self, ctx: &egui::Context, page: usize, image: &egui::ColorImage) {
+        if self.thumb_textures.contains_key(&page) || self.thumb_requested.contains(&page) {
+            return;
+        }
+        let (sw, sh) = (image.width(), image.height());
+        if sw == 0 || sh == 0 {
+            return;
+        }
+        // 缩到最长边 160（和缩略图线程一致）；按块取平均，线条不会闪
+        let scale = (160.0 / sw.max(sh) as f32).min(1.0);
+        let tw = ((sw as f32 * scale).round() as usize).max(1);
+        let th = ((sh as f32 * scale).round() as usize).max(1);
+        let mut pixels = Vec::with_capacity(tw * th);
+        for y in 0..th {
+            let sy0 = y * sh / th;
+            let sy1 = ((y + 1) * sh / th).max(sy0 + 1);
+            for x in 0..tw {
+                let sx0 = x * sw / tw;
+                let sx1 = ((x + 1) * sw / tw).max(sx0 + 1);
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                for yy in sy0..sy1 {
+                    for xx in sx0..sx1 {
+                        let c = image[(xx, yy)];
+                        r += c.r() as u32;
+                        g += c.g() as u32;
+                        b += c.b() as u32;
+                        n += 1;
+                    }
+                }
+                pixels.push(egui::Color32::from_rgb(
+                    (r / n.max(1)) as u8,
+                    (g / n.max(1)) as u8,
+                    (b / n.max(1)) as u8,
+                ));
+            }
+        }
+        let thumb = egui::ColorImage::new([tw, th], pixels);
+        let tex = ctx.load_texture(
+            format!("thumb-{}", page),
+            thumb,
+            egui::TextureOptions::LINEAR,
+        );
+        self.thumb_textures.insert(page, tex);
+        self.thumb_requested.insert(page);
     }
 
     pub fn set_document(&mut self, doc: &Arc<PdfDocument<'static>>, _ctx: &egui::Context) {
@@ -153,6 +210,10 @@ impl Sidebar {
 
     /// 排一张缩略图（同一页只排一次）。
     fn request_thumb(&mut self, page: usize, doc: &Arc<PdfDocument<'static>>) {
+        // 这一页主线程正在整页渲染：等它的图出来直接缩，别再抢 PDFium
+        if self.pending_pages.contains(&page) {
+            return;
+        }
         if !self.thumb_requested.insert(page) {
             return;
         }

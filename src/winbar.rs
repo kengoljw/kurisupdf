@@ -29,17 +29,15 @@ pub fn tint(fill: (u8, u8, u8), text: (u8, u8, u8)) -> bool {
     if win11 {
         return true;
     }
-    // Win10 回退：先把 DWM 边框扩展到整个窗口，再让 accent 渐变铺到标题栏上
-    unsafe {
-        let margins = imp::Margins {
-            left: -1,
-            right: -1,
-            top: -1,
-            bottom: -1,
-        };
-        imp::DwmExtendFrameIntoClientArea(hwnd, &margins);
-        accent_gradient(hwnd, cap)
-    }
+    // Win10：**不再**扩展 DWM 边框（2026-12-10 修）。
+    //
+    // 原来这里调 `DwmExtendFrameIntoClientArea(hwnd, -1)` + accent 渐变，把 DWM 帧
+    // 扩到整个客户区。Win10 上系统会在客户区顶上**再画一条标题栏**，同时把整块客户区
+    // 按非客户区做命中测试 —— 表现就是「两个标题栏 + 点命令要歪着点」。
+    // 我们自己已经画了标题栏（egui），这里什么都不做即可：窗口本来就是
+    // `decorations(false)` 的无边框窗口，标题栏颜色保持主题色，不影响功能。
+    let _ = (hwnd, cap, fg);
+    false
 }
 
 /// 取屏幕上某一点的颜色（核对标题栏是否真的变色了）。

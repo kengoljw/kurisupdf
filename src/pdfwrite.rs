@@ -71,6 +71,7 @@ pub fn write_annotations(
     src: &Path,
     dst: &Path,
     items: &[Annotation],
+    hidden_pdf: &std::collections::BTreeSet<(usize, usize)>,
     password: Option<&str>,
     symbols: &crate::symbols::SymbolLibrary,
 ) -> Result<WriteReport, String> {
@@ -84,6 +85,47 @@ pub fn write_annotations(
         }
     }
     let pages = doc.get_pages();
+
+    // 先摘掉被用户"接管/删除"的原标注：这些位置会由下面的 items 重新写回去，
+    // 不摘掉的话另存为的副本里同一处会有两份。
+    if !hidden_pdf.is_empty() {
+        let mut by_page: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+        for (page, slot) in hidden_pdf {
+            by_page.entry((*page + 1) as u32).or_default().push(*slot);
+        }
+        for (page_no, mut slots) in by_page {
+            let Some(page_id) = pages.get(&page_no).copied() else {
+                continue;
+            };
+            let existing = doc
+                .get_object(page_id)
+                .ok()
+                .and_then(|o| o.as_dict().ok())
+                .and_then(|d| d.get(b"Annots").ok())
+                .cloned();
+            let mut arr = match existing {
+                Some(Object::Array(a)) => a,
+                Some(Object::Reference(r)) => doc
+                    .get_object(r)
+                    .ok()
+                    .and_then(|o| o.as_array().ok())
+                    .cloned()
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            slots.sort_unstable();
+            slots.dedup();
+            for slot in slots.iter().rev() {
+                if *slot < arr.len() {
+                    arr.remove(*slot);
+                }
+            }
+            if let Ok(dict) = doc.get_object_mut(page_id).and_then(|o| o.as_dict_mut()) {
+                dict.set("Annots", Object::Array(arr));
+            }
+        }
+    }
+
     let font_ref = ensure_font(&mut doc);
 
     let mut report = WriteReport::default();
@@ -388,7 +430,7 @@ mod tests {
             "kurisupdf_writeback_{}.pdf",
             std::process::id()
         ));
-        let report = write_annotations(src, &dst, &sample(), None, &crate::symbols::SymbolLibrary::builtin()).expect("写回应成功");
+        let report = write_annotations(src, &dst, &sample(), &Default::default(), None, &crate::symbols::SymbolLibrary::builtin()).expect("写回应成功");
         assert_eq!(report.written, 5, "5 个形状都应写入");
         assert_eq!(report.skipped, 0);
         assert!(dst.exists());
@@ -453,7 +495,7 @@ mod tests {
             std::process::id()
         ));
         let report =
-            write_annotations(src, &dst, &items, None, &lib).expect("写回应成功");
+            write_annotations(src, &dst, &items, &Default::default(), None, &lib).expect("写回应成功");
         assert_eq!(report.written, 1, "符号应该写出去了（没有被跳过）");
 
         let doc = Document::load(&dst).expect("重新打开");
@@ -514,7 +556,7 @@ mod tests {
             "kurisupdf_writeback_mark_{}.pdf",
             std::process::id()
         ));
-        let report = write_annotations(src, &dst, &items, None, &crate::symbols::SymbolLibrary::builtin()).expect("写回应成功");
+        let report = write_annotations(src, &dst, &items, &Default::default(), None, &crate::symbols::SymbolLibrary::builtin()).expect("写回应成功");
         assert_eq!(report.written, 2);
 
         let doc = Document::load(&dst).expect("重新打开");
@@ -561,7 +603,7 @@ mod tests {
             "kurisupdf_writeback_rot_{}.pdf",
             std::process::id()
         ));
-        let report = write_annotations(src, &dst, &items, None, &crate::symbols::SymbolLibrary::builtin()).expect("写回应成功");
+        let report = write_annotations(src, &dst, &items, &Default::default(), None, &crate::symbols::SymbolLibrary::builtin()).expect("写回应成功");
         assert_eq!(report.written, 1);
         let doc = Document::load(&dst).expect("重新打开");
         let pages = doc.get_pages();

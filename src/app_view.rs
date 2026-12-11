@@ -641,6 +641,19 @@ impl PdfApp {
             TextAlign::Right => -w,
         };
         let p = pos + egui::vec2(dx, 0.0);
+        // 文字底色：PDF 的 FreeText 用 /C 当底色（浅黄便签），画在字下面。
+        // 用户自己的文字标注默认 fill=None，不受影响。
+        if let Some(f) = style.fill {
+            if style.fill_alpha > 0 {
+                let pad = egui::vec2(2.0, 1.0);
+                let bg = egui::Rect::from_min_size(p - pad, galley.size() + pad * 2.0);
+                painter.rect_filled(
+                    bg,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(f[0], f[1], f[2], style.fill_alpha),
+                );
+            }
+        }
         painter.galley(p, galley.clone(), color);
         if style.text_bold {
             painter.galley(p + egui::vec2(0.7, 0.0), galley, color);
@@ -983,6 +996,14 @@ impl PdfApp {
                 .size_range(180.0..=360.0)
                 .show(ui, |ui| {
                     self.sidebar.tick();
+                    // 正在整页渲染的页、当前页/下一页都不排缩略图
+                    // （整页图出来直接缩，见 provide_thumb）
+                    let mut pending: Vec<usize> = self.requested.keys().copied().collect();
+                    pending.push(self.page_index);
+                    if self.page_index + 1 < self.page_count {
+                        pending.push(self.page_index + 1);
+                    }
+                    self.sidebar.set_pending_pages(pending);
                     if let Some(page) = self.sidebar.show(ui, ctx) {
                         self.goto_page(page);
                     }
