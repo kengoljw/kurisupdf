@@ -74,6 +74,7 @@ pub fn write_annotations(
     hidden_pdf: &std::collections::BTreeSet<(usize, usize)>,
     password: Option<&str>,
     symbols: &crate::symbols::SymbolLibrary,
+    seq: &crate::annotations::SeqConfig,
 ) -> Result<WriteReport, String> {
     let mut doc = Document::load(src).map_err(|e| format!("读取 PDF 失败：{e}"))?;
     if doc.is_encrypted() {
@@ -85,6 +86,8 @@ pub fn write_annotations(
         }
     }
     let pages = doc.get_pages();
+    // 自动编号：和界面用同一套算法，屏幕上几号、导出就是几号
+    let nums = crate::annotations::seq_numbers_for(items, seq);
 
     // 先摘掉被用户"接管/删除"的原标注：这些位置会由下面的 items 重新写回去，
     // 不摘掉的话另存为的副本里同一处会有两份。
@@ -321,8 +324,13 @@ pub fn write_annotations(
                 true
             }
             Shape::Text { text, .. } | Shape::Label { text, .. } => {
+                // 序号也要进 PDF：屏幕上看着是 ①、导出的 FreeText 里也得是 ①
+                let shown = match nums.get(&a.id) {
+                    Some(n) => format!("{}{}", seq.format.render(*n), text),
+                    None => text.clone(),
+                };
                 d.set("Subtype", Object::Name(b"FreeText".to_vec()));
-                d.set("Contents", Object::string_literal(text.as_str()));
+                d.set("Contents", Object::string_literal(shown.as_str()));
                 d.set("DA", Object::string_literal("/Helv 12 Tf 0 0 0 rg"));
                 d.set(
                     "DR",
@@ -421,6 +429,57 @@ mod tests {
     }
 
     #[test]
+    fn numbering_shows_up_in_the_written_pdf() {
+        let src = Path::new("test_bookmarks.pdf");
+        if !src.exists() {
+            return;
+        }
+        let dst = std::env::temp_dir().join(format!(
+            "kurisupdf_writeback_seq_{}.pdf",
+            std::process::id()
+        ));
+        let mut seq = crate::annotations::SeqConfig {
+            enabled: true,
+            start: 1,
+            format: crate::annotations::SeqFormat::Dot,
+            order: crate::annotations::SeqOrder::Position,
+        };
+        seq.enabled = true;
+        write_annotations(
+            src,
+            &dst,
+            &sample(),
+            &Default::default(),
+            None,
+            &crate::symbols::SymbolLibrary::builtin(),
+            &seq,
+        )
+        .expect("写回应成功");
+
+        // 读回 PDF，文字标注的 /Contents 应该带上序号
+        let doc = lopdf::Document::load(&dst).expect("读回失败");
+        let mut found = false;
+        for object in doc.objects.values() {
+            let lopdf::Object::Dictionary(d) = object else {
+                continue;
+            };
+            if d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) != Some(b"FreeText") {
+                continue;
+            }
+            let text = d
+                .get(b"Contents")
+                .ok()
+                .and_then(|o| o.as_str().ok())
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            assert_eq!(text, "1. 写回测试", "序号要进 PDF，不能只在屏幕上");
+            found = true;
+        }
+        assert!(found, "应该写出一个 FreeText 标注");
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
     fn writes_annotations_into_a_new_pdf() {
         let src = Path::new("test_bookmarks.pdf");
         if !src.exists() {
@@ -430,7 +489,7 @@ mod tests {
             "kurisupdf_writeback_{}.pdf",
             std::process::id()
         ));
-        let report = write_annotations(src, &dst, &sample(), &Default::default(), None, &crate::symbols::SymbolLibrary::builtin()).expect("写回应成功");
+        let report = write_annotations(src, &dst, &sample(), &Default::default(), None, &crate::symbols::SymbolLibrary::builtin(), &Default::default()).expect("写回应成功");
         assert_eq!(report.written, 5, "5 个形状都应写入");
         assert_eq!(report.skipped, 0);
         assert!(dst.exists());
@@ -495,7 +554,7 @@ mod tests {
             std::process::id()
         ));
         let report =
-            write_annotations(src, &dst, &items, &Default::default(), None, &lib).expect("写回应成功");
+            write_annotations(src, &dst, &items, &Default::default(), None, &lib, &Default::default()).expect("写回应成功");
         assert_eq!(report.written, 1, "符号应该写出去了（没有被跳过）");
 
         let doc = Document::load(&dst).expect("重新打开");
@@ -556,7 +615,7 @@ mod tests {
             "kurisupdf_writeback_mark_{}.pdf",
             std::process::id()
         ));
-        let report = write_annotations(src, &dst, &items, &Default::default(), None, &crate::symbols::SymbolLibrary::builtin()).expect("写回应成功");
+        let report = write_annotations(src, &dst, &items, &Default::default(), None, &crate::symbols::SymbolLibrary::builtin(), &Default::default()).expect("写回应成功");
         assert_eq!(report.written, 2);
 
         let doc = Document::load(&dst).expect("重新打开");
@@ -603,7 +662,7 @@ mod tests {
             "kurisupdf_writeback_rot_{}.pdf",
             std::process::id()
         ));
-        let report = write_annotations(src, &dst, &items, &Default::default(), None, &crate::symbols::SymbolLibrary::builtin()).expect("写回应成功");
+        let report = write_annotations(src, &dst, &items, &Default::default(), None, &crate::symbols::SymbolLibrary::builtin(), &Default::default()).expect("写回应成功");
         assert_eq!(report.written, 1);
         let doc = Document::load(&dst).expect("重新打开");
         let pages = doc.get_pages();

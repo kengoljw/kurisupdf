@@ -51,6 +51,7 @@ impl PdfApp {
                 a.page,
                 &a.shape,
                 &a.style,
+                self.seq_nums.get(&a.id).copied(),
                 selected,
                 None,
                 a.rot,
@@ -123,6 +124,7 @@ impl PdfApp {
                 draft.page,
                 &draft.shape,
                 &preview,
+                None,
                 false,
                 None,
                 0.0,
@@ -312,6 +314,8 @@ impl PdfApp {
         page: usize,
         shape: &Shape,
         style: &Style,
+        // 自动编号里这条是第几号（没参与编号就是 None）
+        seq: Option<u32>,
         selected: bool,
         _zoom_hint: Option<f32>,
         rot: f32,
@@ -497,7 +501,11 @@ impl PdfApp {
             }
             Shape::Label { pos, anchor, text } => {
                 if let (Some(sp), Some(sa)) = (conv(*pos), conv(*anchor)) {
-                    let galley = self.layout_text(painter, text, style, color);
+                    let shown = match seq {
+                        Some(n) => format!("{}{}", self.annot.seq.format.render(n), text),
+                        None => text.clone(),
+                    };
+                    let galley = self.layout_text(painter, &shown, style, color);
                     let pad = egui::vec2(6.0, 3.0);
                     let box_rect = egui::Rect::from_min_size(sp, galley.size() + pad * 2.0);
                     let pin = label_pin_point(box_rect, sa, style.label_pin);
@@ -537,7 +545,11 @@ impl PdfApp {
             }
             Shape::Text { pos, text } => {
                 if let Some(sp) = conv(*pos) {
-                    self.paint_text(painter, sp, text, style, color);
+                    let shown = match seq {
+                        Some(n) => format!("{}{}", self.annot.seq.format.render(n), text),
+                        None => text.clone(),
+                    };
+                    self.paint_text(painter, sp, &shown, style, color);
                 }
             }
             Shape::MeasureLen { points } => {

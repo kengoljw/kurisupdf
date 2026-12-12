@@ -841,6 +841,60 @@ impl PdfApp {
                     self.export_csv();
                 }
 
+                // ---- 自动编号：序号标注 ----
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(egui::RichText::new("自动编号").small().weak());
+                ui.checkbox(&mut self.annot.seq.enabled, "给文字/标签加序号")
+                    .on_hover_text("编号不存进标注：增删、拖动之后自动重排，不用手动改号");
+                if self.annot.seq.enabled {
+                    let count = self
+                        .annot
+                        .items
+                        .iter()
+                        .filter(|a| a.visible && a.style.seq && a.shape.is_text())
+                        .count();
+                    ui.horizontal(|ui| {
+                        ui.label("起始");
+                        let mut start = self.annot.seq.start as i32;
+                        if num_cursor(&ui.add(
+                            egui::DragValue::new(&mut start).range(0..=9999).speed(1.0),
+                        ))
+                        .changed()
+                        {
+                            self.annot.seq.start = start.max(0) as u32;
+                        }
+                        let mut fmt = self.annot.seq.format;
+                        egui::ComboBox::from_id_salt("seq_format")
+                            .selected_text(fmt.label())
+                            .width(56.0)
+                            .show_ui(ui, |ui| {
+                                for f in kurisupdf::annotations::SeqFormat::ALL {
+                                    ui.selectable_value(&mut fmt, f, f.label());
+                                }
+                            });
+                        self.annot.seq.format = fmt;
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("顺序");
+                        let mut order = self.annot.seq.order;
+                        egui::ComboBox::from_id_salt("seq_order")
+                            .selected_text(order.label())
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for o in kurisupdf::annotations::SeqOrder::ALL {
+                                    ui.selectable_value(&mut order, o, o.label());
+                                }
+                            });
+                        self.annot.seq.order = order;
+                    });
+                    ui.label(
+                        egui::RichText::new(format!("当前 {count} 条参与编号"))
+                            .small()
+                            .weak(),
+                    );
+                }
+
                 // ---- 诊断：出问题时用户不该自己去 %TEMP% 里翻文件 ----
                 ui.add_space(6.0);
                 ui.separator();

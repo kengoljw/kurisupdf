@@ -1475,6 +1475,8 @@ struct PdfApp {
     render_failed: std::collections::HashSet<usize>,
     /// 底图灰显：把 PDF 页面去色，让自己画的红色标注跳出来
     gray_base: bool,
+    /// 自动编号：每帧按当前设置算一遍（不存进标注，增删拖动自动接号）
+    seq_nums: HashMap<u64, u32>,
     /// 最近一次改缩放的时刻：正在缩放时不要一路重渲整页（见 request_single）
     zoom_at: Option<std::time::Instant>,
     /// 上一帧视口尺寸（用于发起渲染请求）
@@ -1707,6 +1709,7 @@ impl PdfApp {
             render_retry_at: HashMap::new(),
             render_failed: std::collections::HashSet::new(),
             gray_base: std::env::var("KURISU_GRAY").is_ok(),
+            seq_nums: HashMap::new(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
@@ -1731,7 +1734,8 @@ impl PdfApp {
             last_modifiers: egui::Modifiers::default(),
             pdfium_help_dismissed: false,
             rotation: 0,
-            show_settings: false,
+            // 截图核对用：KURISU_SHOW_SETTINGS=1 启动就打开设置面板
+            show_settings: std::env::var("KURISU_SHOW_SETTINGS").is_ok(),
             show_symbols: std::env::var("KURISU_SYMBOLS").is_ok(),
             pending_symbol: None,
             symbol_category: None,
@@ -4173,6 +4177,7 @@ impl PdfApp {
                 &self.annot.hidden_pdf,
                 self.password.as_deref(),
                 &self.symbols,
+                &self.annot.seq,
             ) {
             Ok(r) => self.toast(format!(
                 "已写回 {} 个标注{} → {}",
@@ -4904,6 +4909,14 @@ impl PdfApp {
                     self.annot.style.text_italic = !self.annot.style.text_italic;
                     self.annot.apply_style_to_selected();
                 }
+                if ui
+                    .add(egui::Button::new("№").selected(self.annot.style.seq).small())
+                    .on_hover_text("参与自动编号（开编号在设置面板里）")
+                    .clicked()
+                {
+                    self.annot.style.seq = !self.annot.style.seq;
+                    self.annot.apply_style_to_selected();
+                }
                 let mut al = self.annot.style.text_align;
                 egui::ComboBox::from_id_salt("text_align")
                     .selected_text(al.label())
@@ -5308,6 +5321,9 @@ impl PdfApp {
     /// `egui_kittest` 把它离屏渲染出来——不需要真的开一个窗口。
     fn ui_impl(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // 自动编号：每帧重算一遍（几十条标注的排序，代价可以忽略），
+        // 好处是增删/拖动/改顺序时号自己就接上，不需要任何"重新编号"按钮
+        self.seq_nums = self.annot.seq_numbers();
         // 点窗口关闭：有没保存的页面改动就先问一句
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.any_unsaved() && !self.close_allowed {
@@ -5450,6 +5466,14 @@ impl PdfApp {
                 && !ANNOT_DEMO_SEEDED.load(std::sync::atomic::Ordering::Relaxed)
             {
                 demo::seed(self, which.trim());
+            }
+        }
+        // 截图核对用：打开自动编号（KURISU_SEQ_DEMO=1），配合 KURISU_DEMO 的标签一起看
+        if std::env::var("KURISU_SEQ_DEMO").map(|v| v == "1").unwrap_or(false) {
+            if !self.annot.seq.enabled {
+                self.annot.seq.enabled = true;
+                self.annot.seq.start = 1;
+                self.annot.seq.format = kurisupdf::annotations::SeqFormat::Circled;
             }
         }
         // 截图核对用：放一个折线并选中它（看属性面板的「节点编辑」那两行）
@@ -6342,6 +6366,7 @@ mod dash_tests {
             render_retry_at: HashMap::new(),
             render_failed: std::collections::HashSet::new(),
             gray_base: std::env::var("KURISU_GRAY").is_ok(),
+            seq_nums: HashMap::new(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),

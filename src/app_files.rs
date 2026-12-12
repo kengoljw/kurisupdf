@@ -398,6 +398,7 @@ impl PdfApp {
                 &self.annot.hidden_pdf,
                 self.password.as_deref(),
                 &self.symbols,
+                &self.annot.seq,
             ) {
                 Ok(r) => self.toast(format!("已另存为 {name}（含 {} 个标注）", r.written)),
                 Err(e) => self.toast(format!("另存为失败：{e}")),

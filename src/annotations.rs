@@ -289,6 +289,106 @@ impl BlendMode {
 }
 
 /// 标注外观样式。
+/// 自动编号的序号写法。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SeqFormat {
+    /// 1、2、3
+    #[default]
+    Arabic,
+    /// 1.、2.、3.
+    Dot,
+    /// (1)、(2)、(3)
+    Paren,
+    /// ①、②、③（超过 20 退回 (n)）
+    Circled,
+}
+
+impl SeqFormat {
+    pub const ALL: [SeqFormat; 4] = [
+        SeqFormat::Arabic,
+        SeqFormat::Dot,
+        SeqFormat::Paren,
+        SeqFormat::Circled,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SeqFormat::Arabic => "1",
+            SeqFormat::Dot => "1.",
+            SeqFormat::Paren => "(1)",
+            SeqFormat::Circled => "①",
+        }
+    }
+
+    /// 第 `n` 个的写法（含结尾的分隔：数字后面跟一个空格）。
+    pub fn render(self, n: u32) -> String {
+        match self {
+            SeqFormat::Arabic => format!("{n} "),
+            SeqFormat::Dot => format!("{n}. "),
+            SeqFormat::Paren => format!("({n}) "),
+            SeqFormat::Circled => match circled(n) {
+                Some(c) => format!("{c} "),
+                None => format!("({n}) "),
+            },
+        }
+    }
+}
+
+/// 1..=20 的圈码；超出返回 None（圈码字形只有那二十个常用的）。
+fn circled(n: u32) -> Option<char> {
+    const CIRCLED: [char; 20] = [
+        '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩', '⑪', '⑫', '⑬', '⑭', '⑮',
+        '⑯', '⑰', '⑱', '⑲', '⑳',
+    ];
+    if n >= 1 && n <= 20 {
+        CIRCLED.get((n - 1) as usize).copied()
+    } else {
+        None
+    }
+}
+
+/// 编号的排列顺序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SeqOrder {
+    /// 按页面 + 位置（先上后下、先左后右）：增删一条不用手动重排，最省事
+    #[default]
+    Position,
+    /// 按创建先后（id 递增）
+    Created,
+}
+
+impl SeqOrder {
+    pub const ALL: [SeqOrder; 2] = [SeqOrder::Position, SeqOrder::Created];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SeqOrder::Position => "按图上位置",
+            SeqOrder::Created => "按创建先后",
+        }
+    }
+}
+
+/// 整份文档的自动编号设置（存进项目文件）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeqConfig {
+    pub enabled: bool,
+    /// 第一个编号是几
+    pub start: u32,
+    pub format: SeqFormat,
+    pub order: SeqOrder,
+}
+
+impl Default for SeqConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start: 1,
+            format: SeqFormat::Circled,
+            order: SeqOrder::Position,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Style {
     pub stroke: [u8; 3],
@@ -320,6 +420,10 @@ pub struct Style {
     /// 折线/多边形：是否叠加显示长度/面积（测长、测面已并入图形本身）。
     #[serde(default)]
     pub show_measure: bool,
+    /// 参与「自动编号」：开了编号后，这条文字/标签前面会不会带序号。
+    /// 默认参与——总开关在 `AnnotStore::seq`，这个开关只用来"这一条不要号"。
+    #[serde(default = "bool_true")]
+    pub seq: bool,
 }
 
 impl Default for Style {
@@ -344,6 +448,7 @@ impl Default for Style {
             text_align: TextAlign::Left,
             show_measure: false,
             decimals: 1,
+            seq: true,
         }
     }
 }
@@ -1639,6 +1744,9 @@ pub struct AnnotStore {
     /// 新建标注使用的默认样式（可由「存为默认」更新）。
     #[serde(default)]
     pub default_style: Style,
+    /// 自动编号设置（序号标注）
+    #[serde(default)]
+    pub seq: SeqConfig,
     #[serde(default)]
     pub selected: Option<u64>,
     /// 多选集合（含 `selected`）；单选时只有它自己
@@ -1775,6 +1883,7 @@ impl AnnotStore {
             tool: Tool::Select,
             style: Style::default(),
             default_style: Style::default(),
+            seq: SeqConfig::default(),
             selected: None,
             multi: Default::default(),
             sub: SubSel::None,
@@ -1788,6 +1897,23 @@ impl AnnotStore {
             redo: Vec::new(),
             style_undo_key: None,
         }
+    }
+
+    /// 自动编号：参与编号的文字/标签各是第几号。
+    ///
+    /// 编号**不存进标注**，每次按当前设置算出来——删一条、拖一条，号自己就接上，
+    /// 不需要用户手动重排。返回空表表示编号关着。
+    pub fn seq_numbers(&self) -> std::collections::HashMap<u64, u32> {
+        seq_numbers_for(&self.items, &self.seq)
+    }
+
+    /// 这一条带序号的实际文字（编号关着 / 这条不参与编号时就是原文）。
+    pub fn display_text(
+        &self,
+        a: &Annotation,
+        nums: &std::collections::HashMap<u64, u32>,
+    ) -> String {
+        seq_text(a, &self.seq, nums)
     }
 
     /// 结构哈希：便宜地把「标注内容 + 样式 + 比例尺」压成一个数，
@@ -1804,6 +1930,12 @@ impl AnnotStore {
         };
         mix(self.scale.mm_per_pt.to_bits() as u64);
         mix(self.measure_unit as u64);
+        // 编号设置也是文档内容的一部分：改了就该触发自动保存
+        if let Ok(s) = serde_json::to_string(&self.seq) {
+            for b in s.as_bytes() {
+                mix(*b as u64);
+            }
+        }
         let mine: Vec<&Annotation> = self.items.iter().filter(|a| !a.from_pdf).collect();
         mix(mine.len() as u64);
         for a in mine {
@@ -2240,6 +2372,68 @@ pub fn rotate_pt(p: Pt, c: Pt, ang: f32) -> Pt {
     let dx = p.x - c.x;
     let dy = p.y - c.y;
     Pt::new(c.x + dx * co - dy * s, c.y + dx * s + dy * co)
+}
+
+/// 自动编号：算出每条文字/标签的序号（供界面和写回共用）。
+///
+/// 编号不存进标注，每次按当前设置算——删一条、拖一条，号自己接上。
+pub fn seq_numbers_for(
+    items: &[Annotation],
+    seq: &SeqConfig,
+) -> std::collections::HashMap<u64, u32> {
+    let mut out = std::collections::HashMap::new();
+    if !seq.enabled {
+        return out;
+    }
+    let mut list: Vec<&Annotation> = items
+        .iter()
+        .filter(|a| a.visible && a.style.seq && a.shape.is_text())
+        .collect();
+    match seq.order {
+        // 按图上位置：先上后下、先左后右（PDF 的 y 向上，所以"上面"是 y 大的）
+        SeqOrder::Position => list.sort_by(|a, b| {
+            if a.page != b.page {
+                return a.page.cmp(&b.page);
+            }
+            let ka = seq_pos(a);
+            let kb = seq_pos(b);
+            kb.1.total_cmp(&ka.1).then(ka.0.total_cmp(&kb.0))
+        }),
+        SeqOrder::Created => list.sort_by(|a, b| {
+            if a.page != b.page {
+                return a.page.cmp(&b.page);
+            }
+            a.id.cmp(&b.id)
+        }),
+    }
+    for (i, a) in list.iter().enumerate() {
+        out.insert(a.id, seq.start.saturating_add(i as u32));
+    }
+    out
+}
+
+/// 这一条带序号的实际文字。
+pub fn seq_text(
+    a: &Annotation,
+    seq: &SeqConfig,
+    nums: &std::collections::HashMap<u64, u32>,
+) -> String {
+    let raw = a.shape.text().cloned().unwrap_or_default();
+    match nums.get(&a.id) {
+        Some(n) => format!("{}{}", seq.format.render(*n), raw),
+        None => raw,
+    }
+}
+
+/// 自动编号排序用的位置：优先用文字框的左上角，其它形状用包围盒中心。
+fn seq_pos(a: &Annotation) -> (f32, f32) {
+    match &a.shape {
+        Shape::Label { pos, .. } | Shape::Text { pos, .. } => (pos.x, pos.y),
+        other => {
+            let (min, max) = other.bounds();
+            ((min.x + max.x) * 0.5, (min.y + max.y) * 0.5)
+        }
+    }
 }
 
 fn shape_hit(shape: &Shape, font_size: f32, pt: Pt, tol: f32) -> bool {
@@ -3687,5 +3881,134 @@ mod tests {
         // 边线命中
         assert_eq!(store.hit_edge_line(0, Pt::new(50.0, 1.0), 2.0), Some((id, 0)));
         assert_eq!(store.hit_edge_line(0, Pt::new(50.0, 40.0), 2.0), None);
+    }
+}
+
+#[cfg(test)]
+mod seq_tests {
+    use super::*;
+
+    fn label(page: usize, x: f32, y: f32) -> Annotation {
+        Annotation {
+            id: 0,
+            page,
+            shape: Shape::Label {
+                pos: Pt::new(x, y),
+                anchor: Pt::new(x, y),
+                text: String::from("要求"),
+            },
+            style: Style::default(),
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::new(0.0, 0.0),
+        }
+    }
+
+    fn store() -> AnnotStore {
+        let mut s = AnnotStore::new();
+        s.seq.enabled = true;
+        s.seq.start = 1;
+        s.seq.format = SeqFormat::Arabic;
+        s
+    }
+
+    #[test]
+    fn numbers_follow_page_then_top_to_bottom() {
+        let mut s = store();
+        // 故意乱序加：y 大的（上面）应该先编号
+        let bottom = s.add(0, label(0, 100.0, 50.0).shape, Style::default());
+        let top = s.add(0, label(0, 900.0, 700.0).shape, Style::default());
+        let mid = s.add(0, label(0, 500.0, 400.0).shape, Style::default());
+        let next_page = s.add(1, label(1, 100.0, 700.0).shape, Style::default());
+
+        let nums = s.seq_numbers();
+        assert_eq!(nums[&top], 1, "最上面那条是 1 号");
+        assert_eq!(nums[&mid], 2);
+        assert_eq!(nums[&bottom], 3);
+        assert_eq!(nums[&next_page], 4, "第二页接在后面");
+    }
+
+    #[test]
+    fn numbers_start_from_configured_value() {
+        let mut s = store();
+        s.seq.start = 10;
+        let a = s.add(0, label(0, 100.0, 700.0).shape, Style::default());
+        let b = s.add(0, label(0, 100.0, 500.0).shape, Style::default());
+        let nums = s.seq_numbers();
+        assert_eq!(nums[&a], 10);
+        assert_eq!(nums[&b], 11);
+    }
+
+    #[test]
+    fn numbering_off_produces_no_numbers() {
+        let mut s = store();
+        s.seq.enabled = false;
+        s.add(0, label(0, 100.0, 700.0).shape, Style::default());
+        assert!(s.seq_numbers().is_empty());
+    }
+
+    #[test]
+    fn excluded_annotation_does_not_shift_others() {
+        let mut s = store();
+        let first = s.add(0, label(0, 100.0, 700.0).shape, Style::default());
+        let mut st = Style::default();
+        st.seq = false;
+        let skipped = s.add(0, label(0, 100.0, 500.0).shape, st);
+        let third = s.add(0, label(0, 100.0, 300.0).shape, Style::default());
+
+        let nums = s.seq_numbers();
+        assert_eq!(nums.get(&first), Some(&1));
+        assert!(!nums.contains_key(&skipped), "№ 关掉的那条不参与");
+        assert_eq!(nums.get(&third), Some(&2), "号自动接上，不留空");
+    }
+
+    #[test]
+    fn non_text_shapes_are_never_numbered() {
+        let mut s = store();
+        s.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(0.0, 0.0),
+                b: Pt::new(50.0, 50.0),
+            },
+            Style::default(),
+        );
+        assert!(s.seq_numbers().is_empty(), "矩形不是文字，不该有号");
+    }
+
+    #[test]
+    fn created_order_uses_insertion_sequence() {
+        let mut s = store();
+        s.seq.order = SeqOrder::Created;
+        // 位置反着来：先加的在下、后加的在上
+        let first = s.add(0, label(0, 100.0, 100.0).shape, Style::default());
+        let second = s.add(0, label(0, 100.0, 700.0).shape, Style::default());
+        let nums = s.seq_numbers();
+        assert_eq!(nums[&first], 1);
+        assert_eq!(nums[&second], 2);
+    }
+
+    #[test]
+    fn formats_render_as_expected() {
+        assert_eq!(SeqFormat::Arabic.render(3), "3 ");
+        assert_eq!(SeqFormat::Dot.render(3), "3. ");
+        assert_eq!(SeqFormat::Paren.render(3), "(3) ");
+        assert_eq!(SeqFormat::Circled.render(3), "③ ");
+        // 圈码只到 20，超了退回括号，别输出空白
+        assert_eq!(SeqFormat::Circled.render(21), "(21) ");
+    }
+
+    #[test]
+    fn display_text_prefixes_only_numbered_ones() {
+        let mut s = store();
+        s.seq.format = SeqFormat::Dot;
+        let a = s.add(0, label(0, 100.0, 700.0).shape, Style::default());
+        let nums = s.seq_numbers();
+        let item = s.get(a).unwrap();
+        assert_eq!(s.display_text(item, &nums), "1. 要求");
+        assert_eq!(s.display_text(item, &Default::default()), "要求");
     }
 }
