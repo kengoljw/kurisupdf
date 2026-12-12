@@ -2,6 +2,7 @@
 
 pub mod annotations;
 pub mod geometry;
+pub mod graypdf;
 pub mod icons;
 pub mod icons_data;
 pub mod layout;

@@ -807,8 +807,8 @@ impl PdfApp {
                 ui.checkbox(&mut self.show_pdf_annots, "显示 PDF 自带标注");
                 let mut gray = self.gray_base;
                 if ui
-                    .checkbox(&mut gray, "底图灰显")
-                    .on_hover_text("把 PDF 页面去色，自己画的彩色标注更突出（不影响导出的 PDF）")
+                    .checkbox(&mut gray, "底图灰显（仅预览）")
+                    .on_hover_text("只是屏幕上去色，不改文件；要让别的阅读器也看到灰的，用「文件 → 底图转灰度」")
                     .changed()
                 {
                     self.set_gray_base(gray);

@@ -628,6 +628,13 @@ impl PdfApp {
                     Cmd::Export,
                     has_doc,
                 );
+                item(
+                    ui,
+                    "theme",
+                    "底图转灰度（另存新文件）…",
+                    Cmd::GrayBase,
+                    has_doc,
+                );
                 ui.separator();
                 item(
                     ui,
@@ -823,6 +830,7 @@ impl PdfApp {
                 });
             }
             Cmd::ExportImages => self.export_images(),
+            Cmd::GrayBase => self.gray_base_to_file(ctx),
             Cmd::InsertBlankPage => self.insert_blank_page(ctx),
             Cmd::InsertPagesFrom => self.insert_pages_from_pdf(ctx),
             Cmd::DeletePage => self.delete_current_page(ctx),

@@ -233,6 +233,30 @@ fn main() -> eframe::Result {
         console::attach_parent();
         std::process::exit(run_selftest());
     }
+    // kurisupdf --gray <源> <目标>：把底图转成灰度 PDF（脚本/支持流程用）
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--gray") {
+        console::attach_parent();
+        let rest: Vec<&String> = args.iter().skip_while(|a| *a != "--gray").skip(1).collect();
+        if rest.len() < 2 {
+            eprintln!("用法：kurisupdf.exe --gray <源.pdf> <目标.pdf>");
+            std::process::exit(2);
+        }
+        match kurisupdf::graypdf::gray_file(
+            std::path::Path::new(rest[0]),
+            std::path::Path::new(rest[1]),
+            None,
+        ) {
+            Ok(r) => {
+                println!("GRAY OK {}", r.summary());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("GRAY FAIL {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if std::env::args().any(|a| a == "--diag") {
         console::attach_parent();
         print!("{}", console::diagnostic_report(1.0));
@@ -1192,6 +1216,8 @@ pub(crate) enum Cmd {
     Redo,
     Save,
     Export,
+    /// 底图转灰度（写进新文件，别的阅读器打开也是灰的）
+    GrayBase,
     Delete,
     Clear,
     Snap,

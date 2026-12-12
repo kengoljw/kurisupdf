@@ -408,6 +408,51 @@ impl PdfApp {
         }
     }
 
+    /// 底图转灰度：把颜色真的写进一份新 PDF（别的阅读器打开也是灰的）。
+    ///
+    /// 只处理底图内容，**不动标注**：标注是分开存、分开写的外观流，
+    /// 底图灰了，自己画的红色标注反而更跳。
+    pub(crate) fn gray_base_to_file(&mut self, ctx: &egui::Context) {
+        let Some(src) = self.doc_path.clone() else {
+            self.toast("先打开一份 PDF");
+            return;
+        };
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("图纸");
+        let name = format!("{stem}-灰度.pdf");
+        let dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let Some(dst) = rfd::FileDialog::new()
+            .set_directory(&dir)
+            .set_file_name(&name)
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        if dst == src {
+            self.toast("不能覆盖正在打开的这份文件，换个名字");
+            return;
+        }
+        let pwd = self.password.clone();
+        match kurisupdf::graypdf::gray_file(&src, &dst, pwd.as_deref()) {
+            Ok(report) => {
+                self.toast(format!(
+                    "已生成灰度版：{}（{}）",
+                    dst.display(),
+                    report.summary()
+                ));
+                self.status = format!("灰度版 → {}", dst.display());
+                // 生成完就能看：开成新标签页。标注是另一套文件，不会被带过去
+                self.open_in_tab(&dst, ctx);
+            }
+            Err(e) => {
+                self.toast(format!("转灰度失败：{e}"));
+            }
+        }
+    }
+
     /// 导出为图片：每页一张 PNG（2 倍分辨率）。
     pub(crate) fn export_images(&mut self) {
         let Some(path) = self.doc_path.clone() else {
