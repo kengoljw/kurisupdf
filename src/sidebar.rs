@@ -54,6 +54,8 @@ pub struct Sidebar {
     /// 主线程正在整页渲染的页号：这些页马上就有整页图，缩略图直接由它缩出来，
     /// 不要再排一次 PDFium 渲染（密集图纸一页要好几秒，重复渲一次等于翻页慢一倍）
     pending_pages: std::collections::HashSet<usize>,
+    /// 缩略图也灰显（跟主画布的「底图灰显」联动）
+    gray: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,6 +92,7 @@ impl Sidebar {
             bookmarks_expanded: true,
             _thumb_thread: handle,
             pending_doc: None,
+            gray: std::env::var("KURISU_GRAY").is_ok(),
             page_count: 0,
             page_aspect: Vec::new(),
             aspect_pending: false,
@@ -109,6 +112,21 @@ impl Sidebar {
     }
 
     /// 用已经渲好的整页图直接生成缩略图（几毫秒，不碰 PDFium）。
+    /// 切缩略图的灰显（底图灰显开关联动）：重新生成一遍。
+    pub fn set_gray(&mut self, on: bool) {
+        if self.gray == on {
+            return;
+        }
+        self.gray = on;
+        self.thumb_textures.clear();
+        self.thumb_requested.clear();
+        if let Some(doc) = self.doc_ref.clone() {
+            for page in 0..self.page_count.min(3) {
+                self.request_thumb(page, &doc);
+            }
+        }
+    }
+
     pub fn provide_thumb(&mut self, ctx: &egui::Context, page: usize, image: &egui::ColorImage) {
         if self.thumb_textures.contains_key(&page) || self.thumb_requested.contains(&page) {
             return;
@@ -138,11 +156,18 @@ impl Sidebar {
                         n += 1;
                     }
                 }
-                pixels.push(egui::Color32::from_rgb(
-                    (r / n.max(1)) as u8,
-                    (g / n.max(1)) as u8,
-                    (b / n.max(1)) as u8,
-                ));
+                let (mut r, mut g, mut b) = (
+                    (r / n.max(1)) as u32,
+                    (g / n.max(1)) as u32,
+                    (b / n.max(1)) as u32,
+                );
+                if self.gray {
+                    let y = (r * 299 + g * 587 + b * 114) / 1000;
+                    r = y;
+                    g = y;
+                    b = y;
+                }
+                pixels.push(egui::Color32::from_rgb(r as u8, g as u8, b as u8));
             }
         }
         let thumb = egui::ColorImage::new([tw, th], pixels);

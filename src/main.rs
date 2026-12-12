@@ -99,6 +99,31 @@ fn loupe_cross_offset(raw: Pt, target: Pt, scale: f32, zoom: f32) -> egui::Vec2 
     )
 }
 
+/// 底图灰显：就地去色（亮度按 Rec.601 权重），alpha 原样保留。
+///
+/// 为什么在 CPU 上做：egui 的纹理上传就是一张 RGBA，没有着色器入口。
+/// 代价是每张贴图多一遍 `w*h` 乘法——只在**上传时**做一次，翻页/缩放不受影响。
+///
+/// 注意：只动贴到屏幕上的那份。`PageTex::color` 里存的原始像素不碰——
+/// 吸管要取真彩色，吸附算的是梯度，都不该被显示开关影响。
+pub(crate) fn gray_in_place(img: &mut egui::ColorImage) {
+    // ColorImage 的 pixels 在新版 egui 里是私有字段，只能整体换一份出来
+    let w = img.width();
+    let pixels: Vec<egui::Color32> = img
+        .pixels()
+        .iter()
+        .map(|px| {
+            let (r, g, b) = (px.r() as u32, px.g() as u32, px.b() as u32);
+            let y = (r * 299 + g * 587 + b * 114) / 1000;
+            // 稍微压暗一点点，白纸不至于刺眼；黑线依然黑
+            let v = (y * 245 / 255) as u8;
+            egui::Color32::from_rgba_unmultiplied(v, v, v, px.a())
+        })
+        .collect();
+    let h = pixels.len() / w.max(1);
+    *img = egui::ColorImage::new([w, h], pixels);
+}
+
 fn locate_pdfium() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("PDFIUM_LIB_PATH") {
         let path = PathBuf::from(p);
@@ -1422,6 +1447,8 @@ struct PdfApp {
     render_retry_at: HashMap<(usize, i32), std::time::Instant>,
     /// 渲染失败过、还没成功过的页：画布上要看得见地说明，而不是一片空白
     render_failed: std::collections::HashSet<usize>,
+    /// 底图灰显：把 PDF 页面去色，让自己画的红色标注跳出来
+    gray_base: bool,
     /// 最近一次改缩放的时刻：正在缩放时不要一路重渲整页（见 request_single）
     zoom_at: Option<std::time::Instant>,
     /// 上一帧视口尺寸（用于发起渲染请求）
@@ -1653,6 +1680,7 @@ impl PdfApp {
             requested: HashMap::new(),
             render_retry_at: HashMap::new(),
             render_failed: std::collections::HashSet::new(),
+            gray_base: std::env::var("KURISU_GRAY").is_ok(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
@@ -2985,6 +3013,22 @@ impl PdfApp {
         None
     }
 
+    /// 切底图灰显：已经贴上去的纹理要重做一遍。
+    /// 整页图有磁盘缓存，重做只是重新去色 + 上传，不会再调 PDFium；
+    /// 区域图要重渲一次（0.1~0.3s），所以别做成跟随鼠标变化的开关。
+    fn set_gray_base(&mut self, on: bool) {
+        if self.gray_base == on {
+            return;
+        }
+        self.gray_base = on;
+        self.page_textures.clear();
+        self.region_tex.clear();
+        self.requested.clear();
+        self.region_requested.clear();
+        self.sidebar.set_gray(on);
+        self.toast(if on { "底图灰显：开" } else { "底图灰显：关" });
+    }
+
     /// 用户点了"这一页渲不出来"那块提示：清掉退避和失败标记，让下一帧重新请求。
     fn retry_page_render(&mut self, page: usize) {
         self.render_failed.remove(&page);
@@ -3206,6 +3250,10 @@ impl PdfApp {
                         );
                         eprintln!("REGION_DUMP {}", out.display());
                     }
+                    let mut image = image;
+                    if self.gray_base {
+                        gray_in_place(&mut image);
+                    }
                     let tex = ctx.load_texture(
                         format!("region-{}", result.page),
                         image,
@@ -3294,6 +3342,10 @@ impl PdfApp {
                         continue;
                     }
                     let color = std::sync::Arc::new(image.clone());
+                    let mut image = image;
+                    if self.gray_base {
+                        gray_in_place(&mut image);
+                    }
                     let tex = ctx.load_texture(
                         format!("page-{}", result.page),
                         image,
@@ -3339,9 +3391,13 @@ impl PdfApp {
                 self.sidebar.provide_thumb(ctx, result.page, &image);
                 // CPU 拷贝只给当前页（吸附/吸管用），其余页只留纹理
                 let color = (result.page == self.page_index).then(|| std::sync::Arc::new(image.clone()));
+                let mut tex_img = image;
+                if self.gray_base {
+                    gray_in_place(&mut tex_img);
+                }
                 let tex = ctx.load_texture(
                     format!("page-{}", result.page),
-                    image,
+                    tex_img,
                     egui::TextureOptions::LINEAR,
                 );
                 self.page_textures.insert(
@@ -5997,6 +6053,34 @@ mod dash_tests {
     }
 
     #[test]
+    fn gray_in_place_desaturates_and_keeps_alpha() {
+        // 红、绿、白、半透明的黑
+        let px = vec![
+            egui::Color32::from_rgba_unmultiplied(200, 30, 30, 255),
+            egui::Color32::from_rgba_unmultiplied(30, 200, 30, 255),
+            egui::Color32::WHITE,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 128),
+        ];
+        let mut img = egui::ColorImage::new([4, 1], px);
+        gray_in_place(&mut img);
+        let out: Vec<_> = img.pixels().to_vec();
+        // 每个像素都变灰（R=G=B），alpha 原样
+        for p in &out {
+            assert_eq!(p.r(), p.g());
+            assert_eq!(p.g(), p.b());
+        }
+        assert_eq!(out[0].a(), 255);
+        assert_eq!(out[3].a(), 128);
+        // 亮度 = (r*299 + g*587 + b*114)/1000 再压 245/255：
+        // 红 (200,30,30) ≈ 76；绿 (30,200,30) ≈ 124。红更暗说明权重没接反。
+        assert!(out[0].r() < 90, "红色应该更暗，实际 {}", out[0].r());
+        assert!(out[1].r() > 110, "绿色应该更亮，实际 {}", out[1].r());
+        assert!(out[1].r() > out[0].r() + 20);
+        // 白色仍接近白
+        assert!(out[2].r() > 240);
+    }
+
+    #[test]
     fn dash_segments_bounded_for_tiny_intervals() {
         // 线宽 0.5、缩放 0.2 时老代码的间隔约 0.4px；这里直接给最小参数
         let segs = dash_segments(&tiny_dash_long_line(), (0.8 * 1.0, 2.0 * 1.0 * 0.2), 600);
@@ -6231,6 +6315,7 @@ mod dash_tests {
             requested: HashMap::new(),
             render_retry_at: HashMap::new(),
             render_failed: std::collections::HashSet::new(),
+            gray_base: std::env::var("KURISU_GRAY").is_ok(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),

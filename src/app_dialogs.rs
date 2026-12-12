@@ -805,6 +805,14 @@ impl PdfApp {
                 ui.checkbox(&mut self.show_annot_list, "标注列表");
                 ui.checkbox(&mut self.snap_enabled, "端点吸附");
                 ui.checkbox(&mut self.show_pdf_annots, "显示 PDF 自带标注");
+                let mut gray = self.gray_base;
+                if ui
+                    .checkbox(&mut gray, "底图灰显")
+                    .on_hover_text("把 PDF 页面去色，自己画的彩色标注更突出（不影响导出的 PDF）")
+                    .changed()
+                {
+                    self.set_gray_base(gray);
+                }
                 ui.checkbox(&mut self.theme_dark, "深色主题");
 
                 ui.horizontal(|ui| {
