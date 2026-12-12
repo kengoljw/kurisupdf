@@ -94,8 +94,8 @@ fn write_one(path: &Path, img: &ColorImage) {
     }
     let mut data = Vec::with_capacity(HEADER + img.pixels().len() * 4);
     data.extend_from_slice(MAGIC);
-    data.extend_from_slice(&(img.size()[0] as u32).to_le_bytes());
-    data.extend_from_slice(&(img.size()[1] as u32).to_le_bytes());
+    data.extend_from_slice(&(img.resolution()[0] as u32).to_le_bytes());
+    data.extend_from_slice(&(img.resolution()[1] as u32).to_le_bytes());
     for p in img.pixels() {
         let [r, g, b, a] = p.to_array();
         data.extend_from_slice(&[r, g, b, a]);

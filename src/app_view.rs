@@ -1393,6 +1393,43 @@ impl PdfApp {
         );
     }
 
+    /// 这一页上次渲染失败：画一块看得见的说明，而不是让用户对着空白猜。
+    ///
+    /// 以前失败只清掉在途标记、过 800ms 再试一次，界面上什么都不说——
+    /// 用户看到的就是"这一页一直白着"，然后开始怀疑程序卡死了。
+    pub(crate) fn paint_failed_hint(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let vis = rect.intersect(painter.clip_rect());
+        if vis.width() < 180.0 || vis.height() < 96.0 {
+            return;
+        }
+        let c = vis.center();
+        let w = 236.0f32;
+        let h = 74.0f32;
+        let box_rect = egui::Rect::from_center_size(c, egui::vec2(w, h));
+        let edge = egui::Color32::from_rgb(190, 122, 96);
+        painter.rect_filled(box_rect, 6.0, egui::Color32::from_rgba_unmultiplied(255, 248, 244, 246));
+        painter.rect_stroke(
+            box_rect,
+            6.0,
+            egui::Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            box_rect.center() + egui::vec2(0.0, -12.0),
+            egui::Align2::CENTER_CENTER,
+            "这一页渲不出来",
+            egui::FontId::proportional(14.0),
+            egui::Color32::from_rgb(120, 72, 56),
+        );
+        painter.text(
+            box_rect.center() + egui::vec2(0.0, 10.0),
+            egui::Align2::CENTER_CENTER,
+            "点一下重试（放大/缩放一次也行）",
+            egui::FontId::proportional(11.5),
+            egui::Color32::from_rgb(150, 120, 104),
+        );
+    }
+
     /// 单页模式绘制。
     pub(crate) fn draw_single(&self, painter: &egui::Painter, avail: egui::Rect) {
         let page = self.page_index;
@@ -1415,7 +1452,13 @@ impl PdfApp {
                 }
             }
             (None, Some(rt)) => self.paint_region(painter, page, rect, rt),
-            (None, None) => self.paint_rendering_hint(painter, rect),
+            (None, None) => {
+                if self.render_failed.contains(&page) {
+                    self.paint_failed_hint(painter, rect);
+                } else {
+                    self.paint_rendering_hint(painter, rect);
+                }
+            }
         }
     }
 
@@ -1487,7 +1530,13 @@ impl PdfApp {
                     }
                 }
                 (None, Some(rt)) => self.paint_region(painter, page, rect, rt),
-                (None, None) => self.paint_rendering_hint(painter, rect),
+                (None, None) => {
+                    if self.render_failed.contains(&page) {
+                        self.paint_failed_hint(painter, rect);
+                    } else {
+                        self.paint_rendering_hint(painter, rect);
+                    }
+                }
             }
         }
     }

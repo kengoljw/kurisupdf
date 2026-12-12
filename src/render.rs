@@ -163,6 +163,11 @@ fn render_one(
     ))
 }
 
+/// `KURISU_FAIL_PAGE=<页>`（从 0 数）让那一页固定"渲染失败"，用于核对失败提示。
+fn fail_page() -> Option<usize> {
+    std::env::var("KURISU_FAIL_PAGE").ok()?.trim().parse().ok()
+}
+
 /// 把一批被顶掉的请求以"已取消"回传：主线程据此清掉在途标记（`requested`/`region_requested`），
 /// 也让 `busy` 计数保持平衡。否则每顶掉一批就漏掉一次递减 → `is_busy()` 永远为真 → 界面永不空闲。
 fn cancel_reqs(tx: &mpsc::Sender<RenderResult>, reqs: Vec<RenderReq>) {
@@ -302,6 +307,20 @@ fn render_loop(
         for req in batch {
             // 这一条是不是"被新批次顶掉"（不是渲染失败）。见下面的 cancelled 说明。
             let mut superseeded = false;
+            // 排障开关：`KURISU_FAIL_PAGE=0` 让第 1 页固定"渲染失败"，
+            // 用来核对画布上那块「这一页渲不出来 / 点一下重试」会不会真的出来。
+            // 放在磁盘缓存之前，缓存命中也不影响——要测的是失败路径本身。
+            if req.region.is_none() && fail_page() == Some(req.page) {
+                let _ = tx.send(RenderResult {
+                    page: req.page,
+                    width_px: req.width_px,
+                    gen: req.gen,
+                    region: None,
+                    image: None,
+                    cancelled: false,
+                });
+                continue;
+            }
             // 磁盘缓存：同一份文件、同一页、同一宽度渲出来的底图是不变的。
             // 密集图纸一页 4~5 秒，命中就省掉整趟 PDFium。
             let cache_path = match (&req.region, src.as_ref()) {

@@ -208,6 +208,11 @@ fn main() -> eframe::Result {
         console::attach_parent();
         std::process::exit(run_selftest());
     }
+    if std::env::args().any(|a| a == "--diag") {
+        console::attach_parent();
+        print!("{}", console::diagnostic_report(1.0));
+        std::process::exit(0);
+    }
     console::install_panic_log();
     console::install_crash_log();
     // 窗口初始尺寸；KURISU_WIN=900x600 可在调试/截图时指定（顺便验证窄窗口布局）
@@ -504,6 +509,191 @@ mod console {
             eprintln!("{info}");
             default(info);
         }));
+    }
+
+    /// 崩溃日志放哪（和 `install_crash_log` 里写的是同一个文件）。
+    pub fn log_path() -> std::path::PathBuf {
+        std::env::temp_dir().join("kurisupdf-crash.log")
+    }
+
+    /// 当前进程里已经加载的同名模块，返回它们的完整路径。
+    ///
+    /// 为什么要有这个：一个进程里出现**两份 pdfium** 就是未定义行为——
+    /// 用 A 建出来的对象交给 B 的函数用，B 的全局表是空的，读出来是空指针，
+    /// 于是崩在 `pdfium.dll+0x…` 里一串莫名其妙的地方。T450 那次 0xc0000005
+    /// 就怀疑是这个。这里按文件名数一遍，有几份一目了然。
+    #[cfg(windows)]
+    pub fn loaded_modules_named(want: &str) -> Vec<String> {
+        #[repr(C)]
+        struct ModuleEntry32W {
+            size: u32,
+            module_id: u32,
+            process_id: u32,
+            global_usage: u32,
+            process_usage: u32,
+            base: *mut u8,
+            base_size: u32,
+            module: isize,
+            name: [u16; 256],
+            path: [u16; 260],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+            fn Module32FirstW(snap: isize, entry: *mut ModuleEntry32W) -> i32;
+            fn Module32NextW(snap: isize, entry: *mut ModuleEntry32W) -> i32;
+            fn CloseHandle(h: isize) -> i32;
+            fn GetCurrentProcessId() -> u32;
+        }
+        const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
+        const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
+
+        let mut found = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(
+                TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
+                GetCurrentProcessId(),
+            );
+            if snap == -1 {
+                return found;
+            }
+            let mut entry: ModuleEntry32W = std::mem::zeroed();
+            entry.size = std::mem::size_of::<ModuleEntry32W>() as u32;
+            let mut ok = Module32FirstW(snap, &mut entry) != 0;
+            while ok {
+                let n = entry
+                    .name
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(entry.name.len());
+                let name = String::from_utf16_lossy(&entry.name[..n]);
+                if name.eq_ignore_ascii_case(want) {
+                    let m = entry
+                        .path
+                        .iter()
+                        .position(|c| *c == 0)
+                        .unwrap_or(entry.path.len());
+                    found.push(String::from_utf16_lossy(&entry.path[..m]));
+                }
+                entry.size = std::mem::size_of::<ModuleEntry32W>() as u32;
+                ok = Module32NextW(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+        }
+        found
+    }
+
+    #[cfg(not(windows))]
+    pub fn loaded_modules_named(_want: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// 打开崩溃日志。没有这个文件就先建一个空的——用户点了"查看日志"却没反应
+    /// 比看不到日志更让人困惑。
+    pub fn open_log() -> bool {
+        let path = log_path();
+        if !path.exists() {
+            let _ = std::fs::write(&path, b"");
+        }
+        #[cfg(windows)]
+        {
+            // 用记事本打开：不依赖用户装了别的编辑器
+            std::process::Command::new("notepad")
+                .arg(&path)
+                .spawn()
+                .is_ok()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Windows 版本号（`RtlGetVersion`，不受兼容性清单影响，比 `GetVersionEx` 可靠）。
+    #[cfg(windows)]
+    fn windows_version() -> String {
+        #[repr(C)]
+        struct OsVersionInfoW {
+            size: u32,
+            major: u32,
+            minor: u32,
+            build: u32,
+            platform: u32,
+            csd: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+        }
+        let mut info: OsVersionInfoW = unsafe { std::mem::zeroed() };
+        info.size = std::mem::size_of::<OsVersionInfoW>() as u32;
+        let r = unsafe { RtlGetVersion(&mut info) };
+        if r != 0 {
+            return String::from("?");
+        }
+        format!("{}.{}.{}", info.major, info.minor, info.build)
+    }
+
+    #[cfg(not(windows))]
+    fn windows_version() -> String {
+        std::env::consts::OS.to_string()
+    }
+
+    /// 诊断报告：用户出问题时点一下就能把这一份发出去，不用自己找日志。
+    ///
+    /// 只放**判断问题必需**的东西：版本、系统、内存档位、pdfium 在哪/几份、
+    /// 有没有崩溃记录。不放文件内容、不放路径以外的任何用户数据。
+    pub fn diagnostic_report(pixels_per_point: f32) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("kurisupdf {}\n", env!("CARGO_PKG_VERSION")));
+        out.push_str(&format!("Windows {}\n", windows_version()));
+        out.push_str(&format!(
+            "CPU: {}\n",
+            std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| String::from("?"))
+        ));
+        let total = kurisupdf::mem::total_ram_mb();
+        let avail = kurisupdf::mem::avail_ram_mb();
+        out.push_str(&format!(
+            "内存: 总 {} MB / 可用 {} MB（低内存档={}）\n",
+            total,
+            avail,
+            kurisupdf::mem::low_memory()
+        ));
+        out.push_str(&format!("界面缩放: {pixels_per_point:.2}x\n"));
+        match crate::locate_pdfium() {
+            Some(p) => {
+                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                out.push_str(&format!("pdfium: {}（{size} 字节）\n", p.display()));
+            }
+            None => out.push_str("pdfium: 没找到\n"),
+        }
+        let mods = loaded_modules_named("pdfium.dll");
+        out.push_str(&format!("pdfium 已加载: {} 份", mods.len()));
+        if mods.is_empty() {
+            out.push_str("（本进程还没打开文档，或还没加载）");
+        }
+        if mods.len() > 1 {
+            out.push_str("  ← 异常！两份 pdfium 会互相踩，务必只留一份");
+            for m in &mods {
+                out.push_str(&format!("\n  - {m}"));
+            }
+        }
+        out.push('\n');
+        let log = log_path();
+        out.push_str(&format!("\n崩溃日志: {}\n", log.display()));
+        match std::fs::read_to_string(&log) {
+            Ok(text) => {
+                let lines: Vec<&str> = text.lines().collect();
+                let skip = lines.len().saturating_sub(120);
+                out.push_str(&format!("（共 {} 行，取最后 120 行）\n", lines.len()));
+                for l in &lines[skip..] {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+            Err(_) => out.push_str("（没有崩溃记录）\n"),
+        }
+        out
     }
 }
 
@@ -1230,6 +1420,8 @@ struct PdfApp {
     requested: HashMap<usize, i32>,
     /// 整页渲染失败后的退避时间：(page, width) -> 下次允许重试的时刻
     render_retry_at: HashMap<(usize, i32), std::time::Instant>,
+    /// 渲染失败过、还没成功过的页：画布上要看得见地说明，而不是一片空白
+    render_failed: std::collections::HashSet<usize>,
     /// 最近一次改缩放的时刻：正在缩放时不要一路重渲整页（见 request_single）
     zoom_at: Option<std::time::Instant>,
     /// 上一帧视口尺寸（用于发起渲染请求）
@@ -1460,6 +1652,7 @@ impl PdfApp {
             region_retry_at: None,
             requested: HashMap::new(),
             render_retry_at: HashMap::new(),
+            render_failed: std::collections::HashSet::new(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
@@ -2248,6 +2441,7 @@ impl PdfApp {
         // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会
         self.region_unavailable = false;
         self.render_retry_at.clear();
+        self.render_failed.clear();
         self.region_hard_fail = false;
         self.region_stall = 0;
         self.region_wait_s = 3.0;
@@ -2791,6 +2985,17 @@ impl PdfApp {
         None
     }
 
+    /// 用户点了"这一页渲不出来"那块提示：清掉退避和失败标记，让下一帧重新请求。
+    fn retry_page_render(&mut self, page: usize) {
+        self.render_failed.remove(&page);
+        // 退避是按 (页, 宽度) 记的；这一页所有宽度一起清，
+        // 不然缩放一档又会撞上别的退避键，看着像"点了没反应"。
+        self.render_retry_at.retain(|(p, _), _| *p != page);
+        self.requested.remove(&page);
+        self.region_requested.remove(&page);
+        self.toast("重试渲染这一页…");
+    }
+
     /// 这一页这个宽度的整页渲染，刚才失败过还在退避期内吗？
     ///
     /// 没有退避时，一次"被顶掉"就会变成每帧重发一次请求 → 又顶掉 → 永远渲不完
@@ -3111,6 +3316,9 @@ impl PdfApp {
             // 真失败（不是被顶掉）才清在途标记，并记下时间做退避：
             // 不限制的话，一次渲不完就会每帧重发一次，把整页渲染永远顶掉。
             if result.image.is_none() {
+                // 界面上要看得见：光清在途标记再重试，用户只看到一块空白，
+                // 会以为程序卡住了（T450 那次崩溃就有一半时间落在这种"什么都没说"里）
+                self.render_failed.insert(result.page);
                 self.render_retry_at
                     .insert((result.page, result.width_px), std::time::Instant::now());
                 if region_log() {
@@ -3124,6 +3332,8 @@ impl PdfApp {
             self.requested.remove(&result.page);
 
             if let Some(image) = result.image {
+                // 成功了：把"这一页渲不出来"的标记撤掉
+                self.render_failed.remove(&result.page);
                 // 这一页已经有整页图了：侧栏缩略图直接缩它，别再排一次 PDFium 渲染
                 // （密集图纸一页 3~4 秒，重复渲一次就是翻页慢一倍）
                 self.sidebar.provide_thumb(ctx, result.page, &image);
@@ -3713,6 +3923,25 @@ impl PdfApp {
         match std::fs::write(&path, csv) {
             Ok(_) => self.toast(format!("已导出：{}", path.display())),
             Err(e) => self.toast(format!("导出失败：{e}")),
+        }
+    }
+
+    /// 导出诊断报告（设置面板里那个按钮）。
+    fn export_diagnostic(&mut self, pixels_per_point: f32) {
+        let report = console::diagnostic_report(pixels_per_point);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&format!("kurisupdf-诊断-{stamp}.txt"))
+            .add_filter("文本", &["txt"])
+            .save_file()
+        {
+            match std::fs::write(&path, report) {
+                Ok(_) => self.toast(format!("诊断报告已导出：{}", path.display())),
+                Err(e) => self.toast(format!("导出失败：{e}")),
+            }
         }
     }
 
@@ -6001,6 +6230,7 @@ mod dash_tests {
             region_retry_at: None,
             requested: HashMap::new(),
             render_retry_at: HashMap::new(),
+            render_failed: std::collections::HashSet::new(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),

@@ -832,6 +832,30 @@ impl PdfApp {
                 {
                     self.export_csv();
                 }
+
+                // ---- 诊断：出问题时用户不该自己去 %TEMP% 里翻文件 ----
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(egui::RichText::new("诊断").small().weak());
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("查看运行日志")
+                        .on_hover_text("崩溃/异常记录，出问题先看这个")
+                        .clicked()
+                    {
+                        if !crate::console::open_log() {
+                            self.toast("打不开日志文件");
+                        }
+                    }
+                    if ui
+                        .button("导出诊断报告…")
+                        .on_hover_text("版本、系统、内存、pdfium 位置与加载份数、崩溃记录")
+                        .clicked()
+                    {
+                        let ppp = ctx.pixels_per_point();
+                        self.export_diagnostic(ppp);
+                    }
+                });
             });
         if !open {
             self.show_settings = false;

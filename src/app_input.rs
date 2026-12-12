@@ -56,6 +56,12 @@ impl PdfApp {
         let Some(page) = self.page_at_screen(pos, avail) else {
             return false;
         };
+        // 这一页渲不出来：点一下就重试。提示就画在页面中间，
+        // 用户的第一反应本来就是去点它，不该逼他去找工具栏或者重启。
+        if pressed && self.render_failed.contains(&page) && !self.page_textures.contains_key(&page) {
+            self.retry_page_render(page);
+            return true;
+        }
         let Some(pt) = self.screen_to_pdf(page, pos, avail) else {
             return false;
         };
