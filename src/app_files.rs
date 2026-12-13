@@ -7,6 +7,7 @@ use crate::doc_state::WorkingDoc;
 use crate::{
     permute_index, temp_stamp, PageChange,
 };
+use kurisupdf::annotations::{BlendMode, Pt, Shape};
 use kurisupdf::pdfguard;
 use pdfium_render::prelude::PdfRenderConfig;
 use std::sync::Arc;
@@ -407,6 +408,74 @@ impl PdfApp {
         if let Some(tmp) = staging {
             let _ = std::fs::remove_file(tmp);
         }
+    }
+
+    /// 插入图片：读进 <pdf>.kurisu-assets，在视口中心放一张，缩放/拖动跟其它标注一样。
+    pub(crate) fn insert_image(&mut self, ctx: &egui::Context) {
+        let Some(pdf) = self.doc_path.clone() else {
+            self.toast("先打开一份 PDF");
+            return;
+        };
+        let Some(src) = rfd::FileDialog::new()
+            .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "webp", "gif"])
+            .pick_file()
+        else {
+            return;
+        };
+        let bytes = match std::fs::read(&src) {
+            Ok(b) => b,
+            Err(e) => {
+                self.toast(format!("读不了这张图：{e}"));
+                return;
+            }
+        };
+        let hash = match kurisupdf::assets::store(&pdf, &bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                self.toast(e);
+                return;
+            }
+        };
+        let Some((iw, ih, _)) = kurisupdf::assets::load_rgba(&pdf, &hash) else {
+            self.toast("图片存进去了但读不回来");
+            return;
+        };
+        if iw == 0 || ih == 0 {
+            self.toast("这张图是空的");
+            return;
+        }
+        // 放在视口中心，默认占页面宽度的 1/3（保持原图长宽比）
+        let page = self.page_index;
+        let page_w = self
+            .page_dims
+            .get(page)
+            .map(|d| d.0)
+            .filter(|w| *w > 1.0)
+            .unwrap_or(595.0);
+        let (w, h) = if page_w > 1.0 {
+            let w = page_w * 0.33;
+            (w, w * ih as f32 / iw as f32)
+        } else {
+            (200.0, 200.0)
+        };
+        // 视口中心换算成 PDF 坐标（拿不到就落在页面中间偏上）
+        let center = self
+            .screen_to_pdf(page, self.last_viewport.center(), self.last_viewport)
+            .map(|p| (p.x, p.y))
+            .unwrap_or((page_w * 0.5, 300.0));
+        let a = Pt::new(center.0 - w * 0.5, center.1 - h * 0.5);
+        let b = Pt::new(center.0 + w * 0.5, center.1 + h * 0.5);
+        // 新插入的图片默认就是正片叠底：插进来的多是图章/线稿，
+        // 盖住底图线条反而不能用，乘上去才是想要的效果。用户可改成正常覆盖。
+        let mut style = self.annot.style.clone();
+        style.blend = BlendMode::Multiply;
+        style.fill = None;
+        style.stroke = [200, 60, 60];
+        self.annot.push_undo();
+        let id = self.annot.add(page, Shape::Image { asset: hash, a, b }, style);
+        self.annot.select_only(id);
+        self.sync_image_textures(ctx);
+        self.toast("图片已插入（拖动角点缩放；属性栏「更多」里可改叠加方式）");
     }
 
     /// 「替换底图…」：选一份新的 PDF 当底图，标注留在原地。

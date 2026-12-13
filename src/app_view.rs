@@ -546,6 +546,44 @@ impl PdfApp {
                     }
                 }
             }
+            Shape::Image { asset, a, b } => {
+                // 放置框四个角（旋转已经烘焙进 shape，见 paint_shape 开头）
+                if let (Some(sa), Some(sb)) = (conv(*a), conv(*b)) {
+                    let rect = egui::Rect::from_two_pos(sa, sb);
+                    if style.fill.is_some() {
+                        // 图片底下的填充色当作"衬底"，和别的形状一致
+                        self.paint_fill(painter, page, avail, &rect_pts(rect), style);
+                    }
+                    if let Some(tex) = self.image_texture(asset, style.blend) {
+                        let mut mesh = egui::Mesh::with_texture(tex.id());
+                        let uv = |u: f32, v: f32| (u, v);
+                        for (p, uv) in [
+                            (rect.left_top(), uv(0.0, 0.0)),
+                            (rect.right_top(), uv(1.0, 0.0)),
+                            (rect.right_bottom(), uv(1.0, 1.0)),
+                            (rect.left_bottom(), uv(0.0, 1.0)),
+                        ] {
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: p,
+                                uv: egui::pos2(uv.0, uv.1),
+                                color: egui::Color32::WHITE,
+                            });
+                        }
+                        mesh.indices = vec![0, 1, 2, 0, 2, 3];
+                        painter.add(egui::Shape::mesh(mesh));
+                    } else {
+                        // 图片还没读出来（或文件丢了）：画个框，别让用户以为标注消失了
+                        paint_path(rect_pts(rect), true);
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "图片丢失",
+                            egui::FontId::proportional(12.0),
+                            color,
+                        );
+                    }
+                }
+            }
             Shape::Freehand { points } => {
                 let pts: Vec<egui::Pos2> = points.iter().filter_map(|p| conv(*p)).collect();
                 paint_path(pts, false);

@@ -642,6 +642,13 @@ impl PdfApp {
                     Cmd::ReplaceBase,
                     has_doc,
                 );
+                item(
+                    ui,
+                    "photo",
+                    "插入图片…（可正片叠底）",
+                    Cmd::InsertImage,
+                    has_doc,
+                );
                 ui.separator();
                 item(
                     ui,
@@ -839,6 +846,7 @@ impl PdfApp {
             Cmd::ExportImages => self.export_images(),
             Cmd::GrayBase => self.gray_base_to_file(ctx),
             Cmd::ReplaceBase => self.replace_base_dialog(ctx),
+            Cmd::InsertImage => self.insert_image(ctx),
             Cmd::InsertBlankPage => self.insert_blank_page(ctx),
             Cmd::InsertPagesFrom => self.insert_pages_from_pdf(ctx),
             Cmd::DeletePage => self.delete_current_page(ctx),

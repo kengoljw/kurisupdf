@@ -762,6 +762,10 @@ fn defaults_path() -> Option<PathBuf> {
     Some(exe.parent()?.join("annot_defaults.conf"))
 }
 
+/// 插入图片的演示只做一次（`KURISU_IMAGE_DEMO`）。
+static IMAGE_DEMO_SEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// 替换底图的演示只做一次（`KURISU_REPLACE_DEMO`）。
 static REPLACE_DEMO_SEEDED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1228,6 +1232,8 @@ pub(crate) enum Cmd {
     GrayBase,
     /// 换一份底图，标注留在原地（图纸改版）
     ReplaceBase,
+    /// 插入图片（存进 <pdf>.kurisu-assets，侧车只记哈希）
+    InsertImage,
     Delete,
     Clear,
     Snap,
@@ -1487,6 +1493,9 @@ struct PdfApp {
     gray_base: bool,
     /// 自动编号：每帧按当前设置算一遍（不存进标注，增删拖动自动接号）
     seq_nums: HashMap<u64, u32>,
+    /// 插入图片的纹理缓存：`(内容哈希, 是否正片叠底)` → 贴图。
+    /// 同一张图可能同时以两种叠加方式出现，所以按模式分开存。
+    img_tex: HashMap<(String, bool), egui::TextureHandle>,
     /// 最近一次改缩放的时刻：正在缩放时不要一路重渲整页（见 request_single）
     zoom_at: Option<std::time::Instant>,
     /// 上一帧视口尺寸（用于发起渲染请求）
@@ -1720,6 +1729,7 @@ impl PdfApp {
             render_failed: std::collections::HashSet::new(),
             gray_base: std::env::var("KURISU_GRAY").is_ok(),
             seq_nums: HashMap::new(),
+            img_tex: HashMap::new(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),
@@ -3163,6 +3173,50 @@ impl PdfApp {
             region: Some(region),
         }]);
         None
+    }
+
+    /// 按需把插入的图片读成纹理（同一张图只读一次）。
+    fn sync_image_textures(&mut self, ctx: &egui::Context) {
+        let Some(pdf) = self.doc_path.clone() else {
+            return;
+        };
+        let needed: Vec<(String, bool)> = self
+            .annot
+            .items
+            .iter()
+            .filter_map(|a| match &a.shape {
+                Shape::Image { asset, .. } => {
+                    Some((asset.clone(), a.style.blend == BlendMode::Multiply))
+                }
+                _ => None,
+            })
+            .collect();
+        for (asset, mult) in needed {
+            if self.img_tex.contains_key(&(asset.clone(), mult)) {
+                continue;
+            }
+            let Some((w, h, rgba)) = kurisupdf::assets::load_rgba(&pdf, &asset) else {
+                continue; // 文件丢了：画的时候会显示"图片丢失"
+            };
+            let pixels = if mult {
+                kurisupdf::assets::multiply_rgba(w, h, &rgba)
+            } else {
+                rgba
+            };
+            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &pixels);
+            let tex = ctx.load_texture(
+                format!("img-{asset}-{mult}"),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.img_tex.insert((asset, mult), tex);
+        }
+    }
+
+    /// 取一张插入图片的纹理（没有 = 还没读出来，或文件丢了）。
+    fn image_texture(&self, asset: &str, blend: BlendMode) -> Option<&egui::TextureHandle> {
+        self.img_tex
+            .get(&(String::from(asset), blend == BlendMode::Multiply))
     }
 
     /// 切底图灰显：已经贴上去的纹理要重做一遍。
@@ -4751,16 +4805,21 @@ impl PdfApp {
         // 云线现在是线型，浪的大小只在这时才有意义
         let is_cloud = a.style.line_style == LineStyle::Cloud;
         let is_text = a.shape.is_text();
+        let is_image = matches!(a.shape, Shape::Image { .. });
 
         // ---- 自动定位：不压住图形，也不超出窗口 ----
         // 高度必须算成常数：取上一帧尺寸的话，尺寸↔位置互相影响会一直抖，
         // 背景框就会有一行画到外面
-        let base_h = props_panel_height(
+        let mut base_h = props_panel_height(
             is_text || is_label,
             is_poly,
             self.props_more,
             a.from_pdf || self.annot.selected_ids().len() > 1,
         );
+        // 图片在「更多」里多一行"叠加方式"
+        if self.props_more && is_image {
+            base_h += 22.0;
+        }
         let size = egui::vec2(PROPS_W, base_h);
         let shape_rect = screen_box
             .unwrap_or_else(|| {
@@ -4815,7 +4874,9 @@ impl PdfApp {
                         .on_hover_text("来自 PDF 的标注");
                 }
                 ui.add_enabled_ui(!from_pdf, |ui| {
-                    self.props_body(ui, can_fill, is_poly, is_polygon, is_text, is_label, is_cloud);
+                    self.props_body(
+                        ui, can_fill, is_poly, is_polygon, is_text, is_label, is_cloud, is_image,
+                    );
                 });
                 ui.horizontal(|ui| {
                     if icons::button(
@@ -4862,6 +4923,7 @@ impl PdfApp {
         is_text: bool,
         is_label: bool,
         is_cloud: bool,
+        is_image: bool,
     ) {
         // 行 1：描边色 · 填充开关 · 填充色 · 线型 · 线宽
         ui.horizontal(|ui| {
@@ -5113,6 +5175,23 @@ impl PdfApp {
 
         // 更多
         if self.props_more {
+            if is_image {
+                ui.horizontal(|ui| {
+                    ui.label("叠加");
+                    let mut m = self.annot.style.blend;
+                    egui::ComboBox::from_id_salt("img_blend")
+                        .selected_text(m.label())
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut m, BlendMode::Normal, "正常覆盖");
+                            ui.selectable_value(&mut m, BlendMode::Multiply, "正片叠底");
+                        });
+                    if m != self.annot.style.blend {
+                        self.annot.style.blend = m;
+                        self.annot.apply_style_to_selected();
+                    }
+                });
+            }
             if is_text {
                 ui.horizontal(|ui| {
                     ui.label("行距").on_hover_text("多行文字的行间距倍数");
@@ -5481,6 +5560,7 @@ impl PdfApp {
         // 自动编号：每帧重算一遍（几十条标注的排序，代价可以忽略），
         // 好处是增删/拖动/改顺序时号自己就接上，不需要任何"重新编号"按钮
         self.seq_nums = self.annot.seq_numbers();
+        self.sync_image_textures(&ctx);
         // 点窗口关闭：有没保存的页面改动就先问一句
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.any_unsaved() && !self.close_allowed {
@@ -5623,6 +5703,33 @@ impl PdfApp {
                 && !ANNOT_DEMO_SEEDED.load(std::sync::atomic::Ordering::Relaxed)
             {
                 demo::seed(self, which.trim());
+            }
+        }
+        // 截图核对用：把 KURISU_IMAGE_DEMO 指定的图片插进来（正片叠底）
+        if let Ok(p) = std::env::var("KURISU_IMAGE_DEMO") {
+            if let Some(pdf) = self.doc_path.clone() {
+                if !IMAGE_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(bytes) = std::fs::read(p.trim()) {
+                        if let Ok(hash) = kurisupdf::assets::store(&pdf, &bytes) {
+                            let mut st = Style::default();
+                            st.blend = kurisupdf::annotations::BlendMode::Multiply;
+                            st.stroke = [200, 60, 60];
+                            self.annot.push_undo();
+                            let id = self.annot.add(
+                                self.page_index,
+                                Shape::Image {
+                                    asset: hash,
+                                    a: Pt::new(120.0, 380.0),
+                                    b: Pt::new(420.0, 620.0),
+                                },
+                                st,
+                            );
+                            self.annot.select_only(id);
+                            self.sync_image_textures(&ctx);
+                            self.props_more = true;
+                        }
+                    }
+                }
             }
         }
         // 截图核对用：先加两条标注，再把底图换成 KURISU_REPLACE_DEMO 指定的 PDF
@@ -5955,6 +6062,7 @@ pub(crate) fn shape_kind_label(shape: &Shape) -> &'static str {
     match shape {
         Shape::Rect { .. } => "矩形",
         Shape::Symbol { .. } => "图库符号",
+        Shape::Image { .. } => "图片",
         Shape::Ellipse { .. } => "椭圆",
         Shape::Line { .. } => "线段",
         Shape::Arrow { .. } => "箭头",
@@ -5981,7 +6089,7 @@ pub(crate) fn translate_shape(shape: &mut Shape, dx: f32, dy: f32) {
         | Shape::Line { a, b, .. }
         | Shape::Arrow { a, b, .. }
         | Shape::Symbol { a, b, .. }
-        => {
+        | Shape::Image { a, b, .. } => {
             mv(a);
             mv(b);
         }
@@ -6024,6 +6132,7 @@ pub(crate) fn is_degenerate(shape: &Shape) -> bool {
         | Shape::Line { a, b, .. }
         | Shape::Arrow { a, b, .. }
         | Shape::Symbol { a, b, .. }
+        | Shape::Image { a, b, .. }
         => (a.x - b.x).abs() < 1.5 && (a.y - b.y).abs() < 1.5,
         Shape::Polyline { points, .. } => points.len() < 2,
         Shape::Polygon { points, .. } => points.len() < 3,
@@ -6552,6 +6661,7 @@ mod dash_tests {
             render_failed: std::collections::HashSet::new(),
             gray_base: std::env::var("KURISU_GRAY").is_ok(),
             seq_nums: HashMap::new(),
+            img_tex: HashMap::new(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
             sidebar: sidebar::Sidebar::new(),

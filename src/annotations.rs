@@ -906,6 +906,9 @@ pub enum Shape {
     /// 建筑图库符号：`id` 是符号库里的名字，`a`/`b` 是放置框的两个对角。
     /// 几何来自符号库（归一化路径），sidecar 里**只存 id**，改路径不用重存文档。
     Symbol { id: String, a: Pt, b: Pt },
+    /// 插入的图片：`asset` 是内容哈希，图片本体在 `<pdf>.kurisu-assets/<hash>.png`。
+    /// 侧车只存哈希——换一份同名图不会因为路径变了而对不上。
+    Image { asset: String, a: Pt, b: Pt },
     // ===== PDF 文字标记 =====
     /// 高亮 / 删除线：`rects` 是每行文字的范围（(min, max)）。
     TextMark {
@@ -1127,6 +1130,11 @@ impl Shape {
                 a: r(*a),
                 b: r(*b),
             },
+            Shape::Image { asset, a, b } => Shape::Image {
+                asset: asset.clone(),
+                a: r(*a),
+                b: r(*b),
+            },
             Shape::TextMark { kind, rects } => Shape::TextMark {
                 kind: *kind,
                 rects: rects
@@ -1145,7 +1153,7 @@ impl Shape {
             | Shape::Line { a, b, .. }
             | Shape::Arrow { a, b, .. }
             | Shape::Symbol { a, b, .. }
-            => vec![*a, *b],
+            | Shape::Image { a, b, .. } => vec![*a, *b],
             Shape::TextMark { rects, .. } => rects
                 .iter()
                 .flat_map(|(a, b)| [*a, *b])
@@ -1241,7 +1249,7 @@ impl Shape {
             | Shape::Line { a, b, .. }
             | Shape::Arrow { a, b, .. }
             | Shape::Symbol { a, b, .. }
-            => vec![*a, *b],
+            | Shape::Image { a, b, .. } => vec![*a, *b],
             Shape::Polyline { points, .. }
             | Shape::Polygon { points, .. }
             | Shape::Freehand { points } => points.clone(),
@@ -1296,6 +1304,7 @@ impl Shape {
             Shape::Rect { a, b }
             | Shape::Ellipse { a, b }
             | Shape::Symbol { a, b, .. }
+            | Shape::Image { a, b, .. }
             | Shape::Line { a, b, .. }
             | Shape::Arrow { a, b, .. } => match idx {
                 0 => {

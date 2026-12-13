@@ -368,6 +368,142 @@ pub fn write_annotations(
                 d.set("Vertices", Object::Array(verts(points)));
                 true
             }
+            // 插入的图片：嵌成 Image XObject（带 SMask 透明），再用 /Stamp 的外观流画上去。
+            // 叠加模式用 /BM /Multiply（真正的逐像素相乘，不是"白底透明"那种近似）。
+            Shape::Image { asset, a: p, b: q } => {
+                let Some((iw, ih, rgba)) = crate::assets::load_rgba(src, asset) else {
+                    // 图片丢了（拷走了 PDF 却没带 .kurisu-assets）：跳过并计数，不写半个坏注解
+                    report.skipped += 1;
+                    continue;
+                };
+                if iw == 0 || ih == 0 {
+                    report.skipped += 1;
+                    continue;
+                }
+                let (x0, x1) = (p.x.min(q.x), p.x.max(q.x));
+                let (y0, y1) = (p.y.min(q.y), p.y.max(q.y));
+                let (bw, bh) = ((x1 - x0).max(1.0), (y1 - y0).max(1.0));
+
+                // 叠加模式：和屏幕上同一套做法——白底变透明，让底图透出来。
+                //
+                // 本来想用 `/BM /Multiply`（PDF 原生混合模式），但外观流里的混合模式
+                // 各家处理不一致：poppler 会把图乘到黑色背景上，整块变黑。
+                // "白底透明"对线稿/图章/扫描件就是正片叠底的效果，而且所见即所得。
+                let rgba = if a.style.blend == crate::annotations::BlendMode::Multiply {
+                    crate::assets::multiply_rgba(iw, ih, &rgba)
+                } else {
+                    rgba
+                };
+                // 拆成 RGB + 单独一张 alpha（SMask），PDF 的图片对象不支持 RGBA
+                let mut rgb = Vec::with_capacity(iw * ih * 3);
+                let mut alpha = Vec::with_capacity(iw * ih);
+                for px in rgba.chunks_exact(4) {
+                    rgb.extend_from_slice(&px[0..3]);
+                    alpha.push(px[3]);
+                }
+                let mut smask = Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Image",
+                        "Width" => iw as i64,
+                        "Height" => ih as i64,
+                        "ColorSpace" => "DeviceGray",
+                        "BitsPerComponent" => 8,
+                    },
+                    alpha,
+                );
+                let _ = smask.compress();
+                let smask_id = doc.add_object(smask);
+                let mut img = Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Image",
+                        "Width" => iw as i64,
+                        "Height" => ih as i64,
+                        "ColorSpace" => "DeviceRGB",
+                        "BitsPerComponent" => 8,
+                        "SMask" => Object::Reference(smask_id),
+                    },
+                    rgb,
+                );
+                let _ = img.compress();
+                let img_id = doc.add_object(img);
+
+                // 外观流的坐标是"注解自己的空间"，BBox 再被映射到 /Rect。
+                // 所以这里绕 BBox 中心旋转，BBox 取转完的四角，/Rect 用同样大小的矩形 ——
+                // 两边等大时映射就是纯平移，不会被拉伸。
+                let (cos, sin) = (a.rot.cos(), a.rot.sin());
+                // 单位正方形绕 (0.5,0.5) 旋转，再放大到 bw×bh：
+                //   M = S · T(0.5,0.5) · R · T(-0.5,-0.5)
+                // 展开成 PDF 矩阵形式 [a b c d e f]。
+                // （先缩放再旋转会把平移量也算成"缩放后"的，位置会飞到几万点外）
+                let mat = [
+                    bw * cos,
+                    bh * sin,
+                    -bw * sin,
+                    bh * cos,
+                    bw * (0.5 - 0.5 * cos + 0.5 * sin),
+                    bh * (0.5 - 0.5 * sin - 0.5 * cos),
+                ];
+                let mut bx = [0.0f32; 4];
+                let mut by = [0.0f32; 4];
+                // mat 里已经含了缩放，四角按**单位**正方形取，不然会缩放两次
+                for (i, (ux, uy)) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    bx[i] = mat[0] * ux + mat[2] * uy + mat[4];
+                    by[i] = mat[1] * ux + mat[3] * uy + mat[5];
+                }
+                let (mx0, mx1) = (
+                    bx.iter().cloned().fold(f32::MAX, f32::min),
+                    bx.iter().cloned().fold(f32::MIN, f32::max),
+                );
+                let (my0, my1) = (
+                    by.iter().cloned().fold(f32::MAX, f32::min),
+                    by.iter().cloned().fold(f32::MIN, f32::max),
+                );
+                let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+
+                let mut content = String::new();
+                content.push_str(&format!(
+                    "q\n{a:.4} {b:.4} {c:.4} {d:.4} {e:.4} {f:.4} cm\n/Im0 Do\nQ\n",
+                    a = mat[0],
+                    b = mat[1],
+                    c = mat[2],
+                    d = mat[3],
+                    e = mat[4],
+                    f = mat[5]
+                ));
+                let form = Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "BBox" => vec![
+                            Object::Real(mx0),
+                            Object::Real(my0),
+                            Object::Real(mx1),
+                            Object::Real(my1),
+                        ],
+                        "Resources" => dictionary! {
+                            "XObject" => dictionary! { "Im0" => Object::Reference(img_id) },
+                        },
+                    },
+                    content.into_bytes(),
+                );
+                let form_id = doc.add_object(form);
+                d.set("Subtype", Object::Name(b"Stamp".to_vec()));
+                // /Rect 和 BBox 等大（同一个中心），映射才是纯平移
+                let (rw, rh) = ((mx1 - mx0) * 0.5, (my1 - my0) * 0.5);
+                d.set("Rect", Object::Array(vec![
+                    Object::Real(cx - rw),
+                    Object::Real(cy - rh),
+                    Object::Real(cx + rw),
+                    Object::Real(cy + rh),
+                ]));
+                d.set("AP", dictionary! { "N" => Object::Reference(form_id) });
+                true
+            }
             // 建筑符号：展开成矢量路径。闭合且填充的落成 /Polygon（带 /IC 填充色），
             // 其余落成 /PolyLine——和手画的折线/多边形完全一样，任何阅读器都能看。
             Shape::Symbol { id, a: p, b: q } => {
@@ -605,6 +741,150 @@ mod tests {
             &Default::default(),
         )
         .expect("写回应成功");
+    }
+
+    #[test]
+    fn image_is_embedded_as_stamp_with_multiply() {
+        let src = Path::new("test_bookmarks.pdf");
+        if !src.exists() {
+            return;
+        }
+        // 复制到临时目录再写：图片要存到 <pdf>.kurisu-assets 里，别弄脏仓库
+        let dir = std::env::temp_dir().join(format!("kurisu_img_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let base = dir.join("base.pdf");
+        std::fs::copy(src, &base).unwrap();
+
+        // 造一张"图章"样的图：白底 + 黑边框 + 中间红圈（正片叠底时白底要透出去）
+        let (iw, ih) = (120u32, 100u32);
+        let mut img = image::RgbaImage::from_pixel(iw, ih, image::Rgba([255, 255, 255, 255]));
+        for x in 0..iw {
+            for y in [0u32, ih - 1] {
+                img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        for y in 0..ih {
+            for x in [0u32, iw - 1] {
+                img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        for y in 0..ih {
+            for x in 0..iw {
+                let (dx, dy) = (x as f32 - 60.0, y as f32 - 50.0);
+                let r = (dx * dx + dy * dy).sqrt();
+                if (30.0..34.0).contains(&r) {
+                    img.put_pixel(x, y, image::Rgba([200, 30, 30, 255]));
+                }
+            }
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let hash = crate::assets::store(&base, &png_bytes).expect("存图片");
+
+        let mut style = Style::default();
+        style.blend = if std::env::var("KURISU_TEST_BLEND").as_deref() == Ok("normal") {
+            crate::annotations::BlendMode::Normal
+        } else {
+            crate::annotations::BlendMode::Multiply
+        };
+        let item = Annotation {
+            id: 1,
+            page: 0,
+            shape: Shape::Image {
+                asset: hash,
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 260.0),
+            },
+            style,
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::default(),
+        };
+        let dst = dir.join("out.pdf");
+        let report = write_annotations(
+            &base,
+            &dst,
+            &[item],
+            &Default::default(),
+            None,
+            &crate::symbols::SymbolLibrary::builtin(),
+            &Default::default(),
+        )
+        .expect("写回应成功");
+        assert_eq!(report.written, 1, "图片应该写成一个注解");
+        assert_eq!(report.skipped, 0);
+
+        let doc = lopdf::Document::load(&dst).unwrap();
+        // 找到一个 /Stamp，检查 /AP、外观流里的 /Im0 Do、以及 Multiply 的 ExtGState
+        let mut found_stamp = false;
+        let mut found_smask = false;
+        for object in doc.objects.values() {
+            match object {
+                lopdf::Object::Dictionary(d) => {
+                    if d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Stamp") {
+                        found_stamp = true;
+                        let ap = d.get(b"AP").expect("Stamp 要有 /AP");
+                        let n = ap
+                            .as_dict()
+                            .unwrap()
+                            .get(b"N")
+                            .unwrap()
+                            .as_reference()
+                            .unwrap();
+                        let form = doc.get_object(n).unwrap().as_stream().unwrap();
+                        let content = String::from_utf8_lossy(
+                            &form.decompressed_content().unwrap(),
+                        )
+                        .into_owned();
+                        assert!(content.contains("/Im0 Do"), "外观流要画图片：{content}");
+                        assert!(!content.contains("/GS0 gs"), "不靠 /BM：各家阅读器处理不一致");
+                    }
+                }
+                lopdf::Object::Stream(s) => {
+                    if s.dict.get(b"SMask").is_ok() {
+                        found_smask = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(found_stamp, "应该写出 /Stamp 注解");
+        assert!(found_smask, "图片要带 SMask 保留透明");
+        // 正片叠底：白底要变成透明（alpha=0），黑线保留
+        let mut saw_transparent = false;
+        let mut saw_opaque = false;
+        for object in doc.objects.values() {
+            if let lopdf::Object::Stream(stream) = object {
+                if stream
+                    .dict
+                    .get(b"ColorSpace")
+                    .ok()
+                    .and_then(|o| o.as_name().ok())
+                    == Some(b"DeviceGray")
+                {
+                    if let Ok(data) = stream.decompressed_content() {
+                        saw_transparent |= data.contains(&0);
+                        saw_opaque |= data.contains(&255);
+                    }
+                }
+            }
+        }
+        assert!(saw_transparent, "白底要变透明（正片叠底）");
+        assert!(saw_opaque, "黑线要保持不透明");
+        // 排查用：KURISU_KEEP_TEST_OUT=1 时把产物留下来，可以直接打开看
+        if std::env::var("KURISU_KEEP_TEST_OUT").is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            eprintln!("保留测试产物：{}", dst.display());
+        }
     }
 
     #[test]

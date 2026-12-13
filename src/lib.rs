@@ -1,6 +1,7 @@
 //! kurisupdf 库入口：暴露可复用的模块供单元测试与示例使用。
 
 pub mod annotations;
+pub mod assets;
 pub mod geometry;
 pub mod graypdf;
 pub mod icons;
