@@ -424,6 +424,17 @@ pub struct Style {
     /// 默认参与——总开关在 `AnnotStore::seq`，这个开关只用来"这一条不要号"。
     #[serde(default = "bool_true")]
     pub seq: bool,
+    /// 文字下划线（FreeText 没有这个属性，写回时要自己生成外观流）
+    #[serde(default)]
+    pub text_underline: bool,
+    /// 行距倍数（1.0 = 单倍）
+    #[serde(default = "default_line_spacing")]
+    pub line_spacing: f32,
+}
+
+/// 默认行距倍数：1.2 是排版常识值，比单倍好读，也不会把文字框撑得太高。
+pub fn default_line_spacing() -> f32 {
+    1.2
 }
 
 impl Default for Style {
@@ -449,6 +460,8 @@ impl Default for Style {
             show_measure: false,
             decimals: 1,
             seq: true,
+            text_underline: false,
+            line_spacing: default_line_spacing(),
         }
     }
 }

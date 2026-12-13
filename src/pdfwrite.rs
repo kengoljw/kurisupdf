@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use lopdf::{dictionary, Document, Object};
+use lopdf::{dictionary, Document, Object, Stream};
 
 use crate::annotations::{Annotation, Pt, Shape, Style};
 
@@ -62,6 +62,126 @@ fn ensure_font(doc: &mut Document) -> Object {
     };
     let id = doc.add_object(font);
     Reference(id)
+}
+
+/// Helvetica 的字宽（千分之一 em），对应 ASCII 32..126。
+///
+/// 只用来算"这一行有多宽"（下划线画到哪、文字能不能放得下）。
+/// 中文等非 ASCII 按 1em 估——FreeText 的字体本来就是 Helvetica，
+/// 中文在那个字体里也就这个宽度量级。
+const HELV_W: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, //
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, //
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, //
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, //
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, //
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+
+/// 一行文字的估算宽度（PDF 点）。
+fn line_width(text: &str, size: f32) -> f32 {
+    let mut em = 0.0f32;
+    for ch in text.chars() {
+        let c = ch as u32;
+        em += if (32..=126).contains(&c) {
+            HELV_W[(c - 32) as usize] as f32 / 1000.0
+        } else if ch == '\t' {
+            2.0
+        } else {
+            1.0
+        };
+    }
+    em * size
+}
+
+/// 给文字/标签生成外观流（`/AP /N`）：逐行画字 + 可选的下划线。
+///
+/// 为什么必须自己画：FreeText 只有 `/DA`（字体、字号、颜色）和 `/Contents`（文字），
+/// 没有"下划线"和"行距"这两个属性。不生成 `/AP` 的话，阅读器会按它自己的规矩排版，
+/// 于是屏幕上有的下划线、调过的行距，导出后就没了。
+#[allow(clippy::too_many_arguments)]
+fn text_appearance(
+    doc: &mut Document,
+    text: &str,
+    size: f32,
+    spacing: f32,
+    underline: bool,
+    rgb: [u8; 3],
+    rect: &[Object],
+    font: Object,
+) -> Option<Object> {
+    // Rect：界面写进来的一定是 4 个数
+    let mut v = [0.0f32; 4];
+    for (i, o) in rect.iter().take(4).enumerate() {
+        v[i] = match o {
+            Object::Real(f) => *f,
+            Object::Integer(n) => *n as f32,
+            _ => return None,
+        };
+    }
+    let (w, h) = ((v[2] - v[0]).abs().max(1.0), (v[3] - v[1]).abs().max(1.0));
+    let size = size.clamp(4.0, 96.0);
+    let lead = (size * spacing.clamp(0.8, 3.0)).max(1.0);
+    let pad = 2.0f32;
+    let (r, g, b) = (
+        rgb[0] as f32 / 255.0,
+        rgb[1] as f32 / 255.0,
+        rgb[2] as f32 / 255.0,
+    );
+
+    let mut ops = String::new();
+    ops.push_str("q\n");
+    ops.push_str("BT\n");
+    ops.push_str(&format!("/Helv {size:.2} Tf\n"));
+    ops.push_str(&format!("{r:.3} {g:.3} {b:.3} rg\n"));
+    // 第一行基线：从顶部往下留 pad + 0.8 个字高（Helvetica 的升部约 0.72em）
+    let mut baseline = h - pad - size * 0.8;
+    let mut first = true;
+    for line in text.split('\n') {
+        if first {
+            ops.push_str(&format!("{pad:.2} {baseline:.2} Td\n"));
+            first = false;
+        } else {
+            ops.push_str(&format!("0 -{lead:.2} Td\n"));
+            baseline -= lead;
+        }
+        // 文字里的 ( ) \ 要转义，否则内容流会解析错
+        let mut esc = String::new();
+        for ch in line.chars() {
+            match ch {
+                '(' => esc.push_str("\\("),
+                ')' => esc.push_str("\\)"),
+                '\\' => esc.push_str("\\\\"),
+                _ => esc.push(ch),
+            }
+        }
+        ops.push_str(&format!("({esc}) Tj\n"));
+    }
+    ops.push_str("ET\n");
+    if underline {
+        ops.push_str(&format!("{r:.3} {g:.3} {b:.3} rg\n"));
+        let mut baseline = h - pad - size * 0.8;
+        for line in text.split('\n') {
+            if !line.is_empty() {
+                let lw = line_width(line, size).min(w - pad * 2.0).max(1.0);
+                let y = baseline - size * 0.12;
+                ops.push_str(&format!("{pad:.2} {y:.2} {lw:.2} 1 re f\n"));
+            }
+            baseline -= lead;
+        }
+    }
+    ops.push_str("Q\n");
+
+    let id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), Object::Real(w), Object::Real(h)],
+            "Resources" => dictionary! { "Font" => dictionary! { "Helv" => font } },
+        },
+        ops.into_bytes(),
+    ));
+    Some(Object::Reference(id))
 }
 
 /// 把标注写到 `dst`（源文件 `src` 只读）。
@@ -163,6 +283,7 @@ pub fn write_annotations(
             &a.shape
         };
 
+        let rect = rect_of(shape);
         let mut d = dictionary! {
             "Type" => "Annot",
             "C" => Object::Array(rgb(&a.style)),
@@ -173,7 +294,7 @@ pub fn write_annotations(
                 Object::Real(a.style.width.max(0.1)),
             ]),
             "F" => Object::Integer(4), // Print
-            "Rect" => Object::Array(rect_of(shape)),
+            "Rect" => Object::Array(rect.clone()),
         };
 
         let placed = match shape {
@@ -331,6 +452,23 @@ pub fn write_annotations(
                 };
                 d.set("Subtype", Object::Name(b"FreeText".to_vec()));
                 d.set("Contents", Object::string_literal(shown.as_str()));
+                // 下划线 / 自定义行距：PDF 的 FreeText 没有这两个属性，
+                // 不生成外观流的话"屏幕上有的线、导出的 PDF 里没有"。
+                // 只在真的用到时才生成，其余情况保持原来的"让阅读器自己排"。
+                if a.style.text_underline || (a.style.line_spacing - 1.2).abs() > 0.01 {
+                    if let Some(ap) = text_appearance(
+                        &mut doc,
+                        &shown,
+                        a.style.font_size,
+                        a.style.line_spacing,
+                        a.style.text_underline,
+                        a.style.stroke,
+                        &rect,
+                        font_ref.clone(),
+                    ) {
+                        d.set("AP", dictionary! { "N" => ap });
+                    }
+                }
                 d.set("DA", Object::string_literal("/Helv 12 Tf 0 0 0 rg"));
                 d.set(
                     "DR",
@@ -426,6 +564,135 @@ mod tests {
             text: "写回测试".into(),
         }));
         v
+    }
+
+    /// 找出写出来的 PDF 里第一个 FreeText 注解的字典。
+    fn first_freetext(path: &std::path::Path) -> Option<lopdf::Dictionary> {
+        let doc = lopdf::Document::load(path).ok()?;
+        for object in doc.objects.values() {
+            if let lopdf::Object::Dictionary(d) = object {
+                if d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"FreeText") {
+                    return Some(d.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn write_one(path: &std::path::Path, style: Style, text: &str) {
+        let item = Annotation {
+            id: 1,
+            page: 0,
+            shape: Shape::Text {
+                pos: Pt::new(60.0, 500.0),
+                text: text.into(),
+            },
+            style,
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::default(),
+        };
+        write_annotations(
+            Path::new("test_bookmarks.pdf"),
+            path,
+            &[item],
+            &Default::default(),
+            None,
+            &crate::symbols::SymbolLibrary::builtin(),
+            &Default::default(),
+        )
+        .expect("写回应成功");
+    }
+
+    #[test]
+    fn underline_generates_an_appearance_stream() {
+        if !Path::new("test_bookmarks.pdf").exists() {
+            return;
+        }
+        let dst = std::env::temp_dir().join(format!(
+            "kurisupdf_underline_{}.pdf",
+            std::process::id()
+        ));
+        let mut style = Style::default();
+        style.text_underline = true;
+        write_one(&dst, style, "下有下划线");
+
+        let d = first_freetext(&dst).expect("应该有 FreeText");
+        let ap = d.get(b"AP").expect("带下划线的文字必须生成 /AP");
+        let ap_dict = ap.as_dict().expect("/AP 是字典");
+        let n = ap_dict.get(b"N").expect("/AP 要有 /N");
+        let doc = lopdf::Document::load(&dst).unwrap();
+        let stream = n
+            .as_reference()
+            .ok()
+            .and_then(|id| doc.get_object(id).ok())
+            .and_then(|o| o.as_stream().ok())
+            .expect("/N 指向外观流");
+        let content = String::from_utf8_lossy(&stream.decompressed_content().unwrap()).into_owned();
+        assert!(content.contains("Tj"), "外观流里要画文字：{content}");
+        assert!(content.contains("re f"), "下划线是画出来的细矩形：{content}");
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn plain_text_keeps_the_viewers_own_layout() {
+        if !Path::new("test_bookmarks.pdf").exists() {
+            return;
+        }
+        let dst = std::env::temp_dir().join(format!(
+            "kurisupdf_noplain_ap_{}.pdf",
+            std::process::id()
+        ));
+        // 默认样式（无下划线、默认行距）不该生成 /AP：
+        // 让阅读器自己排，比我们用近似字宽排得更好看
+        write_one(&dst, Style::default(), "普通文字");
+        let d = first_freetext(&dst).expect("应该有 FreeText");
+        assert!(d.get(b"AP").is_err(), "默认样式不该生成外观流");
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn multi_line_text_gets_explicit_leading() {
+        if !Path::new("test_bookmarks.pdf").exists() {
+            return;
+        }
+        let dst = std::env::temp_dir().join(format!(
+            "kurisupdf_leading_{}.pdf",
+            std::process::id()
+        ));
+        let mut style = Style::default();
+        style.line_spacing = 1.8;
+        write_one(&dst, style, "第一行\n第二行");
+
+        let d = first_freetext(&dst).unwrap();
+        let doc = lopdf::Document::load(&dst).unwrap();
+        let stream = d
+            .get(b"AP")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"N")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let s = doc.get_object(stream).unwrap().as_stream().unwrap();
+        let content = String::from_utf8_lossy(&s.decompressed_content().unwrap()).into_owned();
+        assert_eq!(content.matches(" Tj").count(), 2, "两行都要画：{content}");
+        assert!(content.contains("0 -"), "第二行用 Td 往下移（行距）：{content}");
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn helvetica_width_table_covers_ascii() {
+        assert_eq!(HELV_W.len(), 95, "ASCII 32..126 一共 95 个");
+        // 空格比 'W' 窄、'W' 比 'i' 宽——表要是接错了位，这里就会翻车
+        assert!(line_width(" ", 10.0) < line_width("W", 10.0));
+        assert!(line_width("i", 10.0) < line_width("W", 10.0));
+        // 中文按 1em 估
+        assert!((line_width("中", 10.0) - 10.0).abs() < 0.01);
     }
 
     #[test]

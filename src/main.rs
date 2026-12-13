@@ -64,6 +64,10 @@ fn props_panel_height(has_text_row: bool, is_poly: bool, more: bool, extra_line:
     let mut h = if more { 172.0 } else { 142.0 };
     if has_text_row {
         h += 26.0;
+        if more {
+            // 「更多」里还多一行行距
+            h += 22.0;
+        }
     }
     if extra_line {
         h += 20.0;
@@ -4917,6 +4921,18 @@ impl PdfApp {
                     self.annot.style.seq = !self.annot.style.seq;
                     self.annot.apply_style_to_selected();
                 }
+                if ui
+                    .add(
+                        egui::Button::new("U")
+                            .selected(self.annot.style.text_underline)
+                            .small(),
+                    )
+                    .on_hover_text("下划线")
+                    .clicked()
+                {
+                    self.annot.style.text_underline = !self.annot.style.text_underline;
+                    self.annot.apply_style_to_selected();
+                }
                 let mut al = self.annot.style.text_align;
                 egui::ComboBox::from_id_salt("text_align")
                     .selected_text(al.label())
@@ -4979,6 +4995,29 @@ impl PdfApp {
 
         // 更多
         if self.props_more {
+            if is_text {
+                ui.horizontal(|ui| {
+                    ui.label("行距").on_hover_text("多行文字的行间距倍数");
+                    let mut ls = self.annot.style.line_spacing;
+                    if num_cursor(&ui.add_sized(
+                        egui::vec2(52.0, 20.0),
+                        egui::DragValue::new(&mut ls)
+                            .speed(0.05)
+                            .range(0.8..=3.0)
+                            .max_decimals(2),
+                    ))
+                    .changed()
+                    {
+                        self.annot.style.line_spacing = ls;
+                        self.annot.apply_style_to_selected();
+                    }
+                    ui.label(
+                        egui::RichText::new("多行文字才看得出来")
+                            .small()
+                            .weak(),
+                    );
+                });
+            }
             ui.horizontal(|ui| {
                 if can_fill && self.annot.style.fill.is_some() {
                     let mut fb = self.annot.style.fill_blend == BlendMode::Multiply;
@@ -7357,6 +7396,67 @@ mod dash_tests {
         }
         let h = app.props_rect.expect("面板应该显示出来了").height();
         let est = props_panel_height(false, true, false, false);
+        assert!(h <= est + 2.0, "实际 {h} 超过估算 {est}（会画到框外）");
+    }
+
+    /// 文字/标签的「更多」里要有行距，而且面板高度得跟着长。
+    #[test]
+    fn text_more_panel_shows_line_spacing() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(800.0, 600.0)];
+        app.scale = 1.0;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(900.0, 700.0));
+        let id = app.annot.add(
+            0,
+            Shape::Text {
+                pos: Pt::new(200.0, 300.0),
+                text: "第一行\n第二行".into(),
+            },
+            Style::default(),
+        );
+        app.annot.selected = Some(id);
+        app.props_more = true;
+
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1000.0, 780.0),
+        ));
+        raw.events.push(egui::Event::PointerMoved(egui::pos2(400.0, 420.0)));
+
+        let mut found: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                app.props_window(ui.ctx());
+            });
+            let mut v = Vec::new();
+            for c in &out.shapes {
+                texts(&c.shape, &mut v);
+            }
+            found = v;
+            out.textures_delta.clear();
+        }
+        for want in ["B", "I", "№", "U", "行距"] {
+            assert!(
+                found.iter().any(|t| t == want),
+                "文字属性面板里没有「{want}」，实际有：{found:?}"
+            );
+        }
+        let h = app.props_rect.expect("面板应该显示出来了").height();
+        let est = props_panel_height(true, false, true, false);
         assert!(h <= est + 2.0, "实际 {h} 超过估算 {est}（会画到框外）");
     }
 

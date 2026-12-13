@@ -535,7 +535,14 @@ impl PdfApp {
                     );
                     painter.galley(box_rect.min + pad, galley.clone(), color);
                     if style.text_bold {
-                        painter.galley(box_rect.min + pad + egui::vec2(0.7, 0.0), galley, color);
+                        painter.galley(
+                            box_rect.min + pad + egui::vec2(0.7, 0.0),
+                            galley.clone(),
+                            color,
+                        );
+                    }
+                    if style.text_underline {
+                        Self::paint_underline(painter, &galley, box_rect.min + pad, color, 1.2);
                     }
                 }
             }
@@ -623,17 +630,47 @@ impl PdfApp {
     ) -> std::sync::Arc<egui::Galley> {
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
+        let px = self.font_px(style);
         job.append(
             text,
             0.0,
             egui::TextFormat {
-                font_id: egui::FontId::proportional(self.font_px(style)),
+                font_id: egui::FontId::proportional(px),
                 color,
                 italics: style.text_italic,
+                // 行距：多行标签才有意义；单行时不影响
+                line_height: Some(px * style.line_spacing.clamp(0.8, 3.0)),
                 ..Default::default()
             },
         );
         painter.layout_job(job)
+    }
+
+    /// 给一段已经排好版的文字画下划线（每一行一条）。
+    ///
+    /// 用 `rect_without_leading_space()`：那是"逻辑行"的矩形，去掉了段前空格，
+    /// 下划线才会贴着字走，不会被行距撑出去。
+    pub(crate) fn paint_underline(
+        painter: &egui::Painter,
+        galley: &std::sync::Arc<egui::Galley>,
+        origin: egui::Pos2,
+        color: egui::Color32,
+        width: f32,
+    ) {
+        for row in &galley.rows {
+            let r = row.rect_without_leading_space();
+            if r.width() <= 0.5 || row.glyphs.is_empty() {
+                continue;
+            }
+            let y = origin.y + r.bottom() - 1.5;
+            painter.line_segment(
+                [
+                    egui::pos2(origin.x + r.left(), y),
+                    egui::pos2(origin.x + r.right(), y),
+                ],
+                egui::Stroke::new(width.max(1.0), color),
+            );
+        }
     }
 
     /// 画普通文字（按对齐方式定位，可加粗）。
@@ -668,7 +705,10 @@ impl PdfApp {
         }
         painter.galley(p, galley.clone(), color);
         if style.text_bold {
-            painter.galley(p + egui::vec2(0.7, 0.0), galley, color);
+            painter.galley(p + egui::vec2(0.7, 0.0), galley.clone(), color);
+        }
+        if style.text_underline {
+            Self::paint_underline(painter, &galley, p, color, 1.2);
         }
     }
 
