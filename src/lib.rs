@@ -14,6 +14,7 @@ pub mod pdfguard;
 pub mod pdfffi;
 pub mod pdfedit;
 pub mod pdfwrite;
+pub mod regioncache;
 pub mod render;
 pub mod snap;
 pub mod softrender;

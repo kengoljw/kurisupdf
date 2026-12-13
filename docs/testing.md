@@ -137,6 +137,9 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `KURISU_IMAGE_DEMO=<png>` | 把这张图按正片叠底插进当前页（核对图片渲染与叠加） |
 | `KURISU_FAIL_PAGE=<页>` | 让这一页（从 0 数）固定"渲染失败"，核对画布上那块「这一页渲不出来 / 点一下重试」；命中磁盘缓存也照样失败 |
 | `KURISU_NO_REGION=1` | 完全不走区域渲染（怀疑区域渲染有问题时用） |
+| `KURISU_NO_REGION_CACHE=1` | 关掉区域图缓存（和默认行为做 A/B 对照） |
+| `KURISU_REGION_LOG=1` | 打印"区域请求/命中缓存"日志 |
+| `KURISU_PAN_DEMO=1` | 第 30 帧平移 500px、第 45 帧移回来（量区域缓存收益用） |
 | `KURISU_SNAPSHOT_FRAME=<n>` | 第 n 帧再截图（深度放大/大图要等渲染，默认 20） |
 | `KURISU_ZOOM=<倍数>` | 打开后直接设成这个缩放（等视口就绪后生效，并对准页面中心） |
 | `KURISU_REGION_DUMP=1` | 把区域渲染得到的位图存到 `%TEMP%\kurisu_region_dump.png`（核对矩阵/方向用） |

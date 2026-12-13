@@ -1175,6 +1175,14 @@ pub mod dimstd {
 pub static APP_ICON_SIZES: &[u32] = &[16, 24, 32, 48, 64, 96, 128, 256];
 
 /// 区域渲染的排障日志（`KURISU_REGION_LOG=1` 或 `KURISU_TIMING=1` 时打开）。
+/// `KURISU_PAN_DEMO` 用到的帧计数。
+static PAN_DEMO_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 区域图缓存被 `KURISU_NO_REGION_CACHE=1` 关掉时返回 false（做对照实验用）。
+fn region_cache_enabled() -> bool {
+    std::env::var("KURISU_NO_REGION_CACHE").is_err()
+}
+
 fn region_log() -> bool {
     std::env::var("KURISU_REGION_LOG").is_ok() || std::env::var("KURISU_TIMING").is_ok()
 }
@@ -1557,6 +1565,10 @@ struct PdfApp {
     page_textures: HashMap<usize, PageTex>,
     /// 深度放大时的**区域图**：只画视口那一块，1:1 屏幕像素（见 pdfffi）
     region_tex: HashMap<usize, RegionTex>,
+    /// 区域图缓存：深度放大时来回平移不用重渲（按像素总量设上限）
+    region_cache: kurisupdf::regioncache::RegionCache,
+    /// 这一帧要贴的缓存块（`region_request_if_needed` 记下，`collect_render` 里贴）
+    region_cache_hit: Option<(usize, Region)>,
     /// 已发起但未完成的区域渲染请求：page -> (区域, 宽度)
     region_requested: HashMap<usize, (Region, i32)>,
     /// 当前页缺 CPU 像素（吸附/吸管要用）：需要补渲一次
@@ -1831,6 +1843,11 @@ impl PdfApp {
             },
             page_textures: HashMap::new(),
             region_tex: HashMap::new(),
+            region_cache: kurisupdf::regioncache::RegionCache::new(
+                // 和整页纹理缓存同一个量级：低内存机 16MP，大内存 40MP
+                (kurisupdf::mem::cache_pixel_budget() * 1024.0 * 1024.0) as usize,
+            ),
+            region_cache_hit: None,
             region_requested: HashMap::new(),
             color_refill: None,
             color_refill_cell: std::cell::Cell::new(None),
@@ -2642,6 +2659,8 @@ impl PdfApp {
                 self.page_textures.clear();
         self.region_tex.clear();
         self.region_requested.clear();
+        self.region_cache.clear();
+        self.region_cache_hit = None;
         // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会
         self.region_unavailable = false;
         self.render_retry_at.clear();
@@ -2763,6 +2782,8 @@ impl PdfApp {
         self.page_textures.clear();
         self.region_tex.clear();
         self.region_requested.clear();
+        self.region_cache.clear();
+        self.region_cache_hit = None;
         self.render_retry_at.clear();
         self.render_failed.clear();
         self.requested.clear();
@@ -3275,22 +3296,56 @@ impl PdfApp {
             return None;
         }
         let (region, out_w) = self.visible_page_region(page, avail)?;
-        // 已有的区域图：盖住了**而且分辨率够**才不重复请求。
-        //
-        // 这里必须比"每页面点的纹理像素数"，不能比纹理的总宽度：
-        // 区域图的宽度永远≈视口宽度（与缩放无关），拿它比就等于说"只要有区域图就够清"。
-        // 那样第一块区域图出来以后，再怎么放大都不会重新渲染——"放大到某一档就不重绘"。
+        let (w_pts_page, h_pts_page) = self.page_dims.get(page).copied()?;
+        // 这一档缩放需要"每 PDF 点多少纹理像素"
+        let need_per_pt = out_w as f32 / region.w.max(1e-6);
+        // 请求**对齐到网格**再渲：这样小幅平移还能命中同一块缓存。
+        // 对齐只会往外扩，不会露边；再按页边界夹住。
+        let snapped =
+            kurisupdf::regioncache::snap_region(region, need_per_pt, w_pts_page, h_pts_page);
+        let want_w = (snapped.w * need_per_pt).round().clamp(16.0, 8192.0);
+        // 单块像素上限：高而窄的区域别把预算烧光
+        let cap = (MAX_REGION_PIXELS / (snapped.h.max(1.0) / snapped.w.max(1.0))).sqrt();
+        let snapped_w = want_w.min(cap).max(16.0) as i32;
+        let snapped_per_pt = snapped_w as f32 / snapped.w.max(1e-6);
+
+        // ① 屏幕上已经贴着这块（而且够清）→ 什么都不用做。
+        //    这条必须排在缓存查询前面：否则每帧都会"命中缓存"再贴一遍同一张图。
         if let Some(rt) = self.region_tex.get(&page) {
-            let need_per_pt = out_w as f32 / region.w.max(1e-6);
             let have_per_pt = rt.width_px as f32 / rt.region.w.max(1e-6);
-            if rt.region.covers(&region, 2.0) && have_per_pt >= need_per_pt * 0.95 {
+            if rt.region.covers(&snapped, 2.0) && have_per_pt >= snapped_per_pt * 0.95 {
                 return None;
             }
         }
-        if self.region_requested.get(&page) == Some(&(region, out_w)) {
+
+        // ② 缓存命中：记下来，等有 `ctx` 的地方（collect_render）贴上去即可，
+        //    一次 PDFium 都不用调。这里没有 ctx，不能直接传纹理。
+        if region_cache_enabled()
+            && self
+                .region_cache
+                .find(page, snapped, snapped_per_pt)
+                .is_some()
+        {
+            self.region_cache_hit = Some((page, snapped));
+            self.region_requested.remove(&page);
             return None;
         }
+
+        // ③ 都没命中：按对齐后的区域请求
+        let (region, out_w) = (snapped, snapped_w);
         self.region_requested.insert(page, (region, out_w));
+        if region_log() {
+            eprintln!(
+                "REGION 请求 页{} 区域 {:.0},{:.0} {:.0}×{:.0} → {}px（每点 {:.2}px）",
+                page + 1,
+                region.x,
+                region.y,
+                region.w,
+                region.h,
+                out_w,
+                snapped_per_pt
+            );
+        }
         self.region_sent_at = Some(std::time::Instant::now());
         self.region_renderer.request(vec![render::RenderReq {
             page,
@@ -3357,6 +3412,8 @@ impl PdfApp {
         self.region_tex.clear();
         self.requested.clear();
         self.region_requested.clear();
+        // 缓存里的图是原图，清掉纹理就行；下次贴的时候按新的显示方式重新上传
+        self.region_cache.drop_textures();
         self.sidebar.set_gray(on);
         self.toast(if on { "底图灰显：开" } else { "底图灰显：关" });
     }
@@ -3893,6 +3950,9 @@ impl PdfApp {
                         );
                         eprintln!("REGION_DUMP {}", out.display());
                     }
+                    // 缓存存**原图**：底图灰显只是显示开关，不该污染缓存
+                    // （否则关掉灰显之后，这块区域还是灰的）
+                    let raw = image.clone();
                     let mut image = image;
                     if self.gray_base {
                         gray_in_place(&mut image);
@@ -3907,15 +3967,97 @@ impl PdfApp {
                         RegionTex {
                             region,
                             width_px: result.width_px,
-                            tex,
+                            tex: tex.clone(),
                         },
                     );
+                    // 进缓存：下次平移回同一片网格直接贴，不用再调 PDFium
+                    if region_cache_enabled() {
+                    self.region_cache.insert(
+                        result.page,
+                        region,
+                        result.width_px as f32 / region.w.max(1e-6),
+                        raw,
+                    );
+                    }
+                    // 顺手把刚上传的纹理记到缓存项上，免得下次还要再传一遍
+                    if let Some(e) = self.region_cache.find(
+                        result.page,
+                        region,
+                        result.width_px as f32 / region.w.max(1e-6) * 0.99,
+                    ) {
+                        e.tex = Some(tex);
+                    }
                 }
             }
         }
     }
 
+    /// 缓存命中：把那张图贴成这一页的区域纹理（必要时才上传）。
+    fn apply_region_cache_hit(&mut self, ctx: &egui::Context) {
+        let Some((page, region)) = self.region_cache_hit.take() else {
+            return;
+        };
+        // 需要的清晰度：和请求时同一把尺子（视口没变，算出来的就是同一个数）
+        let need = self
+            .visible_page_region(page, self.last_viewport)
+            .map(|(r, w)| w as f32 / r.w.max(1e-6))
+            .unwrap_or(1.0);
+        let Some(hit) = self.region_cache.find(page, region, need) else {
+            return;
+        };
+        let width_px = (hit.region.w * hit.px_per_pt).round() as i32;
+        // 纹理已经传过：直接换过去（TextureHandle 的克隆是引用计数，很便宜）
+        if let Some(tex) = hit.tex.clone() {
+            self.region_tex.insert(
+                page,
+                RegionTex {
+                    region: hit.region,
+                    width_px,
+                    tex,
+                },
+            );
+            if region_log() {
+                eprintln!("REGION 页{} 命中缓存（{}×{}）", page + 1, width_px, hit.image.resolution()[1]);
+            }
+            return;
+        }
+        let mut img = (*hit.image).clone();
+        let cached_region = hit.region;
+        let cached_per_pt = hit.px_per_pt;
+        if self.gray_base {
+            gray_in_place(&mut img);
+        }
+        let tex = ctx.load_texture(
+            format!("region-{page}-cache"),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        if let Some(hit) = self
+            .region_cache
+            .find(page, cached_region, cached_per_pt * 0.99)
+        {
+            hit.tex = Some(tex.clone());
+        }
+        self.region_tex.insert(
+            page,
+            RegionTex {
+                region: cached_region,
+                width_px,
+                tex,
+            },
+        );
+        if region_log() {
+            eprintln!(
+                "REGION 页{} 命中缓存并上传纹理（{}×{}）",
+                page + 1,
+                width_px,
+                (cached_region.h * cached_per_pt).round() as i32
+            );
+        }
+    }
+
     fn collect_render(&mut self, ctx: &egui::Context) {
+        self.apply_region_cache_hit(ctx);
         // 兜底：深度放大、又想用区域图、还曾经因为"慢"放弃过 —— 每 2 秒再试一次。
         // 有这条兜底，"放大到某一档以后一直是糊的"就不可能变成永久状态。
         if self.region_unavailable && !self.region_hard_fail && self.doc_path.is_some() {
@@ -4324,6 +4466,8 @@ impl PdfApp {
         self.page_textures.clear();
         self.region_tex.clear();
         self.region_requested.clear();
+        self.region_cache.clear();
+        self.region_cache_hit = None;
         // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会
         self.region_unavailable = false;
         self.region_sent_at = None;
@@ -6017,6 +6161,22 @@ impl PdfApp {
         // 好处是增删/拖动/改顺序时号自己就接上，不需要任何"重新编号"按钮
         self.seq_nums = self.annot.seq_numbers();
         self.sync_image_textures(&ctx);
+        // 排障：KURISU_PAN_DEMO=1 —— 第 30 帧平移到别处、第 45 帧再移回来。
+        // 用来量区域缓存到底省了多少（配合 KURISU_REGION_LOG 看日志）。
+        if std::env::var("KURISU_PAN_DEMO").is_ok() {
+            let n = PAN_DEMO_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            match n {
+                30 => {
+                    self.offset.x -= 500.0;
+                    eprintln!("PAN 平移出去 {}px", 500);
+                }
+                45 => {
+                    self.offset.x += 500.0;
+                    eprintln!("PAN 平移回来 {}px", 500);
+                }
+                _ => {}
+            }
+        }
         // 会话快照：状态变了才写盘，且最多 2 秒一次（崩了/被强杀之后能原样回来）
         self.save_session_throttled(false);
         // 点窗口关闭：有没保存的页面改动就先问一句
@@ -7181,6 +7341,11 @@ mod dash_tests {
             symbols: kurisupdf::symbols::SymbolLibrary::builtin(),
             page_textures: HashMap::new(),
             region_tex: HashMap::new(),
+            region_cache: kurisupdf::regioncache::RegionCache::new(
+                // 和整页纹理缓存同一个量级：低内存机 16MP，大内存 40MP
+                (kurisupdf::mem::cache_pixel_budget() * 1024.0 * 1024.0) as usize,
+            ),
+            region_cache_hit: None,
             region_requested: HashMap::new(),
             color_refill: None,
             color_refill_cell: std::cell::Cell::new(None),
