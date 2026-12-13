@@ -9,7 +9,7 @@ use crate::{
     needs_close_confirm, PageDialog, PageDialogMode, PwdDialog, PwdMode, trim_num, Cmd, MenuKind, ScaleMode, TKind, ICON_BTN, PAGE_GAP,
 };
 use eframe::egui;
-use kurisupdf::annotations::{SubSel, Tool};
+use kurisupdf::annotations::{LayerMove, SubSel, Tool};
 
 use crate::PdfApp;
 
@@ -76,6 +76,8 @@ impl PdfApp {
             self.calib_first = None;
             self.show_help = false;
             self.annot.clear_selection();
+            self.pick_list = None;
+            self.pick_press = None;
         }
         // F1：帮助浮层
         if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
@@ -89,12 +91,14 @@ impl PdfApp {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::D)) {
             self.duplicate_selected();
         }
-        // Ctrl+] / Ctrl+[：上移 / 下移一层
+        // Ctrl+] / Ctrl+[：上移 / 下移一层；按住 Shift 直接顶到最上 / 最下
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::CloseBracket)) {
-            self.bring_to_front();
+            let deep = ctx.input(|i| i.modifiers.shift);
+            self.move_layer(if deep { LayerMove::Front } else { LayerMove::Forward });
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::OpenBracket)) {
-            self.send_to_back();
+            let deep = ctx.input(|i| i.modifiers.shift);
+            self.move_layer(if deep { LayerMove::Back } else { LayerMove::Backward });
         }
 
         // Ctrl+Z / Ctrl+Y：撤销 / 重做（输入框里让给文本框自己处理）
@@ -826,6 +830,12 @@ impl PdfApp {
             }
             Cmd::List => {
                 self.show_annot_list = !self.show_annot_list;
+            }
+            Cmd::Symbols => {
+                self.show_symbols = !self.show_symbols;
+                if !self.show_symbols {
+                    self.pending_symbol = None;
+                }
             }
             Cmd::Csv => self.export_csv(),
             Cmd::MarkText(kind) => self.mark_text_selection(kind),

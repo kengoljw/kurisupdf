@@ -228,6 +228,79 @@ impl PinPos {
     ];
 }
 
+/// 标注文字用哪一族字体（界面/图库不动，只影响标注文字）。
+///
+/// Windows 自带的字够用：制图里 `仿宋`/`宋体` 最细，`黑体` 最粗；`细体` 是
+/// 等线 Light / 雅黑 Light，比默认的无衬线细一档。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextFont {
+    /// 默认：自带的无衬线（Noto Sans SC）+ Latin 默认字体
+    #[default]
+    Sans,
+    /// 细体：等线 Light / 雅黑 Light
+    Light,
+    /// 宋体
+    Song,
+    /// 仿宋（工程图纸常用的正文）
+    FangSong,
+    /// 黑体
+    Hei,
+    /// 楷体
+    Kai,
+}
+
+impl TextFont {
+    pub fn as_index(self) -> u8 {
+        match self {
+            TextFont::Sans => 0,
+            TextFont::Light => 1,
+            TextFont::Song => 2,
+            TextFont::FangSong => 3,
+            TextFont::Hei => 4,
+            TextFont::Kai => 5,
+        }
+    }
+    pub fn from_index(i: u8) -> Self {
+        match i {
+            1 => TextFont::Light,
+            2 => TextFont::Song,
+            3 => TextFont::FangSong,
+            4 => TextFont::Hei,
+            5 => TextFont::Kai,
+            _ => TextFont::Sans,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            TextFont::Sans => "默认",
+            TextFont::Light => "细体",
+            TextFont::Song => "宋体",
+            TextFont::FangSong => "仿宋",
+            TextFont::Hei => "黑体",
+            TextFont::Kai => "楷体",
+        }
+    }
+    /// 字体族名（`fonts.rs` 里注册的）；默认字体不用单独注册，走比例字体链
+    pub fn family_key(self) -> Option<&'static str> {
+        match self {
+            TextFont::Sans => None,
+            TextFont::Light => Some("text-light"),
+            TextFont::Song => Some("text-song"),
+            TextFont::FangSong => Some("text-fangsong"),
+            TextFont::Hei => Some("text-hei"),
+            TextFont::Kai => Some("text-kai"),
+        }
+    }
+    pub const ALL: [TextFont; 6] = [
+        TextFont::Sans,
+        TextFont::Light,
+        TextFont::Song,
+        TextFont::FangSong,
+        TextFont::Hei,
+        TextFont::Kai,
+    ];
+}
+
 /// 文字水平对齐。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
@@ -430,6 +503,18 @@ pub struct Style {
     /// 行距倍数（1.0 = 单倍）
     #[serde(default = "default_line_spacing")]
     pub line_spacing: f32,
+    /// 文字标注：要不要画边框（用 `stroke` / `width`）。
+    /// 填充由 `fill` 管，和矩形/多边形一样的两个开关。
+    #[serde(default)]
+    pub text_frame: bool,
+    /// 标注文字用哪族字体（默认/细体/宋体/仿宋/黑体/楷体）。
+    #[serde(default)]
+    pub text_font: TextFont,
+    /// 长度标注按米写（默认按毫米、取整、不带单位）。
+    ///
+    /// 建筑制图里两种写法都用：`12480`（毫米，整数）和 `12.5m`（米，一位小数）。
+    #[serde(default)]
+    pub len_meters: bool,
 }
 
 /// 默认行距倍数：1.2 是排版常识值，比单倍好读，也不会把文字框撑得太高。
@@ -462,6 +547,9 @@ impl Default for Style {
             seq: true,
             text_underline: false,
             line_spacing: default_line_spacing(),
+            text_frame: false,
+            text_font: TextFont::Sans,
+            len_meters: false,
         }
     }
 }
@@ -483,7 +571,7 @@ impl Style {
             None => "none".to_string(),
         };
         format!(
-            "stroke={},{},{}\nfill={fill}\nfill_alpha={}\nwidth={}\nline_style={}\nopacity={}\nblend={}\nfont_size={}\ncloud_scale={}\nscreen_fixed={}\nfill_even_odd={}\nfill_blend={}\nlabel_anchor={}\nlabel_pin={}\ntext_bold={}\ntext_italic={}\ntext_align={}\ndecimals={}\n",
+            "stroke={},{},{}\nfill={fill}\nfill_alpha={}\nwidth={}\nline_style={}\nopacity={}\nblend={}\nfont_size={}\ncloud_scale={}\nscreen_fixed={}\nfill_even_odd={}\nfill_blend={}\nlabel_anchor={}\nlabel_pin={}\ntext_bold={}\ntext_font={}\ntext_italic={}\ntext_align={}\ndecimals={}\ntext_frame={}\nlen_meters={}\n",
             self.stroke[0],
             self.stroke[1],
             self.stroke[2],
@@ -500,9 +588,12 @@ impl Style {
             self.label_anchor.as_index(),
             self.label_pin.as_index(),
             self.text_bold as u8,
+            self.text_font.as_index(),
             self.text_italic as u8,
             self.text_align.as_index(),
             self.decimals,
+            self.text_frame as u8,
+            self.len_meters as u8,
         )
     }
 
@@ -545,6 +636,9 @@ impl Style {
                 "label_anchor" => st.label_anchor = AnchorStyle::from_index(v.parse().unwrap_or(1)),
                 "label_pin" => st.label_pin = PinPos::from_index(v.parse().unwrap_or(0)),
                 "text_bold" => st.text_bold = v != "0",
+                "text_font" => st.text_font = TextFont::from_index(v.parse().unwrap_or(0)),
+                "text_frame" => st.text_frame = v != "0",
+                "len_meters" => st.len_meters = v != "0",
                 "text_italic" => st.text_italic = v != "0",
                 "text_align" => st.text_align = TextAlign::from_index(v.parse().unwrap_or(0)),
                 "decimals" => st.decimals = v.parse().unwrap_or(st.decimals),
@@ -1125,11 +1219,10 @@ impl Shape {
                 b: r(*b),
                 gap: *gap,
             },
-            Shape::Symbol { id, a, b } => Shape::Symbol {
-                id: id.clone(),
-                a: r(*a),
-                b: r(*b),
-            },
+            // 符号**不烘焙**：几何来自图库的归一化路径，必须交给 `SymbolDef::place()`
+            // 绕放置框中心刚性旋转。烘焙 a/b 两个角点会把放置框变成"旋转后的包围盒"，
+            // place() 再按 min/max 归一化，符号就被拉歪/转错（门就是这个问题）。
+            Shape::Symbol { .. } => return None,
             Shape::Image { asset, a, b } => Shape::Image {
                 asset: asset.clone(),
                 a: r(*a),
@@ -1143,6 +1236,13 @@ impl Shape {
                     .collect::<Vec<_>>(),
             },
         })
+    }
+
+    /// 旋转要不要"烘焙进几何"（写回 PDF / 光栅绘制都按这个判断）。
+    ///
+    /// 符号要先绕放置框中心刚性旋转再展开路径，所以不能烘焙。
+    pub fn bakes_rotation(&self) -> bool {
+        !matches!(self, Shape::Symbol { .. })
     }
 
     /// 参与包围盒计算的点（折线/多边形会采样弧线边）。
@@ -1244,8 +1344,9 @@ impl Shape {
     /// 可拖拽的控制点（顶点）。
     pub fn control_points(&self) -> Vec<Pt> {
         match self {
-            Shape::Rect { a, b }
-            | Shape::Ellipse { a, b }
+            // 矩形给四个角：拖哪个角都行（内部仍是 a/b 两个对角点，不变成多边形）
+            Shape::Rect { a, b } => vec![*a, Pt::new(b.x, a.y), *b, Pt::new(a.x, b.y)],
+            Shape::Ellipse { a, b }
             | Shape::Line { a, b, .. }
             | Shape::Arrow { a, b, .. }
             | Shape::Symbol { a, b, .. }
@@ -1276,8 +1377,14 @@ impl Shape {
         if w0 < 1e-3 || h0 < 1e-3 {
             return false;
         }
-        // 对角点固定，另一个点按比例跟随
-        let (fixed, _) = if idx == 0 { (b0, a0) } else { (a0, b0) };
+        // 四个角：拖谁就以它的**对角**为固定点（矩形是 a/b 两个对角，共四个角）
+        let fixed = match idx {
+            0 => b0,
+            1 => Pt::new(a0.x, b0.y),
+            2 => a0,
+            3 => Pt::new(b0.x, a0.y),
+            _ => return false,
+        };
         let dw = (p.x - fixed.x).abs();
         let dh = (p.y - fixed.y).abs();
         // 取变化更明显的那个方向作为主导
@@ -1289,11 +1396,8 @@ impl Shape {
         let sx = if p.x >= fixed.x { 1.0 } else { -1.0 };
         let sy = if p.y >= fixed.y { 1.0 } else { -1.0 };
         let newp = Pt::new(fixed.x + sx * w0 * scale, fixed.y + sy * h0 * scale);
-        if idx == 0 {
-            if let Shape::Rect { a, .. } = self {
-                *a = newp;
-            }
-        } else if let Shape::Rect { b, .. } = self {
+        if let Shape::Rect { a, b } = self {
+            *a = fixed;
             *b = newp;
         }
         true
@@ -1301,8 +1405,30 @@ impl Shape {
 
     pub fn set_control_point(&mut self, idx: usize, p: Pt) -> bool {
         match self {
-            Shape::Rect { a, b }
-            | Shape::Ellipse { a, b }
+            // 矩形的四个角：移动某一个角 = 这个角走到 p，对角不动。
+            // 矩形永远是轴对齐的 a/b 两个对角，所以只需改对应的 x / y。
+            Shape::Rect { a, b } => match idx {
+                0 => {
+                    *a = p;
+                    true
+                }
+                1 => {
+                    b.x = p.x;
+                    a.y = p.y;
+                    true
+                }
+                2 => {
+                    *b = p;
+                    true
+                }
+                3 => {
+                    a.x = p.x;
+                    b.y = p.y;
+                    true
+                }
+                _ => false,
+            },
+            Shape::Ellipse { a, b }
             | Shape::Symbol { a, b, .. }
             | Shape::Image { a, b, .. }
             | Shape::Line { a, b, .. }
@@ -1754,6 +1880,30 @@ pub enum SubSel {
     Edge(usize),
 }
 
+/// 图层顺序的调整方向（数组末尾 = 最上层，画在最上面、也最先被点中）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerMove {
+    /// 上移一层
+    Forward,
+    /// 下移一层
+    Backward,
+    /// 置于顶层
+    Front,
+    /// 置于底层
+    Back,
+}
+
+impl LayerMove {
+    pub fn label(self) -> &'static str {
+        match self {
+            LayerMove::Forward => "上移一层",
+            LayerMove::Backward => "下移一层",
+            LayerMove::Front => "置于顶层",
+            LayerMove::Back => "置于底层",
+        }
+    }
+}
+
 /// 标注集合与当前工具/样式状态。
 /// 标注集合与当前工具状态。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2037,6 +2187,11 @@ impl AnnotStore {
             ]) as u64);
             mix(a.style.line_style as u64);
             mix(a.style.font_size.to_bits() as u64);
+            // 边框/填充开关也算结构变化（否则改了框线颜色也不进撤销、不算待保存）
+            mix(a.style.text_frame as u64);
+            mix(a.style.text_font.as_index() as u64);
+            mix(a.style.len_meters as u64);
+            mix(a.style.fill.map(|f| f[0] as u64).unwrap_or(0) * 31 + a.style.fill_alpha as u64);
             if let Some(t) = a.shape.text() {
                 for b in t.bytes() {
                     mix(b as u64);
@@ -2182,30 +2337,73 @@ impl AnnotStore {
             .collect()
     }
 
-    /// 上移一层（更靠前绘制/命中）。
-    pub fn raise(&mut self, id: u64) -> bool {
-        let Some(i) = self.items.iter().position(|a| a.id == id) else {
-            return false;
-        };
-        if i + 1 >= self.items.len() {
+    /// 能不能再往这个方向挪（已经到顶/到底就 false）。
+    /// 先问一句再改，是为了不白白压一次撤销栈。
+    pub fn can_reorder(&self, ids: &[u64], dir: LayerMove) -> bool {
+        let sel: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        if sel.is_empty() || self.items.is_empty() {
             return false;
         }
-        let a = self.items.remove(i);
-        self.items.insert(i + 1, a);
-        true
+        let picked: Vec<bool> = self.items.iter().map(|a| sel.contains(&a.id)).collect();
+        let n = picked.len();
+        match dir {
+            // 后面还有不选中的 → 还能往上
+            LayerMove::Forward => {
+                (0..n.saturating_sub(1)).any(|i| picked[i] && !picked[i + 1])
+            }
+            // 前面还有不选中的 → 还能往下
+            LayerMove::Backward => (1..n).any(|i| picked[i] && !picked[i - 1]),
+            // 有选中项上面还压着别人 → 还能提到最上面（已经在最上层就是 false）
+            LayerMove::Front => (0..n).any(|i| picked[i] && picked[i + 1..].iter().any(|p| !*p)),
+            // 有选中项下面还垫着别人 → 还能压到最下面
+            LayerMove::Back => (0..n).any(|i| !picked[i] && picked[i + 1..].iter().any(|p| *p)),
+        }
     }
 
-    /// 下移一层。
-    pub fn lower(&mut self, id: u64) -> bool {
-        let Some(i) = self.items.iter().position(|a| a.id == id) else {
-            return false;
-        };
-        if i == 0 {
+    /// 调整图层顺序（数组末尾 = 最上层）。多选时保持它们之间的相对顺序。
+    /// 返回是否真的变了（没变就不要记撤销）。
+    pub fn reorder(&mut self, ids: &[u64], dir: LayerMove) -> bool {
+        let sel: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        if sel.is_empty() || self.items.is_empty() {
             return false;
         }
-        let a = self.items.remove(i);
-        self.items.insert(i - 1, a);
-        true
+        let before: Vec<u64> = self.items.iter().map(|a| a.id).collect();
+        match dir {
+            LayerMove::Front => {
+                let (keep, moved): (Vec<Annotation>, Vec<Annotation>) = self
+                    .items
+                    .drain(..)
+                    .partition(|a| !sel.contains(&a.id));
+                let mut out = keep;
+                out.extend(moved);
+                self.items = out;
+            }
+            LayerMove::Back => {
+                let (keep, moved): (Vec<Annotation>, Vec<Annotation>) = self
+                    .items
+                    .drain(..)
+                    .partition(|a| !sel.contains(&a.id));
+                let mut out = moved;
+                out.extend(keep);
+                self.items = out;
+            }
+            LayerMove::Forward => {
+                // 从后往前：每一块选中的标注整体往上挪一格，不会在整叠里自相残杀
+                for i in (0..self.items.len().saturating_sub(1)).rev() {
+                    if sel.contains(&self.items[i].id) && !sel.contains(&self.items[i + 1].id) {
+                        self.items.swap(i, i + 1);
+                    }
+                }
+            }
+            LayerMove::Backward => {
+                for i in 1..self.items.len() {
+                    if sel.contains(&self.items[i].id) && !sel.contains(&self.items[i - 1].id) {
+                        self.items.swap(i, i - 1);
+                    }
+                }
+            }
+        }
+        self.items.iter().map(|a| a.id).collect::<Vec<u64>>() != before
     }
 
     pub fn get(&self, id: u64) -> Option<&Annotation> {
@@ -2268,6 +2466,20 @@ impl AnnotStore {
             }
         }
         None
+    }
+
+    /// 命中**所有**叠在同一位置的标注：最上层在前。
+    ///
+    /// 大框盖住小框时，`hit_test` 只会给出最上面那个，小框就永远点不到；
+    /// 这里把整叠都列出来，交给「候选列表 / Alt+点击 轮换」去选。
+    pub fn hit_test_all(&self, page: usize, pt: Pt, tolerance: f32) -> Vec<u64> {
+        self.items
+            .iter()
+            .rev()
+            .filter(|a| a.page == page && a.visible && !a.locked)
+            .filter(|a| shape_hit(&a.shape, a.style.font_size, a.unrot_pt(pt), tolerance))
+            .map(|a| a.id)
+            .collect()
     }
 
     /// 旋转手柄在形状坐标里的位置：包围盒上边中点再往上一点（PDF 单位）。
@@ -3044,22 +3256,27 @@ mod symbol_tests {
         assert!(store.hit_test(0, Pt::new(400.0, 400.0), 2.0).is_none(), "框外不该命中");
     }
 
+    /// 符号**不烘焙**旋转：`rotated()` 要返回 None，交给 `SymbolDef::place()`
+    /// 绕放置框中心刚性旋转。烘焙 a/b 会把放置框变成"旋转后的包围盒"，
+    /// place() 再按 min/max 归一化 → 门被拉歪、转错方向。
     #[test]
-    fn symbol_rotates_with_the_box() {
+    fn symbol_rotation_is_not_baked() {
         let s = Shape::Symbol {
             id: "x".into(),
             a: Pt::new(0.0, 0.0),
             b: Pt::new(10.0, 10.0),
         };
-        let r = s.rotated(Pt::new(5.0, 5.0), 90.0f32.to_radians()).unwrap();
-        match r {
-            Shape::Symbol { a, b, .. } => {
-                // 绕中心转 90°：角点互换
-                assert!((a.x - 10.0).abs() < 0.01 && (a.y - 0.0).abs() < 0.01, "a={a:?}");
-                assert!((b.x - 0.0).abs() < 0.01 && (b.y - 10.0).abs() < 0.01, "b={b:?}");
-            }
-            other => panic!("旋转后不是符号：{other:?}"),
+        assert!(!s.bakes_rotation(), "符号不应烘焙旋转");
+        assert!(
+            s.rotated(Pt::new(5.0, 5.0), 90.0f32.to_radians()).is_none(),
+            "符号的 rotated() 必须返回 None"
+        );
+        // 其它形状照旧烘焙
+        assert!(Shape::Rect {
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(10.0, 10.0)
         }
+        .bakes_rotation());
     }
 }
 
@@ -3135,8 +3352,8 @@ mod scale_tests {
             a: Pt::new(0.0, 0.0),
             b: Pt::new(100.0, 50.0),
         };
-        // 拖右上角到 (200, 30)：宽为主 → 缩放 2 倍，高也跟着 2 倍
-        assert!(s.scale_control_point(1, Pt::new(200.0, 30.0)));
+        // 拖右上角（b 角，索引 2）到 (200, 30)：宽为主 → 缩放 2 倍，高也跟着 2 倍
+        assert!(s.scale_control_point(2, Pt::new(200.0, 30.0)));
         let (a, b) = match &s {
             Shape::Rect { a, b } => (*a, *b),
             _ => unreachable!(),
@@ -3146,6 +3363,39 @@ mod scale_tests {
         assert!((b.y - 100.0).abs() < 0.01, "高按比例到 100，实际 {}", b.y);
         // 宽高比保持 2:1
         assert!(((b.x - a.x) / (b.y - a.y) - 2.0).abs() < 0.01);
+    }
+
+    /// 矩形有四个角手柄：拖任意一个角都是"这个角走到鼠标，对角不动"。
+    #[test]
+    fn rect_has_four_corner_handles() {
+        let mut s = Shape::Rect {
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(100.0, 50.0),
+        };
+        let cps = s.control_points();
+        assert_eq!(cps.len(), 4, "矩形应该有四个角: {cps:?}");
+        assert_eq!(cps[0], Pt::new(0.0, 0.0));
+        assert_eq!(cps[1], Pt::new(100.0, 0.0));
+        assert_eq!(cps[2], Pt::new(100.0, 50.0));
+        assert_eq!(cps[3], Pt::new(0.0, 50.0));
+
+        // 拖 (100, 0) 这个角到 (120, -10)：x 归右边界、y 归下边界，对角 (0,50) 不动
+        assert!(s.set_control_point(1, Pt::new(120.0, -10.0)));
+        assert_eq!(
+            s.bounds(),
+            (Pt::new(0.0, -10.0), Pt::new(120.0, 50.0)),
+            "另一个角 (0,50) 应保持不动"
+        );
+        // 拖 (0, 50) 这个角到 (-20, 80)
+        assert!(s.set_control_point(3, Pt::new(-20.0, 80.0)));
+        assert_eq!(s.bounds(), (Pt::new(-20.0, -10.0), Pt::new(120.0, 80.0)));
+        // 其它形状还是两点
+        let line = Shape::Line {
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(1.0, 1.0),
+            bulge: 0.0,
+        };
+        assert_eq!(line.control_points().len(), 2);
     }
 
     #[test]
@@ -3236,11 +3486,11 @@ mod rotation_tests {
         let id = store.add(0, rect(), Style::default());
         store.selected = Some(id);
         store.get_mut(id).unwrap().rot = std::f32::consts::FRAC_PI_2;
-        // 顶点 b=(100,40) 绕中心 (50,20) 顺时针 90° → (30,70)
+        // 顶点 b=(100,40)（四角里的第 3 个，索引 2）绕中心 (50,20) 顺时针 90° → (30,70)
         let turned = rotate_pt(Pt::new(100.0, 40.0), Pt::new(50.0, 20.0), std::f32::consts::FRAC_PI_2);
         let (hid, idx) = store.hit_control_point(0, turned, 3.0).unwrap();
         assert_eq!(hid, id);
-        assert_eq!(idx, 1);
+        assert_eq!(idx, 2);
     }
 
     #[test]
@@ -3395,6 +3645,89 @@ mod tests {
         );
         assert_eq!(store.hit_test(0, Pt::new(30.0, 30.0), 0.0), Some(id2));
         assert_eq!(store.hit_test(0, Pt::new(5.0, 5.0), 0.0), Some(id1));
+    }
+
+    #[test]
+    fn hit_test_all_lists_the_whole_stack() {
+        let mut store = AnnotStore::new();
+        let st = Style::default();
+        let id1 = store.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(0.0, 0.0),
+                b: Pt::new(100.0, 100.0),
+            },
+            st.clone(),
+        );
+        let id2 = store.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(20.0, 20.0),
+                b: Pt::new(60.0, 60.0),
+            },
+            st,
+        );
+        // 叠在一起的位置：整叠都给出来，最上层在前（小框盖在大框里面也选得到）
+        assert_eq!(store.hit_test_all(0, Pt::new(30.0, 30.0), 0.0), vec![id2, id1]);
+        assert_eq!(store.hit_test_all(0, Pt::new(5.0, 5.0), 0.0), vec![id1]);
+        assert!(store.hit_test_all(0, Pt::new(500.0, 500.0), 0.0).is_empty());
+    }
+
+    #[test]
+    fn reorder_moves_layers() {
+        let mut store = AnnotStore::new();
+        let st = Style::default();
+        let mk = |store: &mut AnnotStore, x: f32| {
+            store.add(
+                0,
+                Shape::Rect {
+                    a: Pt::new(x, x),
+                    b: Pt::new(x + 10.0, x + 10.0),
+                },
+                st.clone(),
+            )
+        };
+        let a = mk(&mut store, 0.0);
+        let b = mk(&mut store, 1.0);
+        let c = mk(&mut store, 2.0);
+        // 栈底 → 栈顶：a b c
+        assert_eq!(
+            store.items.iter().map(|x| x.id).collect::<Vec<_>>(),
+            vec![a, b, c]
+        );
+
+        assert!(store.reorder(&[a], LayerMove::Front));
+        assert_eq!(
+            store.items.iter().map(|x| x.id).collect::<Vec<_>>(),
+            vec![b, c, a]
+        );
+        assert!(!store.can_reorder(&[a], LayerMove::Front), "已经在顶层");
+        assert!(!store.reorder(&[a], LayerMove::Front), "没变化就不算改动");
+
+        assert!(store.reorder(&[b], LayerMove::Forward));
+        assert_eq!(
+            store.items.iter().map(|x| x.id).collect::<Vec<_>>(),
+            vec![c, b, a]
+        );
+        assert!(store.reorder(&[b], LayerMove::Backward));
+        assert_eq!(
+            store.items.iter().map(|x| x.id).collect::<Vec<_>>(),
+            vec![b, c, a]
+        );
+
+        assert!(store.reorder(&[a], LayerMove::Back));
+        assert_eq!(
+            store.items.iter().map(|x| x.id).collect::<Vec<_>>(),
+            vec![a, b, c]
+        );
+        assert!(!store.can_reorder(&[a], LayerMove::Back), "已经在底层");
+
+        // 多选：一起挪，内部顺序不变
+        assert!(store.reorder(&[a, b], LayerMove::Front));
+        assert_eq!(
+            store.items.iter().map(|x| x.id).collect::<Vec<_>>(),
+            vec![c, a, b]
+        );
     }
 
     #[test]
@@ -3801,6 +4134,8 @@ mod tests {
         st.text_bold = true;
         st.text_italic = true;
         st.text_align = TextAlign::Right;
+        st.text_frame = true;
+        st.text_font = TextFont::Hei;
 
         let text = st.to_conf();
         let back = Style::from_conf(&text);
@@ -3819,6 +4154,8 @@ mod tests {
         assert_eq!(back.label_anchor, st.label_anchor);
         assert_eq!(back.label_pin, st.label_pin);
         assert_eq!(back.text_bold, st.text_bold);
+        assert_eq!(back.text_font, st.text_font);
+        assert_eq!(back.text_frame, st.text_frame);
         assert_eq!(back.text_italic, st.text_italic);
         assert_eq!(back.text_align, st.text_align);
 

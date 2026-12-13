@@ -25,7 +25,7 @@ AnnotStore { items, tool, style, default_style, selected, sub, draft, next_id, m
 
 | 变体 | 语义 | 控制点 |
 |---|---|---|
-| `Rect { a, b }` | 轴对齐矩形 | a, b |
+| `Rect { a, b }` | 轴对齐矩形 | **四个角**（a、(b.x,a.y)、b、(a.x,b.y)；几何仍是 a/b 两个对角） |
 | `Ellipse { a, b }` | 椭圆（a,b 为包围盒角点） | a, b |
 | `Line { a, b, bulge }` | 线段，`bulge` 为弧高（0=直线） | a, b + 弧手柄 |
 | `Arrow { a, b, bulge }` | 箭头 | 同上 |
@@ -89,6 +89,9 @@ AnnotStore { items, tool, style, default_style, selected, sub, draft, next_id, m
 | `opacity` | 整体不透明度（填充会与 `fill_alpha` 相乘） |
 | `blend` | ⚠️ 叠加模式（正常/滤色/叠加/正片叠底）目前只对描边做近似调色，**不是真混合** |
 | `font_size` / `text_bold` / `text_italic` / `text_align` | 文字 |
+| `text_font` | 标注文字用哪族字体：默认 / 细体 / 宋体 / 仿宋 / 黑体 / 楷体（`TextFont`） |
+| `len_meters` | 长度标注写法：`false`=毫米取整不带单位，`true`=米一位小数 + `m` |
+| `text_frame` | 文字标注画边框（用 `stroke` + `width`；填充用 `fill`） |
 | `label_anchor` / `label_pin` | 标签引线端点样式、引脚位置 |
 | `cloud_scale` | 云线（线型）的波浪大小 |
 | `screen_fixed` | 线宽/字号固定为屏幕像素（不随缩放） |
@@ -118,6 +121,31 @@ AnnotStore { items, tool, style, default_style, selected, sub, draft, next_id, m
 | 其它（矩形/椭圆） | 包围盒 |
 
 容差 = `6px / scale`。
+
+`hit_test` 只给最上面那个；**`hit_test_all`** 把同一位置命中的整叠都列出来（最上层在前），
+供「叠放处 Alt+点击轮换」和「候选列表」使用——否则大框盖住小框时小的永远选不到。
+
+## 图层顺序
+
+`AnnotStore.items` 的顺序就是绘制顺序（数组末尾 = 最上层，画在最上面、命中优先）。
+
+- `reorder(&[id], LayerMove)`：`Forward` / `Backward` / `Front` / `Back`；
+  多选时保持它们之间的相对顺序（`Forward` 从后往前扫，不会在整叠里自相残杀）
+- `can_reorder(&[id], dir)`：先问一句能不能动，不能就别压撤销栈
+- 顺序就是项目文件里的顺序，也会跟着写回 PDF（注解先后决定批注的叠放）
+
+## 标签引线
+
+`Shape::Label { pos, anchor, text }`：`pos` 是文字框左上角，`anchor` 是引线指向的图上位置，
+两个都是可拖的手柄——标签的所有摆位都靠这两个手柄，属性条里没有引线选项。
+
+绘制（`label_leader`，屏幕坐标）：
+
+1. 按落点在框的哪一侧（左右优先看 |dx| 与 |dy| 谁大）选一条边，引脚**固定在那条边的中点**
+2. 从引脚沿**该边的外法向**走一段"肩"（长度 ≈ 1.2 倍字号，夹在 10~30px）
+3. 从肘点斜着指到落点
+
+所以**和文字框接触的那一段永远平行于坐标轴**，引线不会斜着插进字里。
 
 ## 手柄语义（折线/多边形编辑）
 

@@ -80,29 +80,41 @@ fn load_file(fonts: &mut egui::FontDefinitions, path: &Path, name: &str) -> bool
     true
 }
 
-/// 面积标注用的粗黑字体族名。
+/// 面积标注用的粗黑体族名。
 pub const HEAVY_FAMILY: &str = "heavy";
+/// 标注文字可选字体族的族名（`Style::text_font`，见 `annotations::TextFont`）。
+pub const LIGHT_FAMILY: &str = "text-light";
+pub const SONG_FAMILY: &str = "text-song";
+pub const FANGSONG_FAMILY: &str = "text-fangsong";
+pub const HEI_FAMILY: &str = "text-hei";
+pub const KAI_FAMILY: &str = "text-kai";
 
 /// 尝试加载 Arial Black，注册成单独的字体族 `heavy`（面积标注默认用它）。
 fn setup_heavy_family(fonts: &mut egui::FontDefinitions) {
+    let want_black = std::env::var("KURISU_HEAVY")
+        .map(|v| v.eq_ignore_ascii_case("black"))
+        .unwrap_or(false);
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("fonts").join("ariblk.ttf"));
             candidates.push(dir.join("fonts").join("arialbd.ttf"));
+            candidates.push(dir.join("fonts").join("ariblk.ttf"));
         }
     }
     candidates.push(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("fonts")
-            .join("ariblk.ttf"),
+            .join("arialbd.ttf"),
     );
     if let Ok(windir) = std::env::var("WINDIR") {
         let dir = PathBuf::from(windir).join("Fonts");
-        candidates.push(dir.join("ariblk.ttf"));
-        candidates.push(dir.join("ariblk.ttc"));
-        // 没有 Arial Black 就退到 Arial 粗体
+        if want_black {
+            candidates.push(dir.join("ariblk.ttf"));
+            candidates.push(dir.join("ariblk.ttc"));
+        }
         candidates.push(dir.join("arialbd.ttf"));
+        // 兜底：真的没有 Arial Bold 时再用 Black
+        candidates.push(dir.join("ariblk.ttf"));
     }
 
     let family = egui::FontFamily::Name(std::sync::Arc::from(HEAVY_FAMILY));
@@ -133,6 +145,83 @@ fn setup_heavy_family(fonts: &mut egui::FontDefinitions) {
     fonts.families.insert(family, list);
 }
 
+/// 注册一族"标注文字专用"字体：`candidates` 里第一个能读到的当主字体，
+/// 其余字形（缺字、图标）接着走默认比例字体那条链。
+fn register_text_family(
+    fonts: &mut egui::FontDefinitions,
+    family_name: &'static str,
+    candidates: &[PathBuf],
+) {
+    let family = egui::FontFamily::Name(std::sync::Arc::from(family_name));
+    for path in candidates {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let key = family_name.to_string();
+        fonts.font_data.insert(
+            key.clone(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        let mut list = vec![key];
+        if let Some(rest) = fonts.families.get(&egui::FontFamily::Proportional) {
+            list.extend(rest.clone());
+        }
+        fonts.families.insert(family, list);
+        return;
+    }
+    // 一个都没找到：这族就等于默认字体（族名仍然可用，只是看不出差别）
+    let list = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    fonts.families.insert(family, list);
+}
+
+/// 标注文字可选的几族字体（细体/宋体/仿宋/黑体/楷体）。
+///
+/// 只给**标注文字**用（`Style::text_font`），界面本身不动——界面字变细会难认。
+/// 绿色版可以往 exe 旁的 `fonts/` 里放同名开源字体，会优先用。
+fn setup_text_families(fonts: &mut egui::FontDefinitions) {
+    let mut win_fonts: Option<PathBuf> = None;
+    if let Ok(windir) = std::env::var("WINDIR") {
+        win_fonts = Some(PathBuf::from(windir).join("Fonts"));
+    }
+    let exe_fonts = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("fonts")));
+    let dev_fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts");
+    let dirs: Vec<&Path> = [exe_fonts.as_deref(), Some(dev_fonts.as_path()), win_fonts.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let pick = |names: &[&str]| -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        for name in names {
+            for dir in &dirs {
+                v.push(dir.join(name));
+            }
+        }
+        v
+    };
+    // 细体：自带的 Light 优先，然后等线 Light / 雅黑 Light
+    register_text_family(
+        fonts,
+        LIGHT_FAMILY,
+        &pick(&[
+            "NotoSansSC-Light.otf",
+            "SourceHanSansSC-Light.otf",
+            "Dengl.ttf",
+            "msyhl.ttc",
+            "Deng.ttf",
+        ]),
+    );
+    register_text_family(fonts, SONG_FAMILY, &pick(&["simsun.ttc", "SimSun.ttf"]));
+    register_text_family(fonts, FANGSONG_FAMILY, &pick(&["simfang.ttf", "FangSong.ttf"]));
+    register_text_family(fonts, HEI_FAMILY, &pick(&["simhei.ttf", "SimHei.ttf"]));
+    register_text_family(fonts, KAI_FAMILY, &pick(&["simkai.ttf", "KaiTi.ttf"]));
+}
+
 /// 给 egui 上下文加载中文字体 fallback。英文仍用 egui 默认字体。
 pub fn setup_chinese_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -157,6 +246,7 @@ pub fn setup_chinese_fonts(ctx: &egui::Context) {
     }
 
     setup_heavy_family(&mut fonts);
+    setup_text_families(&mut fonts);
 
     let _ = loaded;
     ctx.set_fonts(fonts);

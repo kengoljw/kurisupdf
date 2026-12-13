@@ -440,6 +440,8 @@ fn render_loop(
 enum RegionCmd {
     SetSrc(RegionSrc),
     Batch(Vec<RenderReq>),
+    /// 关掉这条线程手里的文档句柄（放大镜线程空闲时用，省一份文件缓存）
+    ReleaseSource,
 }
 
 pub struct RegionRenderer {
@@ -478,6 +480,11 @@ impl RegionRenderer {
         }
     }
 
+    /// 放掉线程里的文档句柄（下次请求时重新打开）。
+    pub fn release_source(&self) {
+        let _ = self.cmd_tx.send(RegionCmd::ReleaseSource);
+    }
+
     /// 还有区域渲染在途。
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed) > 0
@@ -505,9 +512,11 @@ fn region_loop(rx: mpsc::Receiver<RegionCmd>, tx: mpsc::Sender<RenderResult>) {
     while let Ok(first) = rx.recv() {
         let mut new_src: Option<RegionSrc> = None;
         let mut batch: Option<Vec<RenderReq>> = None;
+        let mut release = false;
         match first {
             RegionCmd::SetSrc(s) => new_src = Some(s),
             RegionCmd::Batch(r) => batch = Some(r),
+            RegionCmd::ReleaseSource => release = true,
         }
         // 只保留最新一批：连续缩放时中间的都不必渲；被顶掉的回传"取消"
         while let Ok(cmd) = rx.try_recv() {
@@ -518,7 +527,12 @@ fn region_loop(rx: mpsc::Receiver<RegionCmd>, tx: mpsc::Sender<RenderResult>) {
                         cancel_reqs(&tx, prev);
                     }
                 }
+                RegionCmd::ReleaseSource => release = true,
             }
+        }
+        if release {
+            ffi = None;
+            failed = false;
         }
 
         if let Some(s) = new_src {

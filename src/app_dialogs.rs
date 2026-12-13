@@ -3,15 +3,158 @@
 //! 从 `main.rs` 搬出来的第五阶段。它们都是"弹一个窗口、读状态、改一个状态"。
 
 use crate::{
-    mode_shortcut, num_cursor, trim_num, PageDialogMode, PwdMode, ScaleMode, KEYMAP,
-    STANDARD_SCALES,
+    mode_shortcut, num_cursor, shape_kind_label, trim_num, PageDialogMode, PwdMode, ScaleMode,
+    KEYMAP, STANDARD_SCALES,
 };
 use eframe::egui;
-use kurisupdf::annotations::{fmt_value, units_to_mm, MeasureUnit, Tool};
+use kurisupdf::annotations::{fmt_value, units_to_mm, MeasureUnit, SubSel, Tool};
 
 use crate::PdfApp;
 
 impl PdfApp {
+    /// 叠在一起的标注候选列表：单击叠放处就弹出来，被大框盖住的小框也点得到。
+    ///
+    /// 从上到下列出（第一条 = 压在最上面的那个）；弹出时属性条先收起，
+    /// 否则两个浮层挨在一起会互相挡。点画布 / `Esc` / 指针走开就收。
+    pub(crate) fn pick_window(&mut self, ctx: &egui::Context) {
+        let Some(mut pick) = self.pick_list.take() else {
+            self.pick_hover = None;
+            return;
+        };
+        // 位置脏了（视口还没算出来之类）就别弹，弹到无穷远处等于没弹
+        if !pick.at.is_finite() {
+            return;
+        }
+        // 文档换了 / 标注被删掉：候选全没了就收起
+        pick.ids.retain(|id| self.annot.get(*id).is_some());
+        if pick.ids.len() < 2 {
+            return;
+        }
+
+        let width = 240.0;
+        let rows = pick.ids.len().min(9);
+        let height = 56.0 + rows as f32 * 22.0;
+        let screen = ctx.content_rect();
+        // 默认落在指针右下方；贴边就翻到另一侧，绝不超出窗口
+        let mut pos = pick.at + egui::vec2(15.0, 12.0);
+        if pos.x + width > screen.right() - 6.0 {
+            pos.x = pick.at.x - width - 15.0;
+        }
+        if pos.y + height > screen.bottom() - 6.0 {
+            pos.y = (pick.at.y - height - 12.0).max(screen.top() + 6.0);
+        }
+        pos.x = pos.x.max(screen.left() + 6.0);
+        pos.y = pos.y.max(screen.top() + 6.0);
+
+        let selected = self.annot.selected;
+        let total = pick.ids.len();
+        let mut chosen: Option<u64> = None;
+        // 指针停在哪一行：画布上对应的那个要亮起来，才分得清两行「矩形」
+        let mut hovered: Option<u64> = None;
+        let style = ctx.global_style();
+        // 底色不透明一点：它要压在图纸/属性条上，透太多就看不清字
+        let base = ctx
+            .style_of(egui::Theme::from_dark_mode(self.theme_dark))
+            .visuals
+            .window_fill;
+        let fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 240);
+        let frame = egui::Frame::window(&style).fill(fill).shadow(egui::epaint::Shadow {
+            offset: [0, 2],
+            blur: 10,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(60),
+        });
+
+        let win = egui::Window::new("annot_pick_list")
+            .id(egui::Id::unique("annot_pick_list"))
+            .frame(frame)
+            .title_bar(false)
+            .movable(false)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(
+                    egui::RichText::new(format!("这里叠了 {total} 个"))
+                        .small()
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new("从上到下列出 · 点一个选中 · Alt+点击轮换")
+                        .small()
+                        .weak(),
+                );
+                ui.separator();
+                for (i, id) in pick.ids.iter().take(rows).enumerate() {
+                    let Some(a) = self.annot.get(*id) else { continue };
+                    let kind = shape_kind_label(&a.shape);
+                    let (r, g, b) = (a.style.stroke[0], a.style.stroke[1], a.style.stroke[2]);
+                    // 文字类标注带上内容前几个字，两行「矩形」才分得清
+                    let extra = a
+                        .shape
+                        .text()
+                        .map(|t| {
+                            let t: String = t.chars().take(8).collect();
+                            format!("「{t}」")
+                        })
+                        .unwrap_or_default();
+                    let label = format!("{}. {}{extra}", i + 1, kind);
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
+                        let resp = ui.selectable_label(selected == Some(*id), label);
+                        if resp.hovered() {
+                            hovered = Some(*id);
+                        }
+                        if resp.clicked() {
+                            chosen = Some(*id);
+                        }
+                    });
+                }
+                if total > rows {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "还有 {} 个，可在「标注列表」里找",
+                            total - rows
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
+            });
+
+        self.pick_hover = hovered;
+        if let Some(id) = chosen {
+            self.annot.select_only(id);
+            self.annot.sub = SubSel::None;
+            let (kind, style, from_pdf) = match self.annot.get(id) {
+                Some(a) => (shape_kind_label(&a.shape), a.style.clone(), a.from_pdf),
+                None => ("", self.annot.style.clone(), true),
+            };
+            if !from_pdf {
+                self.annot.style = style;
+            }
+            self.status = format!("已选中：{kind}");
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        // 指针既不在列表上、也早离开了原地：收起来（不然它会一直挂着挡视线）
+        let rect = win.map(|w| w.response.rect).unwrap_or(egui::Rect::NOTHING);
+        let keep = match ctx.input(|i| i.pointer.hover_pos()) {
+            Some(p) => rect.expand(10.0).contains(p) || p.distance(pick.at) < 40.0,
+            None => true,
+        };
+        if keep {
+            self.pick_list = Some(pick);
+        }
+    }
+
     pub(crate) fn pdfium_help_window(&mut self, ctx: &egui::Context) {
         if self.pdfium.is_some() || self.pdfium_help_dismissed {
             return;
@@ -168,7 +311,8 @@ impl PdfApp {
                             ("Ctrl+D", "原地复制选中标注"),
                             ("Ctrl+A", "全选我的标注"),
                             ("Ctrl+C / Ctrl+V", "复制 / 粘贴标注（有文字选中时优先复制文字）"),
-                            ("Ctrl+] / Ctrl+[", "上移 / 下移一层"),
+                            ("Ctrl+] / Ctrl+[", "上移 / 下移一层（加 Shift 顶到最上/最下）"),
+                            ("Alt+点击", "在叠放的标注里轮换选中（大框盖住小框时）"),
                             ("Ctrl+W", "关闭当前标签页"),
                             ("Ctrl+Tab", "切换标签页（Shift 反向）"),
                             ("Ctrl+Shift+S", "另存为（含标注）"),

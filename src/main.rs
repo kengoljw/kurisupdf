@@ -26,8 +26,8 @@ mod sidebar;
 mod textsel;
 
 use kurisupdf::annotations::{fmt_value, pt2_to_units, pt_to_units,
-    self, AnchorStyle, AnnotStore, BlendMode, LineStyle, PinPos, Pt, Shape, Style, SubSel, TextAlign,
-    Tool,
+    self, AnchorStyle, AnnotStore, BlendMode, LayerMove, LineStyle, PinPos, Pt, Shape, Style, SubSel,
+    TextAlign, TextFont, Tool,
 };
 use kurisupdf::{layout, mem, pdfguard, pdfffi::Region, render};
 
@@ -42,6 +42,8 @@ pub(crate) const PAGE_GAP: f32 = 12.0;
 
 /// 演示种子只种一次（`KURISU_CALIB_DEMO`）。
 static CALIB_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 叠放候选列表演示（`KURISU_PICK_DEMO`）也只种一次。
+static PICK_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 截图是否已落盘（存完下一帧就退出）。
 static SNAP_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 缩放演示也只种一次（`KURISU_ZOOM`）。
@@ -62,12 +64,12 @@ static ANNOT_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// 组成：3 行样式（描边/线型/线宽 · α/字号/更多 · 旋转）+ 底部图标行 = 142；
 /// 具体形状再按行加（文字/标签 +26、节点编辑 +30）。
 fn props_panel_height(has_text_row: bool, is_poly: bool, more: bool, extra_line: bool) -> f32 {
-    let mut h = if more { 172.0 } else { 142.0 };
+    let mut h = if more { 198.0 } else { 168.0 };
     if has_text_row {
         h += 26.0;
         if more {
-            // 「更多」里还多一行行距
-            h += 22.0;
+            // 「更多」里还多两行：细体/边框、行距
+            h += 44.0;
         }
     }
     if extra_line {
@@ -97,10 +99,11 @@ fn loupe_uv(center: Pt, ext: f32, w_pt: f32, h_pt: f32) -> egui::Rect {
 
 /// 放大镜里十字相对中心的像素偏移（吸附点 − 光标，放大后）。
 fn loupe_cross_offset(raw: Pt, target: Pt, scale: f32, zoom: f32) -> egui::Vec2 {
+    let s = scale * zoom * 0.5;
     egui::vec2(
-        (target.x - raw.x) * scale * zoom,
+        (target.x - raw.x) * s,
         // PDF 的 y 向上，屏幕向下
-        -(target.y - raw.y) * scale * zoom,
+        -(target.y - raw.y) * s,
     )
 }
 
@@ -1077,8 +1080,10 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("粘贴标注", "Ctrl+V"),
             ("全选标注", "Ctrl+A"),
             ("原地复制一份", "Ctrl+D"),
+            ("置于顶层", "Ctrl+Shift+]"),
             ("上移一层", "Ctrl+]"),
             ("下移一层", "Ctrl+["),
+            ("置于底层", "Ctrl+Shift+["),
             ("删除选中标注", "Delete"),
             ("清空我的标注", "—"),
             ("选择全部 PDF 文字", "Ctrl+A（选字模式）"),
@@ -1118,6 +1123,8 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("校准比例", "—"),
             ("吸附开关", "—"),
             ("临时关闭吸附 / 正交", "Alt（拖动时）"),
+            ("叠放处轮换选中（大框盖小框）", "Alt+点击"),
+            ("叠放处候选列表 / 图层顺序", "—"),
             ("等比例缩放（拖角点）", "Shift（拖动时）"),
             ("旋转吸附 15°", "Shift（拖旋转手柄时）"),
             ("文字编辑确认", "Ctrl+Enter / 点画布"),
@@ -1190,6 +1197,10 @@ pub mod dimstd {
     pub const TICK_MM: f32 = 2.5;
     /// 数字与尺寸线的间距
     pub const TEXT_GAP_MM: f32 = 1.0;
+    /// 尺寸线与被注图形的距离（折线/多边形的分段尺寸用）
+    ///
+    /// 太近会和图形轮廓并成"双线"，看不出是尺寸线；建筑图里相邻尺寸线一般隔 7~10mm。
+    pub const DIM_LINE_GAP_MM: f32 = 8.0;
 }
 
 /// 预渲染的图标尺寸（每个都单独超采样生成，见 assets/make_app_icon.py）。
@@ -1362,6 +1373,8 @@ pub(crate) enum Cmd {
     Clear,
     Snap,
     List,
+    /// 建筑图库面板（门窗等符号）
+    Symbols,
     Csv,
     Theme,
     Settings,
@@ -1546,7 +1559,7 @@ pub(crate) struct PwdDialog {
 }
 
 
-pub(crate) use doc_state::{DocState, PageTex, RegionTex, Tab, WorkingDoc};
+pub(crate) use doc_state::{DocState, LoupeTex, PageTex, RegionTex, Tab, WorkingDoc};
 
 struct PdfApp {
     pdfium: Option<&'static Pdfium>,
@@ -1592,6 +1605,16 @@ struct PdfApp {
     region_cache_hit: Option<(usize, Region)>,
     /// 已发起但未完成的区域渲染请求：page -> (区域, 宽度)
     region_requested: HashMap<usize, (Region, i32)>,
+    /// 放大镜专用的高分辨率小块（自己一条线程、自己一份文档句柄）
+    loupe_renderer: render::RegionRenderer,
+    /// 放大镜的小块纹理（只留最近一块）
+    loupe_tex: Option<LoupeTex>,
+    /// 已发出、还没回来的放大镜请求
+    loupe_requested: Option<(usize, Region, i32)>,
+    /// 本帧 `paint_loupe` 想要的放大镜区域（绘制是 `&self`，只能先记账）
+    loupe_want: std::cell::Cell<Option<(usize, Region, i32)>>,
+    /// 放大镜已经多久没出现了（多久没出现就把它那条线程的文档句柄放掉）
+    loupe_idle_since: Option<std::time::Instant>,
     /// 当前页缺 CPU 像素（吸附/吸管要用）：需要补渲一次
     color_refill: Option<usize>,
     /// 区域渲染不可用（打不开第二份文档 / 一直没结果）：退回整页渲染
@@ -1754,6 +1777,12 @@ struct PdfApp {
     /// 本帧指针位置/按下状态（用于在帧末统一设置光标）
     pointer_pos: Option<egui::Pos2>,
     pointer_down: bool,
+    /// 叠在一起的候选列表（单击后弹出，选完关掉）
+    pick_list: Option<PickList>,
+    /// 这次按下命中的整叠标注（没拖动才转成 `pick_list`）
+    pick_press: Option<PickList>,
+    /// 候选列表里正被指着的那个：画布上要亮出来（否则列表里两个「矩形」分不清谁是谁）
+    pick_hover: Option<u64>,
     /// 手型工具的自定义光标
     cursors: HandCursors,
     /// 状态提示的显示时间（用于淡出）
@@ -1772,6 +1801,18 @@ struct PdfApp {
 /// 鼠标拖拽的临时状态。
 pub(crate) struct DragState {
     kind: DragKind,
+}
+
+/// 「这里叠了好几个标注」时的候选列表。
+///
+/// `at` 是弹层锚点（按下时的屏幕位置），`ids` 是候选标注 id，**最上层在前**。
+/// 按下时先存一份（`pick_press`），松开时没拖动才真的弹出来；
+/// 所以拖动一个大框不会一路上被列表挡着。
+pub(crate) struct PickList {
+    pub(crate) at: egui::Pos2,
+    pub(crate) ids: Vec<u64>,
+    /// 按下时的 PDF 坐标：松开时靠它判断刚才到底是「单击」还是「拖了一下」
+    pub(crate) press: Pt,
 }
 
 #[derive(Clone)]
@@ -1872,6 +1913,11 @@ impl PdfApp {
             ),
             region_cache_hit: None,
             region_requested: HashMap::new(),
+            loupe_renderer: render::RegionRenderer::new(),
+            loupe_tex: None,
+            loupe_requested: None,
+            loupe_want: std::cell::Cell::new(None),
+            loupe_idle_since: None,
             color_refill: None,
             color_refill_cell: std::cell::Cell::new(None),
             region_unavailable: false,
@@ -1955,6 +2001,9 @@ impl PdfApp {
             save_dirty: None,
             pointer_pos: None,
             pointer_down: false,
+            pick_list: None,
+            pick_press: None,
+            pick_hover: None,
             cursors: HandCursors::load(),
             status_time: None,
             props_more: false,
@@ -2426,7 +2475,8 @@ impl PdfApp {
             self.renderer.set_doc(doc.clone());
         let src = self.region_src();
         self.renderer.set_src(src.clone());
-        self.region_renderer.set_src(src);
+        self.region_renderer.set_src(src.clone());
+        self.loupe_renderer.set_src(src);
         }
     }
 
@@ -2699,7 +2749,8 @@ impl PdfApp {
                 self.renderer.set_doc(doc.clone());
                 let src = self.region_src();
                 self.renderer.set_src(src.clone());
-                self.region_renderer.set_src(src);
+                self.region_renderer.set_src(src.clone());
+                self.loupe_renderer.set_src(src);
                 self.sidebar.set_document(&doc, ctx);
                 phase("侧栏(书签/缩略图初始化)", &mut mark);
                 self.search.reset();
@@ -2826,7 +2877,8 @@ impl PdfApp {
         self.renderer.set_doc(doc.clone());
         let src = self.region_src();
         self.renderer.set_src(src.clone());
-        self.region_renderer.set_src(src);
+        self.region_renderer.set_src(src.clone());
+        self.loupe_renderer.set_src(src);
         self.sidebar.set_document(&doc, ctx);
         self.doc = Some(doc);
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -3063,6 +3115,9 @@ impl PdfApp {
     }
 
     fn goto_page(&mut self, index: usize) {
+        // 换页了，指针旁边的候选列表就没意义了
+        self.pick_list = None;
+        self.pick_press = None;
         let index = index.min(self.page_count.saturating_sub(1));
         self.ensure_page_dims(index);
         self.page_index = index;
@@ -4118,6 +4173,113 @@ impl PdfApp {
         }
     }
 
+    /// 放大镜要的那一小块高清图：指针挪到新地方就补渲一块。
+    ///
+    /// 单独一条线程 + 单独的文档句柄：放大镜随时会跟着指针动，如果和视口区域图
+    /// 共用一条线程，两边会不停互相顶掉（渲染线程只保留最新一批）。
+    fn request_loupe(&mut self) {
+        let Some((page, want, need_px)) = self.loupe_want.take() else {
+            // 这一帧没要：连续 2 秒都不要，就把线程里的文档句柄放掉（省一份文件缓存）
+            if self.loupe_wanted() {
+                self.loupe_idle_since = None;
+                return;
+            }
+            let now = std::time::Instant::now();
+            let idle = self.loupe_idle_since.get_or_insert(now);
+            if now.duration_since(*idle).as_secs_f32() > 2.0 {
+                if self.loupe_tex.is_some() || self.loupe_requested.is_some() {
+                    // 手里有东西才值得发一条命令（不然每 2 秒白发一次）
+                    self.loupe_renderer.release_source();
+                    self.loupe_requested = None;
+                    self.loupe_tex = None;
+                }
+                self.loupe_idle_since = Some(now);
+            }
+            return;
+        };
+        self.loupe_idle_since = None;
+        let Some((w_pts, h_pts)) = self.page_dims.get(page).copied() else {
+            return;
+        };
+        // 要的区域外扩一圈：指针小范围移动不用重渲（一块图能顶住十几像素的挪动）
+        let pad = want.w.max(want.h) * 0.3;
+        let Some(tile) = Region {
+            x: want.x - pad,
+            y: want.y - pad,
+            w: want.w + pad * 2.0,
+            h: want.h + pad * 2.0,
+        }
+        .clamp_to(w_pts, h_pts)
+        else {
+            return;
+        };
+        // 像素密度要和要的区域一致（宽出来多少，宽度就按比例给）
+        let out_w = (need_px as f32 * tile.w / want.w.max(1e-6)).round() as i32;
+        if let Some(lt) = &self.loupe_tex {
+            if lt.page == page
+                && lt.gen == self.doc_gen
+                && lt.region.covers(&tile, 0.5)
+                && lt.width_px >= out_w
+            {
+                return;
+            }
+        }
+        if self.loupe_requested == Some((page, tile, out_w)) {
+            return;
+        }
+        self.loupe_requested = Some((page, tile, out_w));
+        self.loupe_renderer.request(vec![render::RenderReq {
+            page,
+            width_px: out_w,
+            gen: self.doc_gen,
+            region: Some(tile),
+        }]);
+    }
+
+    fn poll_loupe_results(&mut self, ctx: &egui::Context) {
+        while let Some(result) = self.loupe_renderer.poll() {
+            if result.gen != self.doc_gen {
+                continue;
+            }
+            let Some(region) = result.region else { continue };
+            if self.loupe_requested == Some((result.page, region, result.width_px)) {
+                self.loupe_requested = None;
+            }
+            // 被顶掉/失败：旧图继续顶着，下一次 paint 再要
+            let Some(image) = result.image else { continue };
+            if std::env::var("KURISU_LOUPE_DUMP").is_ok() {
+                let [dw, dh] = image.resolution();
+                let mut rgba = Vec::with_capacity(dw * dh * 4);
+                for px in image.pixels() {
+                    rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+                }
+                let out = std::env::temp_dir().join("kurisu_loupe_dump.png");
+                let _ = image::save_buffer(
+                    &out,
+                    &rgba,
+                    dw as u32,
+                    dh as u32,
+                    image::ColorType::Rgba8,
+                );
+                eprintln!("LOUPE_DUMP {} {}x{}", out.display(), dw, dh);
+            }
+            // 带上 mipmap：用旧块顶着（uv 夹取 + 缩放）时也不会闪
+            let tex = ctx.load_texture(
+                "loupe",
+                image,
+                egui::TextureOptions::LINEAR
+                    .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+            );
+            self.loupe_tex = Some(LoupeTex {
+                page: result.page,
+                gen: result.gen,
+                region,
+                width_px: result.width_px,
+                tex,
+            });
+        }
+    }
+
     fn collect_render(&mut self, ctx: &egui::Context) {
         self.apply_region_cache_hit(ctx);
         // 兜底：深度放大、又想用区域图、还曾经因为"慢"放弃过 —— 每 2 秒再试一次。
@@ -4145,14 +4307,19 @@ impl PdfApp {
         }
         // 还有活在渲染（任一渲染线程）：保持刷新，转圈/「清晰化中」才会动，
         // 也避免"看起来卡住"（之前偶发：等结果时没有重绘请求，界面就停住了）
-        let rendering = self.renderer.is_busy() || self.region_renderer.is_busy();
+        let rendering = self.renderer.is_busy()
+            || self.region_renderer.is_busy()
+            || self.loupe_renderer.is_busy();
         pdfguard::set_foreground(rendering);
         if !self.requested.is_empty()
             || !self.region_requested.is_empty()
+            || self.loupe_requested.is_some()
             || rendering
         {
             ctx.request_repaint();
         }
+        self.poll_loupe_results(ctx);
+        self.request_loupe();
         self.poll_region_results(ctx);
         while let Some(result) = self.renderer.poll() {
             // 换了文档/标签：旧代次的结果直接丢
@@ -4602,23 +4769,29 @@ impl PdfApp {
         self.toast("已复制一份 (Ctrl+D)");
     }
 
-    fn bring_to_front(&mut self) {
-        if let Some(id) = self.annot.selected {
-            self.begin_edit();
-            if !self.annot.raise(id) {
-                // 已经在最上层：撤销刚才那次压栈
-                self.annot.undo();
-            }
+    /// 调整选中标注的图层顺序（数组末尾 = 最上层）。
+    ///
+    /// 先问一句「还能不能再挪」，不能就只提示一下：直接压上去再改成空，
+    /// 会把撤销栈白占一格（而且 undo 会顺手清掉选中，看着像"按坏了"）。
+    fn move_layer(&mut self, dir: LayerMove) {
+        let ids = self.annot.selected_ids();
+        if ids.is_empty() {
+            self.toast("先选中一个标注");
+            return;
         }
-    }
-
-    fn send_to_back(&mut self) {
-        if let Some(id) = self.annot.selected {
-            self.begin_edit();
-            if !self.annot.lower(id) {
-                self.annot.undo();
-            }
+        if !self.annot.can_reorder(&ids, dir) {
+            let msg = match dir {
+                LayerMove::Front => "已经压在最上面了",
+                LayerMove::Forward => "再往上就没有了",
+                LayerMove::Backward => "再往下就没有了",
+                LayerMove::Back => "已经压在最下面了",
+            };
+            self.toast(msg);
+            return;
         }
+        self.begin_edit();
+        self.annot.reorder(&ids, dir);
+        self.toast(dir.label());
     }
 
     /// 标定比例尺时，把尺寸标注的两个端点画出来。
@@ -4652,6 +4825,12 @@ impl PdfApp {
     ///
     /// 内容取自页面纹理的 `uv` 子区域，所以视图旋转、缩放都不影响；
     /// 十字画在**吸附后**的位置上——看到的十字就是最终落点。
+    /// 吸附放大镜要不要出现：只要吸上了就出（任何工具下，便于确认顶点/线中心），
+    /// 标定比例尺时全程出（没吸上也要看准落点）。
+    fn loupe_wanted(&self) -> bool {
+        self.snap_hint.is_some() || self.annot.tool == Tool::Calibrate
+    }
+
     fn paint_loupe(&self, painter: &egui::Painter, avail: egui::Rect, cursor: egui::Pos2) {
         if std::env::var("KURISU_NO_LOUPE").is_ok() {
             return;
@@ -4677,33 +4856,115 @@ impl PdfApp {
         const SIZE: f32 = 138.0;
         const ZOOM: f32 = 6.0;
         let half = SIZE * 0.5;
-        // 默认放在光标左上（避开十字），贴边时翻到右下
-        let mut center = cursor + egui::vec2(-(half + 30.0), -(half + 30.0));
-        if center.x - half < avail.left() + 6.0 {
-            center.x = cursor.x + half + 30.0;
+        // 放大镜**不能压住属性条**：属性条就贴在选中图形旁边，放大镜默认也在光标旁，
+        // 两个浮层一叠就看不清了。八个候选方位逐一打分：既不压属性条、也不出画布的
+        // 直接用；都不行就挑"压得最少 + 出界最少"的那个。
+        let gap = 30.0;
+        let g = half + gap;
+        let props = self.props_rect;
+        let offsets = [
+            egui::vec2(-g, -g),
+            egui::vec2(g, -g),
+            egui::vec2(-g, g),
+            egui::vec2(g, g),
+            egui::vec2(0.0, -g),
+            egui::vec2(0.0, g),
+            egui::vec2(-g, 0.0),
+            egui::vec2(g, 0.0),
+        ];
+        let overlap = |a: egui::Rect, b: egui::Rect| -> f32 {
+            let w = (a.right().min(b.right()) - a.left().max(b.left())).max(0.0);
+            let h = (a.bottom().min(b.bottom()) - a.top().max(b.top())).max(0.0);
+            w * h
+        };
+        let mut best: Option<(f32, egui::Rect)> = None;
+        for off in offsets {
+            let mut r = egui::Rect::from_center_size(cursor + off, egui::vec2(SIZE, SIZE));
+            // 先夹进画布（夹完还可能压住属性条，那就靠打分挑最不碍事的）
+            let dx = (avail.left() + 4.0 - r.left()).max(0.0)
+                - (r.right() - (avail.right() - 4.0)).max(0.0);
+            let dy = (avail.top() + 4.0 - r.top()).max(0.0)
+                - (r.bottom() - (avail.bottom() - 4.0)).max(0.0);
+            r = r.translate(egui::vec2(dx, dy));
+            let outside = {
+                let w = (r.right() - avail.right()).max(avail.left() - r.left()).max(0.0);
+                let h = (r.bottom() - avail.bottom()).max(avail.top() - r.top()).max(0.0);
+                (w + h) * SIZE
+            };
+            let area = props.map(|p| overlap(p.expand(4.0), r)).unwrap_or(0.0);
+            let score = area * 4.0 + outside;
+            if score <= 0.0 {
+                best = Some((0.0, r));
+                break;
+            }
+            if best.map(|(s, _)| score < s).unwrap_or(true) {
+                best = Some((score, r));
+            }
         }
-        if center.y - half < avail.top() + 6.0 {
-            center.y = cursor.y + half + 30.0;
-        }
-        center.x = center.x.clamp(avail.left() + half + 4.0, avail.right() - half - 4.0);
-        center.y = center.y.clamp(avail.top() + half + 4.0, avail.bottom() - half - 4.0);
-        let rect = egui::Rect::from_center_size(center, egui::vec2(SIZE, SIZE));
+        let rect = best
+            .map(|(_, r)| r)
+            .unwrap_or_else(|| egui::Rect::from_center_size(cursor, egui::vec2(SIZE, SIZE)));
 
-        // 取图以**光标**为中心（而不是吸附后的点），这样十字会"跳"到线上，
-        // 一眼就能看出吸附把点拉到了哪儿
+        // 取图以光标与吸附点的**中点**为心：两边都留在视野里（顶点容差 12 屏幕像素，
+        // 全按光标取图时十字会被顶到边缘），同时十字偏离中心多少就是吸附拉动了多少
         let ext = SIZE / (self.scale.max(1e-6) * ZOOM);
-        let uv = loupe_uv(raw, ext, w_pt, h_pt);
+        let mid = Pt::new((raw.x + target.x) * 0.5, (raw.y + target.y) * 0.5);
+        let uv = loupe_uv(mid, ext, w_pt, h_pt);
         let (u0, v0, u1, v1) = (uv.min.x, uv.min.y, uv.max.x, uv.max.y);
         if std::env::var("KURISU_LOUPE_DEBUG").is_ok() {
             eprintln!("LOUPE cursor={cursor:?} raw={:?} target={:?} uv=({u0:.4},{v0:.4})-({u1:.4},{v1:.4}) ext={ext} rect={rect:?}", (raw.x, raw.y), (target.x, target.y));
         }
         painter.rect_filled(rect.expand(2.0), 5.0, egui::Color32::from_gray(250));
-        painter.image(
-            tex.tex.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
-            egui::Color32::WHITE,
-        );
+        let (px0, py1) = (mid.x - ext * 0.5, mid.y + ext * 0.5); // 左上（PDF，y 向上）
+        let (px1, py0) = (mid.x + ext * 0.5, mid.y - ext * 0.5); // 右下
+        let top = h_pt - py1; // 图像坐标（v 向下）
+        let bottom = h_pt - py0;
+        // 放大镜单独渲一小块高清图（自己一条渲染线程，见 `request_loupe`）：
+        // 放大 6 倍还拿 1:1 的整页图去拉，看到的只是一团糊。
+        // 分辨率取**显示像素的 2 倍**（再配 mipmap 缩回去）：比 1:1 锐，
+        // 又不像以前的 6 倍那样"渲大 6 倍只抽 1/6 的纹素"——细线会闪、会断。
+        let need_px = (SIZE * self.ppp.max(1.0) * 2.0).round() as i32;
+        let wanted = Region {
+            x: px0,
+            y: top,
+            w: px1 - px0,
+            h: bottom - top,
+        };
+        // 每帧都把"想要哪一块"记下来：`request_loupe` 自己判断够不够清、要不要重渲
+        // （不能只在"没画成"时记——用旧图顶着的时候更需要赶紧补一块新的）
+        self.loupe_want.set(Some((page, wanted, need_px)));
+        let mut drawn = false;
+        if let Some(lt) = &self.loupe_tex {
+            if lt.page == page && lt.gen == self.doc_gen {
+                let r = lt.region;
+                // 指针挪了一点点、旧图还没完全盖住这一小块时，**照样用旧图**：
+                // 边缘几像素靠夹取采样顶着，总比退回糊的整页图强。
+                // 跑得太远（超过两块）才退回，免得整屏都是拉出来的色带。
+                let far = (wanted.x + wanted.w * 0.5 - (r.x + r.w * 0.5)).abs() > r.w * 2.0
+                    || (wanted.y + wanted.h * 0.5 - (r.y + r.h * 0.5)).abs() > r.h * 2.0;
+                if !far {
+                    painter.image(
+                        lt.tex.id(),
+                        rect,
+                        egui::Rect::from_min_max(
+                            egui::pos2((px0 - r.x) / r.w, (top - r.y) / r.h),
+                            egui::pos2((px1 - r.x) / r.w, (bottom - r.y) / r.h),
+                        ),
+                        egui::Color32::WHITE,
+                    );
+                    drawn = true;
+                }
+            }
+        }
+        if !drawn {
+            // 一块高清图都没有：先用区域图（1:1 屏幕像素）或整页图顶着
+            painter.image(
+                tex.tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
+                egui::Color32::WHITE,
+            );
+        }
         // 边框 + 十字（十字的位置 = 最终落点）
         let accent = egui::Color32::from_rgb(240, 160, 40);
         painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
@@ -4868,6 +5129,25 @@ impl PdfApp {
                             .weak(),
                     );
                 });
+                // 图层顺序：列表和图层一样排序（上面 = 压在上面），按钮就放在"置顶"那侧
+                let mut layer: Option<LayerMove> = None;
+                ui.horizontal(|ui| {
+                    let can = self.annot.selected.is_some();
+                    for (dir, text, tip) in [
+                        (LayerMove::Front, "置顶", "把选中的提到最上层"),
+                        (LayerMove::Forward, "上移", "选中项往上叠一层  Ctrl+]"),
+                        (LayerMove::Backward, "下移", "选中项往下叠一层  Ctrl+["),
+                        (LayerMove::Back, "置底", "把选中的压到最下层"),
+                    ] {
+                        if ui
+                            .add_enabled(can, egui::Button::new(text).small())
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            layer = Some(dir);
+                        }
+                    }
+                });
                 ui.separator();
 
                 let mut jump: Option<(usize, u64)> = None;
@@ -4879,7 +5159,8 @@ impl PdfApp {
                 let selected = self.annot.selected;
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for a in &self.annot.items {
+                    // 从最上层往下列：和“图层”面板一致，第一条就是最上面的
+                    for a in self.annot.items.iter().rev() {
                         ui.horizontal(|ui| {
                             let mut vis = a.visible;
                             if ui
@@ -4959,6 +5240,9 @@ impl PdfApp {
                         a.locked = l;
                     }
                     self.mark_annotations_dirty();
+                }
+                if let Some(dir) = layer {
+                    self.move_layer(dir);
                 }
             });
     }
@@ -5388,6 +5672,11 @@ impl PdfApp {
 
     /// 属性悬浮窗：选中图形后自动浮在图形旁，指针离开画布或换模式时自动消失。
     fn props_window(&mut self, ctx: &egui::Context) {
+        // 候选列表就在叠放的标注旁边：两个浮层叠着会互相挡，先让位给候选列表
+        if self.pick_list.is_some() {
+            self.props_rect = None;
+            return;
+        }
         let Some(id) = self.annot.selected else {
             self.props_rect = None;
             return;
@@ -5438,9 +5727,14 @@ impl PdfApp {
         }
 
         let from_pdf = a.from_pdf;
+        // 文字/标签也能带底色和边框（便签式标注）：填充用 fill，边框用 stroke+width
         let can_fill = matches!(
             a.shape,
-            Shape::Rect { .. } | Shape::Ellipse { .. } | Shape::Polygon { .. }
+            Shape::Rect { .. }
+                | Shape::Ellipse { .. }
+                | Shape::Polygon { .. }
+                | Shape::Text { .. }
+                | Shape::Label { .. }
         );
         let is_poly = matches!(a.shape, Shape::Polyline { .. } | Shape::Polygon { .. });
         let is_polygon = matches!(a.shape, Shape::Polygon { .. });
@@ -5717,6 +6011,25 @@ impl PdfApp {
             });
         }
 
+        // 行 2.6：图层顺序（叠在一起时谁压着谁）
+        {
+            ui.horizontal(|ui| {
+                ui.label("图层").on_hover_text(
+                    "叠在一起的标注谁压着谁：列表末尾的画在最上面、也最先被点中",
+                );
+                for (dir, text, tip) in [
+                    (LayerMove::Front, "置顶", "置于顶层  Ctrl+Shift+]"),
+                    (LayerMove::Forward, "上移", "上移一层  Ctrl+]"),
+                    (LayerMove::Backward, "下移", "下移一层  Ctrl+["),
+                    (LayerMove::Back, "置底", "置于底层  Ctrl+Shift+["),
+                ] {
+                    if ui.small_button(text).on_hover_text(tip).clicked() {
+                        self.move_layer(dir);
+                    }
+                }
+            });
+        }
+
         // 行 3：文字样式（仅文字/标签）
         if is_text {
             ui.horizontal(|ui| {
@@ -5856,6 +6169,33 @@ impl PdfApp {
             }
             if is_text {
                 ui.horizontal(|ui| {
+                    ui.label("字体").on_hover_text(
+                        "标注文字用哪族字体：默认（无衬线）/ 细体 / 宋体 / 仿宋 / 黑体 / 楷体",
+                    );
+                    let mut font = self.annot.style.text_font;
+                    egui::ComboBox::from_id_salt("text_font")
+                        .selected_text(font.label())
+                        .width(64.0)
+                        .show_ui(ui, |ui| {
+                            for opt in TextFont::ALL {
+                                ui.selectable_value(&mut font, opt, opt.label());
+                            }
+                        });
+                    if font != self.annot.style.text_font {
+                        self.annot.style.text_font = font;
+                        self.annot.apply_style_to_selected();
+                    }
+                    let mut frame = self.annot.style.text_frame;
+                    if ui
+                        .checkbox(&mut frame, "边框")
+                        .on_hover_text("给文字画边框：颜色 = 描边色，粗细 = 线宽")
+                        .changed()
+                    {
+                        self.annot.style.text_frame = frame;
+                        self.annot.apply_style_to_selected();
+                    }
+                });
+                ui.horizontal(|ui| {
                     ui.label("行距").on_hover_text("多行文字的行间距倍数");
                     let mut ls = self.annot.style.line_spacing;
                     if num_cursor(&ui.add_sized(
@@ -5945,6 +6285,37 @@ impl PdfApp {
                 {
                     self.annot.style.show_measure = on;
                     self.annot.apply_style_to_selected();
+                }
+                if !is_polygon && on {
+                    // 建筑制图的两种长度写法：毫米整数（不带单位）/ 米一位小数（带 m）
+                    let mut meters = self.annot.style.len_meters;
+                    egui::ComboBox::from_id_salt("len_unit")
+                        .selected_text(if meters { "米" } else { "毫米" })
+                        .width(58.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut meters, false, "毫米（整数，无单位）");
+                            ui.selectable_value(&mut meters, true, "米（1 位小数 + m）");
+                        });
+                    if meters != self.annot.style.len_meters {
+                        self.annot.style.len_meters = meters;
+                        self.annot.apply_style_to_selected();
+                    }
+                    // 总长不上图（免得和分段尺寸数字挤在一起），但这里随时查得到
+                    if let Some(id) = self.annot.selected {
+                        if let Some(a) = self.annot.get(id) {
+                            if let Some(total) =
+                                kurisupdf::annotations::shape_length_pt(&a.shape)
+                            {
+                                let t = self.length_number(total, &self.annot.style);
+                                ui.label(
+                                    egui::RichText::new(format!("总长 {t}"))
+                                        .small()
+                                        .weak(),
+                                )
+                                .on_hover_text("整条折线的长度（不画在图上）");
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -6264,6 +6635,38 @@ impl PdfApp {
             }
             self.theme_applied = Some(self.theme_dark);
 
+        }
+        // 截图核对用：两个叠放的矩形 + 已经弹出的候选列表（KURISU_PICK_DEMO=1）
+        if std::env::var("KURISU_PICK_DEMO").map(|v| v == "1").unwrap_or(false)
+            && self.doc_path.is_some()
+            && self.last_viewport.is_positive()
+            && !PICK_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let st = self.annot.style.clone();
+            let big = self.annot.add(
+                0,
+                Shape::Rect {
+                    a: Pt::new(150.0, 260.0),
+                    b: Pt::new(520.0, 560.0),
+                },
+                st.clone(),
+            );
+            let small = self.annot.add(
+                0,
+                Shape::Rect {
+                    a: Pt::new(220.0, 330.0),
+                    b: Pt::new(360.0, 450.0),
+                },
+                st,
+            );
+            self.annot.select_only(small);
+            if let Some(at) = self.pdf_to_screen(0, Pt::new(250.0, 360.0), self.last_viewport) {
+                self.pick_list = Some(PickList {
+                    at,
+                    ids: vec![small, big],
+                    press: Pt::new(250.0, 360.0),
+                });
+            }
         }
         // 截图核对用：加一条尺寸标注并切到标定工具（KURISU_CALIB_DEMO=1）
         if std::env::var("KURISU_CALIB_DEMO").map(|v| v == "1").unwrap_or(false)
@@ -6597,6 +7000,7 @@ impl PdfApp {
         self.viewer(ui, &ctx);
         self.handle_search_keys(&ctx);
         self.props_window(&ctx);
+        self.pick_window(&ctx);
         self.text_editor_window(&ctx);
         self.calib_window(&ctx);
         self.symbols_window(&ctx);
@@ -7007,34 +7411,32 @@ pub(crate) fn cloud_path(points: &[egui::Pos2], bump: f32) -> Vec<egui::Pos2> {
 }
 
 
-/// 标签引线在文字框上的引脚位置。
-pub(crate) fn label_pin_point(r: egui::Rect, target: egui::Pos2, pin: PinPos) -> egui::Pos2 {
-    let side = match pin {
-        PinPos::Auto => {
-            let d = target - r.center();
-            if d.x.abs() > d.y.abs() {
-                if d.x >= 0.0 {
-                    PinPos::Right
-                } else {
-                    PinPos::Left
-                }
-            } else if d.y >= 0.0 {
-                PinPos::Bottom
-            } else {
-                PinPos::Top
-            }
-        }
-        p => p,
+/// 标签引线（屏幕坐标）：`[框上引脚, 肘点, 落点]`。
+///
+/// 引脚固定在文字框**某条边的中点**（按落点在哪一侧选边）；从引脚沿该边的外法向
+/// 走一段"肩"（横平竖直），再由肘点斜着指向落点。制图里的引线就是这么画的：
+/// 和文字框接触的那一段永远平行于坐标轴，而且接在边中间，不会像原来那样
+/// 沿着边上下滑动。
+pub(crate) fn label_leader(r: egui::Rect, target: egui::Pos2, shoulder: f32) -> Vec<egui::Pos2> {
+    let d = target - r.center();
+    let horizontal = d.x.abs() > d.y.abs();
+    let (pin, normal) = if horizontal {
+        let right = d.x >= 0.0;
+        (
+            egui::pos2(if right { r.right() } else { r.left() }, r.center().y),
+            egui::vec2(if right { 1.0 } else { -1.0 }, 0.0),
+        )
+    } else {
+        let down = d.y >= 0.0;
+        (
+            egui::pos2(r.center().x, if down { r.bottom() } else { r.top() }),
+            egui::vec2(0.0, if down { 1.0 } else { -1.0 }),
+        )
     };
-    let pad = 2.0;
-    match side {
-        PinPos::Left => egui::pos2(r.left(), target.y.clamp(r.top() + pad, r.bottom() - pad)),
-        PinPos::Right => egui::pos2(r.right(), target.y.clamp(r.top() + pad, r.bottom() - pad)),
-        PinPos::Top => egui::pos2(target.x.clamp(r.left() + pad, r.right() - pad), r.top()),
-        PinPos::Bottom => egui::pos2(target.x.clamp(r.left() + pad, r.right() - pad), r.bottom()),
-        PinPos::Auto => r.center(),
-    }
+    let elbow = pin + normal * shoulder.max(1.0);
+    vec![pin, elbow, target]
 }
+
 
 /// 计算虚线在屏幕上的 (实线段, 间隔) 像素长度。
 ///
@@ -7433,6 +7835,11 @@ mod dash_tests {
             ),
             region_cache_hit: None,
             region_requested: HashMap::new(),
+            loupe_renderer: render::RegionRenderer::new(),
+            loupe_tex: None,
+            loupe_requested: None,
+            loupe_want: std::cell::Cell::new(None),
+            loupe_idle_since: None,
             color_refill: None,
             color_refill_cell: std::cell::Cell::new(None),
             region_unavailable: false,
@@ -7508,6 +7915,9 @@ mod dash_tests {
             save_dirty: None,
             pointer_pos: None,
             pointer_down: false,
+            pick_list: None,
+            pick_press: None,
+            pick_hover: None,
             cursors: HandCursors::load(),
             status_time: None,
             props_more: false,
@@ -7517,6 +7927,101 @@ mod dash_tests {
             textsel: textsel::TextSel::default(),
             chars_cache: HashMap::new(),
             status: String::new(),
+        }
+    }
+
+    /// 长度标注的两种制图写法：毫米取整不带单位 / 米一位小数带 m。
+    /// （以前跟着"界面显示单位"走，选米时会算成 `L=5`）
+    #[test]
+    fn length_labels_follow_drafting_units() {
+        let mut app = test_app();
+        app.annot.scale.mm_per_pt = 1.0; // 1pt = 1mm
+        app.annot.measure_unit = kurisupdf::annotations::MeasureUnit::Meter;
+        let mut st = Style::default();
+        // 12480pt = 12480mm = 12.48m
+        assert_eq!(app.length_number(12480.0, &st), "12480");
+        st.len_meters = true;
+        assert_eq!(app.length_number(12480.0, &st), "12.5m");
+    }
+
+    /// 大框盖住小框：单击要能弹出候选列表（否则小的永远选不到），
+    /// Alt+点击 要在这一叠里轮换。
+    #[test]
+    fn overlapping_annotations_offer_a_pick_list() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Select;
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let st = Style::default();
+        let big = app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(120.0, 120.0),
+                b: Pt::new(420.0, 360.0),
+            },
+            st.clone(),
+        );
+        let small = app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(180.0, 180.0),
+                b: Pt::new(280.0, 260.0),
+            },
+            st,
+        );
+        let at = app
+            .pdf_to_screen(0, Pt::new(240.0, 240.0), avail)
+            .expect("叠放处应在页内");
+
+        assert!(app.handle_annotation_input(avail, Some(at), true, false, true, false));
+        assert_eq!(app.annot.selected, Some(small), "默认选最上层");
+        let pressed = app.pick_press.as_ref().expect("叠放时按下要记账");
+        assert_eq!(pressed.ids, vec![small, big], "候选从最上层往下排");
+        app.handle_annotation_input(avail, Some(at), false, false, false, true);
+        let list = app.pick_list.as_ref().expect("单击后应弹候选列表");
+        assert_eq!(list.ids, vec![small, big]);
+
+        // 拖一下就移动，不当成"点选"，也就不弹列表
+        app.pick_list = None;
+        assert!(app.handle_annotation_input(avail, Some(at), true, false, true, false));
+        let moved = at + egui::vec2(30.0, 0.0);
+        app.handle_annotation_input(avail, Some(moved), false, false, true, false);
+        app.handle_annotation_input(avail, Some(moved), false, false, false, true);
+        assert!(app.pick_list.is_none(), "拖动不该弹候选列表");
+
+        // Alt+点击：在整叠里轮换
+        app.annot.clear_selection();
+        app.annot.select_only(small);
+        app.last_modifiers = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(app.handle_annotation_input(avail, Some(at), true, false, true, false));
+        assert_eq!(app.annot.selected, Some(big), "Alt+点击 换到下面那个");
+        assert!(app.pick_press.is_none(), "轮换时不用再弹列表");
+        app.last_modifiers = egui::Modifiers::default();
+    }
+
+    /// 双击结束折线时，第二下会再落一个点：结束时要把末尾那个重合点去掉。
+    #[test]
+    fn double_click_does_not_leave_an_extra_vertex() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Polyline;
+        app.scale = 1.0;
+        let a = Pt::new(100.0, 100.0);
+        let b = Pt::new(200.0, 100.0);
+        app.annot.draft = Some(kurisupdf::annotations::Draft {
+            page: 0,
+            shape: Shape::polyline(vec![a, b, b]),
+            style: Style::default(),
+        });
+        app.finish_multi_point();
+        let poly = app.annot.items.last().expect("应生成一条折线");
+        match &poly.shape {
+            Shape::Polyline { points, bulges } => {
+                assert_eq!(points.len(), 2, "末尾重合点应被去掉: {points:?}");
+                assert!(bulges.len() <= points.len());
+            }
+            other => panic!("不是折线：{other:?}"),
         }
     }
 
@@ -7538,6 +8043,46 @@ mod dash_tests {
         assert_eq!(app.annot.items.len(), 1, "松开后应生成一个标注");
         assert!(matches!(app.annot.items[0].shape, Shape::Rect { .. }));
         assert_eq!(app.annot.selected, Some(app.annot.items[0].id));
+    }
+
+    /// 回归（用户报的「吸附端点失效」）：画图形时，吸附到已有顶点后按下，
+    /// 那一下**不能被顶点手柄抢走**——否则点落不下去，反而把旧顶点拖走。
+    #[test]
+    fn drawing_tool_click_wins_over_vertex_handle() {
+        let mut app = test_app();
+        app.snap_enabled = true;
+        app.scale = 1.0;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 700.0));
+        // 一条已有折线，端点在 (400,300)；并且**保持选中**（这才触发手柄）
+        let id = app.annot.add(
+            0,
+            Shape::polyline(vec![Pt::new(400.0, 300.0), Pt::new(500.0, 300.0)]),
+            Style::default(),
+        );
+        app.annot.select_only(id);
+        app.annot.tool = Tool::Polyline;
+        let avail = app.last_viewport;
+        let before = app.annot.get(id).unwrap().shape.bounds();
+        // 屏幕坐标：PDF(400,300) → (400, 792-300=492)，往上偏一点
+        app.handle_annotation_input(avail, Some(egui::pos2(403.0, 489.0)), true, false, true, false);
+        // 应该开始新草稿并吸到 (400,300)，而不是拖走旧顶点
+        let draft = app.annot.draft.as_ref().expect("应该开始折线草稿");
+        match &draft.shape {
+            Shape::Polyline { points, .. } => {
+                assert!(
+                    points[0].dist(&Pt::new(400.0, 300.0)) < 0.01,
+                    "应按吸附点落第一点，实际 {:?}",
+                    points[0]
+                );
+            }
+            other => panic!("草稿不是折线：{other:?}"),
+        }
+        assert_eq!(
+            app.annot.get(id).unwrap().shape.bounds(),
+            before,
+            "已有标注不该被拖动"
+        );
     }
 
     /// 建筑图库：选一个符号后点画布，必须生成 `Shape::Symbol` 标注（连续放）。
@@ -8363,9 +8908,10 @@ mod dash_tests {
     /// 放大镜里的十字相对光标：向右/向下为正，PDF 的 y 要翻成屏幕的 y。
     #[test]
     fn loupe_cross_offset_follows_screen_coordinates() {
+        // 图心在 (raw+target)/2，所以落点只偏**一半**：2pt → 1pt → ×6 = 6px
         let off = loupe_cross_offset(Pt::new(10.0, 10.0), Pt::new(12.0, 13.0), 1.0, 6.0);
-        assert!((off.x - 12.0).abs() < 1e-4, "{off:?}"); // 右移 2pt × 6
-        assert!((off.y + 18.0).abs() < 1e-4, "{off:?}"); // PDF y 大 → 屏幕向上
+        assert!((off.x - 6.0).abs() < 1e-4, "{off:?}");
+        assert!((off.y + 9.0).abs() < 1e-4, "{off:?}"); // PDF y 大 → 屏幕向上
         // 没吸附时十字在正中
         let z = loupe_cross_offset(Pt::new(5.0, 5.0), Pt::new(5.0, 5.0), 2.0, 6.0);
         assert_eq!((z.x, z.y), (0.0, 0.0));
@@ -8375,8 +8921,14 @@ mod dash_tests {
     #[test]
     fn props_panel_height_tracks_extra_rows() {
         let base = props_panel_height(false, false, false, false);
-        assert_eq!(base, 142.0, "3 行样式 + 底部图标行");
-        assert_eq!(props_panel_height(false, false, true, false), 172.0, "更多");
+        assert_eq!(base, 168.0, "3 行样式 + 图层行 + 底部图标行");
+        assert_eq!(props_panel_height(false, false, true, false), 198.0, "更多");
+        // 文字 + 更多：多两行（细体/边框、行距）
+        assert_eq!(
+            props_panel_height(true, false, true, false),
+            198.0 + 26.0 + 44.0,
+            "文字/标签行 + 更多两行"
+        );
         assert_eq!(props_panel_height(true, false, false, false) - base, 26.0, "文字/标签行");
         assert_eq!(props_panel_height(false, false, false, true) - base, 20.0, "只读/多选小字");
         assert_eq!(props_panel_height(false, true, false, false) - base, 30.0, "节点编辑行");
@@ -9918,17 +10470,27 @@ mod dash_tests {
         }
     }
 
+    /// 标签引线：贴在框边的那一段必须**横平竖直**，肘点落在框边法向上。
     #[test]
-    fn label_pin_follows_side_and_auto() {
+    fn label_leader_starts_axis_parallel() {
         let r = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(80.0, 30.0));
-        let right = egui::pos2(300.0, 110.0);
-        let p = label_pin_point(r, right, PinPos::Auto);
-        assert!((p.x - r.right()).abs() < 1e-3, "auto 应贴在右侧: {p:?}");
-        let p = label_pin_point(r, right, PinPos::Top);
-        assert!((p.y - r.top()).abs() < 1e-3, "top 应贴在上边: {p:?}");
-        let left_target = egui::pos2(-100.0, 120.0);
-        let p = label_pin_point(r, left_target, PinPos::Auto);
-        assert!((p.x - r.left()).abs() < 1e-3, "auto 应贴在左侧: {p:?}");
+        // 落点在右边：贴在**右边中点**、肩线水平
+        let pts = label_leader(r, egui::pos2(300.0, 110.0), 12.0);
+        assert_eq!(pts.len(), 3);
+        assert!((pts[0].x - r.right()).abs() < 1e-3, "应贴右边: {:?}", pts[0]);
+        assert!((pts[0].y - r.center().y).abs() < 1e-3, "应接在右边中点: {:?}", pts[0]);
+        assert!((pts[0].y - pts[1].y).abs() < 1e-3, "肩线应水平: {pts:?}");
+        assert!((pts[1].x - (r.right() + 12.0)).abs() < 1e-3, "肘点在外侧: {pts:?}");
+        assert_eq!(*pts.last().unwrap(), egui::pos2(300.0, 110.0), "末端就是落点");
+
+        // 落点在左边：贴左边框
+        let pts = label_leader(r, egui::pos2(-40.0, 120.0), 12.0);
+        assert!((pts[0].x - r.left()).abs() < 1e-3, "应贴左边: {:?}", pts[0]);
+        // 落点在下方：贴下边中点、肩线竖直
+        let pts = label_leader(r, egui::pos2(140.0, 300.0), 12.0);
+        assert!((pts[0].y - r.bottom()).abs() < 1e-3, "应贴下边: {:?}", pts[0]);
+        assert!((pts[0].x - r.center().x).abs() < 1e-3, "应接在下边中点: {:?}", pts[0]);
+        assert!((pts[0].x - pts[1].x).abs() < 1e-3, "肩线应竖直: {pts:?}");
     }
 
     #[test]

@@ -148,6 +148,9 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `KURISU_SNAPSHOT_TIMEOUT=<秒>` | 截图模式的看门狗，默认 20s，超时强制退出（不让进程/窗口赖在用户屏幕上） |
 | `KURISU_CALIB_DEMO=1` | 加一条尺寸标注并切到标定工具（核对端点标记 + 放大镜） |
 | `KURISU_CURSOR=x,y` | 给一个假光标位置（截图里没有真鼠标时用得上） |
+| `KURISU_PICK_DEMO=1` | 两个叠放的矩形 + 已弹出的候选列表（没有真鼠标也能看排版） |
+| `KURISU_LOUPE_DUMP=1` | 把放大镜那块高清图存到 `%TEMP%\kurisu_loupe_dump.png` |
+| `KURISU_HEAVY=black` | 面积标注用 Arial Black（默认是 Arial Bold，小字号下更清楚） |
 | `KURISU_NO_LOUPE=1` | 关掉标定时的放大镜 |
 | `KURISU_LOUPE_DEBUG=1` | 每帧打印放大镜的 raw/target/uv（核对取图位置） |
 | `KURISU_ZOOM_SEQ=4,8,12` | 逐级放大（每级 40 帧），用来验证"放大后会不会重新渲染区域图"——只设一次 `KURISU_ZOOM` 测不出来 |

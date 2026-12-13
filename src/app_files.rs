@@ -167,7 +167,8 @@ impl PdfApp {
         self.renderer.set_doc(doc.clone());
         let src = self.region_src();
         self.renderer.set_src(src.clone());
-        self.region_renderer.set_src(src);
+        self.region_renderer.set_src(src.clone());
+        self.loupe_renderer.set_src(src);
         self.sidebar.set_document(&doc, ctx);
         self.doc = Some(doc);
         self.request_render();

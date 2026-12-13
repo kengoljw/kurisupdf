@@ -268,7 +268,7 @@ pub fn write_annotations(
         // 旋转过的标注：把旋转烘焙进几何，写回后视觉一致
         // （PDF 没有通用的"旋转注解"，矩形/椭圆会落成多边形）
         let baked_shape;
-        let shape: &Shape = if a.rot != 0.0 {
+        let shape: &Shape = if a.rot != 0.0 && a.shape.bakes_rotation() {
             match a.shape.rotated(a.center(), a.rot) {
                 Some(s) => {
                     baked_shape = s;
@@ -605,11 +605,42 @@ pub fn write_annotations(
                         d.set("AP", dictionary! { "N" => ap });
                     }
                 }
-                d.set("DA", Object::string_literal("/Helv 12 Tf 0 0 0 rg"));
+                // 文字颜色 / 字号写进 DA（以前固定黑字 12pt，用户设的颜色全丢了）
+                d.set(
+                    "DA",
+                    Object::string_literal(format!(
+                        "/Helv {:.3} Tf {:.3} {:.3} {:.3} rg",
+                        a.style.font_size.max(4.0),
+                        a.style.stroke[0] as f32 / 255.0,
+                        a.style.stroke[1] as f32 / 255.0,
+                        a.style.stroke[2] as f32 / 255.0,
+                    )),
+                );
                 d.set(
                     "DR",
                     dictionary! { "Font" => dictionary! { "Helv" => font_ref.clone() } },
                 );
+                // FreeText 的 /C 是"底色"（便签）：有填充色才写
+                if let Some(f) = a.style.fill {
+                    d.set(
+                        "C",
+                        Object::Array(vec![
+                            Object::Real(f[0] as f32 / 255.0),
+                            Object::Real(f[1] as f32 / 255.0),
+                            Object::Real(f[2] as f32 / 255.0),
+                        ]),
+                    );
+                }
+                // 边框：/BS 的宽度（颜色就是 DA/描边色，FreeText 没有单独的边框色）
+                if a.style.text_frame {
+                    d.set(
+                        "BS",
+                        dictionary! {
+                            "S" => "S",
+                            "W" => Object::Real(a.style.width.max(0.1)),
+                        },
+                    );
+                }
                 true
             }
         };

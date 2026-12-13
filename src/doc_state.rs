@@ -33,6 +33,21 @@ pub(crate) struct RegionTex {
     pub(crate) tex: egui::TextureHandle,
 }
 
+/// 放大镜用的高分辨率小块（单独一条渲染线程，见 `paint_loupe`）。
+///
+/// 放大镜是 6 倍放大：拿 1:1 屏幕像素的整页图/区域图去放大 6 倍，看到的
+/// 就是一团糊，标定时根本判不准落点。所以单独渲一小块（几平方点），
+/// 按 6 倍屏幕像素出图。
+pub(crate) struct LoupeTex {
+    /// 哪一页、哪一代文档（换文档就作废）
+    pub(crate) page: usize,
+    pub(crate) gen: u64,
+    /// 覆盖页面哪一块（与 `Region` 一样是图像坐标：左上原点、y 向下）
+    pub(crate) region: Region,
+    pub(crate) width_px: i32,
+    pub(crate) tex: egui::TextureHandle,
+}
+
 /// 内存里的工作副本。
 ///
 /// 页面编辑（插入/删除/提取/旋转/换序）全部只改它，**绝不碰用户的原文件**；
