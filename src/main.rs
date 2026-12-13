@@ -762,6 +762,10 @@ fn defaults_path() -> Option<PathBuf> {
     Some(exe.parent()?.join("annot_defaults.conf"))
 }
 
+/// 替换底图的演示只做一次（`KURISU_REPLACE_DEMO`）。
+static REPLACE_DEMO_SEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// 性能自测状态（KURISU_BENCH=1 时启用）。
 struct BenchState {
     started: bool,
@@ -1222,6 +1226,8 @@ pub(crate) enum Cmd {
     Export,
     /// 底图转灰度（写进新文件，别的阅读器打开也是灰的）
     GrayBase,
+    /// 换一份底图，标注留在原地（图纸改版）
+    ReplaceBase,
     Delete,
     Clear,
     Snap,
@@ -2551,6 +2557,118 @@ impl PdfApp {
                 }
             }
         }
+    }
+
+    /// 替换底图：换一份 PDF 当底图，**标注留在原地**。
+    ///
+    /// 图纸改版的日常：新版图出来了，自己画的批注、序号、测量不想重画一遍。
+    ///
+    /// 刻意不做的事：
+    /// - 不读新文件的侧车（那会把当前标注顶掉）
+    /// - 不动当前页、缩放、偏移（用户正看着的那一处不该跳走）
+    /// - 不动 `saved_hash`（标注内容没变，还是"已保存"状态）
+    ///
+    /// 尺寸对不上必须说话：标注按 PDF 点存，底图一缩整体错位，而且错得很"像那么回事"。
+    fn replace_base(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        let Some(pdfium) = self.pdfium else {
+            self.toast("PDFium 未绑定");
+            return;
+        };
+        let keep_index = self.page_index;
+        let old_count = self.page_count;
+        let old_dims = self.page_dims.clone();
+
+        let pwd = self.password.clone();
+        let guard = pdfguard::lock();
+        let doc = match pdfium.load_pdf_from_file(path, pwd.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                drop(guard);
+                self.toast(format!("打开新底图失败：{e}"));
+                return;
+            }
+        };
+        let count = doc.pages().len() as usize;
+        // 页数不同：直接拒绝。多一页少一页都不是"改版"，是"另一份图"
+        if count != old_count {
+            drop(guard);
+            self.toast(format!(
+                "页数不同（现在 {old_count} 页、新底图 {count} 页），不能这样换。\n                 要换请用「打开」新开一份，标注会按文件名找自己的项目文件。"
+            ));
+            return;
+        }
+        let first = match doc.pages().get(0) {
+            Ok(p) => (p.width().value, p.height().value),
+            Err(_) => (595.0, 842.0),
+        };
+        // 尺寸差超过 2%：能继续，但必须当面说清楚（标注会跟着缩放走形）
+        let size_warn = old_dims
+            .first()
+            .map(|(w, h)| {
+                let dw = (w - first.0).abs() / w.max(1.0);
+                let dh = (h - first.1).abs() / h.max(1.0);
+                dw > 0.02 || dh > 0.02
+            })
+            .unwrap_or(false);
+
+        drop(guard);
+        // ---- 从这里开始换：只动"底图"这一侧 ----
+        self.doc_path = Some(path.to_path_buf());
+        self.working = None; // 内存工作副本必须重建，否则 Ctrl+S 存的是旧页
+        self.page_count = count;
+        self.page_dims.clear();
+        self.page_dims.resize(count, first);
+        self.dims_known.clear();
+        self.dims_known.resize(count, false);
+        if count > 0 {
+            self.dims_known[0] = true;
+        }
+        self.page_index = keep_index.min(count.saturating_sub(1));
+        self.page_textures.clear();
+        self.region_tex.clear();
+        self.region_requested.clear();
+        self.render_retry_at.clear();
+        self.render_failed.clear();
+        self.requested.clear();
+        self.region_unavailable = false;
+        self.region_sent_at = None;
+        self.region_hard_fail = false;
+        self.region_stall = 0;
+        self.region_wait_s = 3.0;
+        self.pdf_annots_scanned.clear();
+        self.pdf_annot_colors = None;
+        self.chars_cache.clear();
+        self.textsel.clear();
+        self.doc_gen = self.doc_gen.wrapping_add(1);
+
+        let doc = std::sync::Arc::new(doc);
+        self.renderer.set_doc(doc.clone());
+        let src = self.region_src();
+        self.renderer.set_src(src.clone());
+        self.region_renderer.set_src(src);
+        self.sidebar.set_document(&doc, ctx);
+        self.doc = Some(doc);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.title = Self::tab_title(path);
+            tab.path = Some(path.to_path_buf());
+        }
+        // 保存落到新底图旁边（同名侧车）；那边已经有别人的项目文件就提醒一句
+        let sidecar = path.with_extension("kurisu.json");
+        let existed = sidecar.exists();
+        self.save_path = Some(sidecar);
+        self.save_dirty = None;
+
+        if size_warn {
+            self.toast(format!(
+                "底图已替换，但页面尺寸和原来差了 {}%——标注会跟着缩放，检查一下位置",
+                ((first.0 - old_dims[0].0).abs() / old_dims[0].0.max(1.0) * 100.0).round() as i32
+            ));
+        } else if existed {
+            self.toast("底图已替换（注意：新文件旁边已有项目文件，保存会覆盖它）");
+        } else {
+            self.toast(format!("底图已替换：{}", path.display()));
+        }
+        self.request_render();
     }
 
     /// 取某页的**准确**尺寸（懒加载：打开时只问过第一页，其余按第一页估）。
@@ -5505,6 +5623,34 @@ impl PdfApp {
                 && !ANNOT_DEMO_SEEDED.load(std::sync::atomic::Ordering::Relaxed)
             {
                 demo::seed(self, which.trim());
+            }
+        }
+        // 截图核对用：先加两条标注，再把底图换成 KURISU_REPLACE_DEMO 指定的 PDF
+        // （验证"标注留在原地"这条路）
+        if let Ok(p) = std::env::var("KURISU_REPLACE_DEMO") {
+            if self.doc_path.is_some()
+                && !REPLACE_DEMO_SEEDED.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                REPLACE_DEMO_SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.annot.add(
+                    0,
+                    Shape::Rect {
+                        a: Pt::new(80.0, 560.0),
+                        b: Pt::new(300.0, 700.0),
+                    },
+                    Style::default(),
+                );
+                let mut ts = Style::default();
+                ts.font_size = 20.0;
+                self.annot.add(
+                    0,
+                    Shape::Text {
+                        pos: Pt::new(80.0, 520.0),
+                        text: "这条批注应该留在原地".into(),
+                    },
+                    ts,
+                );
+                self.replace_base(std::path::Path::new(p.trim()), &ctx);
             }
         }
         // 截图核对用：打开自动编号（KURISU_SEQ_DEMO=1），配合 KURISU_DEMO 的标签一起看

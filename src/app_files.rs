@@ -409,6 +409,24 @@ impl PdfApp {
         }
     }
 
+    /// 「替换底图…」：选一份新的 PDF 当底图，标注留在原地。
+    pub(crate) fn replace_base_dialog(&mut self, ctx: &egui::Context) {
+        let dir = self
+            .doc_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let Some(path) = rfd::FileDialog::new()
+            .set_directory(&dir)
+            .add_filter("PDF", &["pdf"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.replace_base(&path, ctx);
+    }
+
     /// 底图转灰度：把颜色真的写进一份新 PDF（别的阅读器打开也是灰的）。
     ///
     /// 只处理底图内容，**不动标注**：标注是分开存、分开写的外观流，
