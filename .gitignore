@@ -36,3 +36,8 @@
 .vscode/
 .idea/
 testrun/
+
+# 插入图片的本体（跟着 PDF 走，属于用户数据，不进仓库）
+*.kurisu-assets/
+# 标注侧车（测试时会在仓库根目录生成）
+/*.kurisu.json
