@@ -478,6 +478,30 @@ impl PdfApp {
         self.toast("图片已插入（拖动角点缩放；属性栏「更多」里可改叠加方式）");
     }
 
+    /// 导入一个符号文件到图库，并拷进程序目录的 `symbols/`。
+    pub(crate) fn import_symbol_file(&mut self) {
+        let Some(src) = rfd::FileDialog::new()
+            .add_filter("图库符号", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match self.symbols.import_file(&src) {
+            Ok(0) => self.toast("这个文件里的符号 id 都已经存在了"),
+            Ok(n) => {
+                // 拷一份到 symbols/：不然关了程序就没了（库是启动时从目录读的）
+                if let Some(dir) = kurisupdf::symbols::SymbolLibrary::dir_near_exe() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Some(name) = src.file_name() {
+                        let _ = std::fs::copy(&src, dir.join(name));
+                    }
+                }
+                self.toast(format!("已导入 {n} 个符号"));
+            }
+            Err(e) => self.toast(e),
+        }
+    }
+
     /// 「替换底图…」：选一份新的 PDF 当底图，标注留在原地。
     pub(crate) fn replace_base_dialog(&mut self, ctx: &egui::Context) {
         let dir = self

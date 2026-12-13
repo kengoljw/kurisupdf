@@ -515,6 +515,78 @@ impl PdfApp {
         self.show_shortcuts = open;
     }
 
+    /// 「存进图库」：名字 / 分类确认一下就写进 `symbols/`。
+    pub(crate) fn capture_symbol_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.capture_symbol.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut commit = false;
+        let mut cancel = false;
+        egui::Window::new("存进图库")
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(egui::pos2(430.0, 220.0))
+            .default_width(300.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "把选中的 {} 个图形存成一个符号（归一化到 0~1，任何尺寸都能用）",
+                        self.annot.selected_ids().len()
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.name)
+                            .desired_width(190.0)
+                            .hint_text("例如：单扇防火门"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("编号");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.id)
+                            .desired_width(190.0)
+                            .hint_text("user-door-1"),
+                    )
+                    .on_hover_text("写进侧车的标识；改了图库内容别复用旧编号");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("分类");
+                    egui::ComboBox::from_id_salt("capture_cat")
+                        .selected_text(dlg.category.label())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for c in kurisupdf::symbols::SymbolCategory::ALL {
+                                ui.selectable_value(&mut dlg.category, c, c.label());
+                            }
+                        });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("存进图库").clicked() {
+                        commit = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if commit {
+            self.capture_symbol = Some(dlg);
+            self.commit_capture_symbol();
+        } else if cancel || !open {
+            // 取消：什么都不做
+        } else {
+            self.capture_symbol = Some(dlg);
+        }
+    }
+
     /// 建筑图库：按分类列出符号，点一下选中、再点画布落位。
     pub(crate) fn symbols_window(&mut self, ctx: &egui::Context) {
         if !self.show_symbols {
@@ -535,6 +607,25 @@ impl PdfApp {
             .default_pos(pos)
             .default_width(288.0)
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let has_sel = !self.annot.selected_ids().is_empty();
+                    if ui
+                        .button("从选中图形存入…")
+                        .on_hover_text("把画布上选中的图形归一化成图库符号")
+                        .clicked()
+                        && has_sel
+                    {
+                        self.begin_capture_symbol();
+                    }
+                    if ui
+                        .button("导入…")
+                        .on_hover_text("读一个 .kurisu-symbol.json 进来")
+                        .clicked()
+                    {
+                        self.import_symbol_file();
+                    }
+                });
+                ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .selectable_label(cat.is_none(), "全部")

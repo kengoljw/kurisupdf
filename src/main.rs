@@ -779,6 +779,34 @@ impl ScaleRefPick {
     }
 }
 
+/// 把名字压成文件名友好的 slug（只留字母数字、短横线），并避免和已有 id 撞。
+fn new_symbol_slug(name: &str, lib: &kurisupdf::symbols::SymbolLibrary) -> String {
+    let mut base: String = name
+        .chars()
+        // 只留 ASCII：编号会变成文件名，换到别的系统/工具链上也别出乱码
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect::<String>()
+        .to_lowercase();
+    if base.is_empty() {
+        base = "sym".to_string();
+    }
+    let mut n = 1;
+    let mut id = base.clone();
+    while lib.get(&id).is_some() {
+        n += 1;
+        id = format!("{base}-{n}");
+    }
+    id
+}
+
+/// 「存进图库」弹窗：把选中的标注抽成一个符号。
+pub(crate) struct CaptureSymbolDialog {
+    pub id: String,
+    pub name: String,
+    pub category: kurisupdf::symbols::SymbolCategory,
+}
+
 /// 文字编辑弹窗状态。
 pub(crate) struct TextEditor {
     id: u64,
@@ -820,6 +848,10 @@ fn demo_stamp_png() -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())?;
     Ok(out)
 }
+
+/// 存进图库的演示只做一次（`KURISU_CAPTURE_DEMO`）。
+static CAPTURE_DEMO_SEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// 按参考点缩放的演示只做一次（`KURISU_SCALE_DEMO`）。
 static SCALE_DEMO_SEEDED: std::sync::atomic::AtomicBool =
@@ -1589,6 +1621,8 @@ struct PdfApp {
     calib_first: Option<(usize, Pt)>,
     /// 按参考点缩放：正在点选的三个点
     scale_ref: Option<ScaleRefPick>,
+    /// 「存进图库」弹窗
+    capture_symbol: Option<CaptureSymbolDialog>,
     /// 已经写过"干净退出"标记（关窗那一帧只写一次）
     clean_exit_saved: bool,
     /// 上次写出去的会话 JSON（一样就不重复写盘）＋ 上次写盘时刻
@@ -1781,7 +1815,18 @@ impl PdfApp {
             scroll_y: 0.0,
             renderer: render::Renderer::new(),
             region_renderer: render::RegionRenderer::new(),
-            symbols: kurisupdf::symbols::SymbolLibrary::builtin(),
+            symbols: {
+                // 内置几个当示例，再叠加程序目录 symbols/ 里的（用户存进去的）
+                let mut lib = kurisupdf::symbols::SymbolLibrary::builtin();
+                if let Some(dir) = kurisupdf::symbols::SymbolLibrary::dir_near_exe() {
+                    if let Ok(n) = lib.load_dir(&dir) {
+                        if n > 0 && std::env::var("KURISU_TIMING").is_ok() {
+                            eprintln!("TIMING 图库载入 {n} 个符号：{}", dir.display());
+                        }
+                    }
+                }
+                lib
+            },
             page_textures: HashMap::new(),
             region_tex: HashMap::new(),
             region_requested: HashMap::new(),
@@ -1817,6 +1862,7 @@ impl PdfApp {
             show_pdf_annots: true,
             calib_first: None,
             scale_ref: None,
+            capture_symbol: None,
             clean_exit_saved: false,
             session_json: None,
             session_at: None,
@@ -3436,6 +3482,88 @@ impl PdfApp {
             self.switch_tab(active);
         }
         self.toast(format!("上次没有正常退出，已恢复 {n} 个标签页"));
+    }
+
+    /// 打开「存进图库」：把选中的标注（多选也行）抽成一个符号。
+    fn begin_capture_symbol(&mut self) {
+        let ids = self.annot.selected_ids();
+        if ids.is_empty() {
+            self.toast("先选中要存成符号的图形（可多选）");
+            return;
+        }
+        // 默认值：用第一段文字当名字，没有就叫「符号 N」
+        let n = self.symbols.len() + 1;
+        let name = ids
+            .iter()
+            .filter_map(|id| self.annot.get(*id))
+            .find_map(|a| {
+                a.shape
+                    .text()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| t.trim().to_string())
+            })
+            .unwrap_or_else(|| format!("符号 {n}"));
+        let id = format!("user-{}", new_symbol_slug(&name, &self.symbols));
+        self.capture_symbol = Some(CaptureSymbolDialog {
+            id,
+            name,
+            category: kurisupdf::symbols::SymbolCategory::Other,
+        });
+    }
+
+    /// 把弹窗里确认的符号真的存进图库（程序目录的 symbols/）。
+    fn commit_capture_symbol(&mut self) {
+        let Some(dlg) = self.capture_symbol.take() else {
+            return;
+        };
+        let ids = self.annot.selected_ids();
+        let items: Vec<&kurisupdf::annotations::Annotation> =
+            ids.iter().filter_map(|id| self.annot.get(*id)).collect();
+        if items.is_empty() {
+            self.toast("选中的图形已经不在了");
+            return;
+        }
+        let id = if dlg.id.trim().is_empty() {
+            format!("user-{}", new_symbol_slug(&dlg.name, &self.symbols))
+        } else {
+            dlg.id.trim().to_string()
+        };
+        let name = if dlg.name.trim().is_empty() {
+            id.clone()
+        } else {
+            dlg.name.trim().to_string()
+        };
+        let (def, skipped) = kurisupdf::symbols::SymbolDef::from_annotations(
+            &items,
+            id.clone(),
+            name,
+            dlg.category,
+        );
+        if def.paths.is_empty() && def.texts.is_empty() {
+            self.toast("这些图形抽不出符号（测量/尺寸/图片不能进图库）");
+            return;
+        }
+        // 存到程序目录的 symbols/：绿色版跟着 exe 走，换机器拷走就还在
+        let dir = kurisupdf::symbols::SymbolLibrary::dir_near_exe()
+            .unwrap_or_else(|| std::path::PathBuf::from("symbols"));
+        match def.save_to_dir(&dir) {
+            Ok(path) => {
+                let added = self.symbols.add(def);
+                self.pending_symbol = Some(id.clone());
+                self.show_symbols = true;
+                self.toast(if added {
+                    format!("已存进图库：{id}{}（点画布即可放置）", if skipped > 0 {
+                        format!("，跳过 {skipped} 个不适合的图形")
+                    } else {
+                        String::new()
+                    })
+                } else {
+                    format!("这个 id 已经有符号了，换一个名字")
+                });
+                let _ = path;
+            }
+            Err(e) => self.toast(e),
+        }
     }
 
     /// 开始「按参考点缩放」：先要求点基点，再点两个参考点。
@@ -6053,6 +6181,37 @@ impl PdfApp {
                 }
             }
         }
+        // 截图核对用：画三笔再打开「存进图库」弹窗（KURISU_CAPTURE_DEMO=1）
+        if std::env::var("KURISU_CAPTURE_DEMO").is_ok()
+            && !CAPTURE_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut st = Style::default();
+            st.fill = Some([230, 200, 170]);
+            st.fill_alpha = 90;
+            self.annot.add(
+                0,
+                Shape::Rect {
+                    a: Pt::new(150.0, 420.0),
+                    b: Pt::new(320.0, 560.0),
+                },
+                st,
+            );
+            self.annot.add(
+                0,
+                Shape::Line {
+                    a: Pt::new(150.0, 560.0),
+                    b: Pt::new(320.0, 420.0),
+                    bulge: 0.0,
+                },
+                Style::default(),
+            );
+            let ids: Vec<u64> = self.annot.items.iter().map(|a| a.id).collect();
+            self.annot.selected = ids.last().copied();
+            ids.iter().for_each(|id| {
+                self.annot.multi.insert(*id);
+            });
+            self.begin_capture_symbol();
+        }
         // 截图核对用：把 KURISU_IMAGE_DEMO 指定的图片插进来（正片叠底）
         if let Ok(p) = std::env::var("KURISU_IMAGE_DEMO") {
             if let Some(pdf) = self.doc_path.clone() {
@@ -6168,6 +6327,7 @@ impl PdfApp {
         self.text_editor_window(&ctx);
         self.calib_window(&ctx);
         self.symbols_window(&ctx);
+        self.capture_symbol_window(&ctx);
         self.settings_window(&ctx);
         self.shortcuts_window(&ctx);
         self.close_confirm_window(&ctx);
@@ -7025,6 +7185,7 @@ mod dash_tests {
             show_pdf_annots: true,
             calib_first: None,
             scale_ref: None,
+            capture_symbol: None,
             clean_exit_saved: false,
             session_json: None,
             session_at: None,

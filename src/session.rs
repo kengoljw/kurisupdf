@@ -45,6 +45,7 @@ pub fn path() -> std::path::PathBuf {
 }
 
 /// 读上次会话；文件不在/坏了都当"没有"，绝不因此拦着程序启动。
+#[allow(dead_code)]
 pub fn load() -> Option<Session> {
     load_from(&path())
 }

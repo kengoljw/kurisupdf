@@ -129,6 +129,8 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `KURISU_SNAPSHOT=<png>` | 第 20 帧截图并保存，**存完立刻退出**；窗口默认挪到屏幕外、不抢焦点（`ctx.request_screenshot`，不是读 framebuffer） |
 | `KURISU_SNAPSHOT_ONSCREEN=1` | 让截图窗口留在屏幕上（调试窗口本身的摆放时用） |
 | `KURISU_NO_THUMBS=1` | 不生成侧栏缩略图（二分"是不是并发崩"用） |
+| `KURISU_CAPTURE_DEMO=1` | 画一个矩形+对角线并打开「存进图库」弹窗（核对归一化/命名界面） |
+| `KURISU_SYMBOLS=1` | 启动就打开建筑图库面板 |
 | `KURISU_NO_RESTORE=1` | 不恢复上次会话（核对"空启动"用） |
 | `KURISU_SCALE_DEMO=1` | 插一张图章图并把「按参考点缩放」点到第二步（配 `KURISU_CURSOR` 看橡皮线/预览框） |
 | `KURISU_IMAGE_DEMO=<png>` | 把这张图按正片叠底插进当前页（核对图片渲染与叠加） |

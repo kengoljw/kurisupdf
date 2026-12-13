@@ -315,6 +315,18 @@ impl PdfApp {
                     self.show_symbols = !self.show_symbols;
                     ui.close();
                 }
+                if icons::menu_item(
+                    ui,
+                    "save_as",
+                    "存进图库…（把选中图形做成符号）",
+                    false,
+                    !self.annot.selected_ids().is_empty(),
+                )
+                .clicked()
+                {
+                    self.begin_capture_symbol();
+                    ui.close();
+                }
                 if icons::menu_item(ui, "fit_height", "适合高度", false, true).clicked() {
                     let h = (self.last_viewport.height() - 40.0).max(100.0);
                     self.fit_height(h);

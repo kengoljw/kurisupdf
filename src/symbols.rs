@@ -117,6 +117,118 @@ impl SymbolDef {
         )
     }
 
+    /// 把图纸上选中的标注「抽」成一个符号定义。
+    ///
+    /// 用途：图纸上画得好的一个门窗画法，直接存进图库，以后别的图纸也能用。
+    ///
+    /// 归一化到 0..1（y 向上），所以同一份符号在任何尺寸、任何比例尺下都对。
+    /// 不认识的形状（测量、尺寸标注、图片、其它符号）会跳过并计数——宁缺毋滥，
+    /// 把尺寸标注塞进图库只会得到一堆莫名其妙的线。
+    pub fn from_annotations(
+        items: &[&crate::annotations::Annotation],
+        id: String,
+        name: String,
+        category: SymbolCategory,
+    ) -> (SymbolDef, usize) {
+        use crate::annotations::Shape;
+        // 所有选中标注的合并包围盒：归一化用它当参照系
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for a in items {
+            let (p0, p1) = a.shape.bounds();
+            min_x = min_x.min(p0.x);
+            min_y = min_y.min(p0.y);
+            max_x = max_x.max(p1.x);
+            max_y = max_y.max(p1.y);
+        }
+        let (w, h) = ((max_x - min_x).max(1e-3), (max_y - min_y).max(1e-3));
+        // 等比归一化：取长边当 1，短边按比例——否则符号会被拉变形
+        let scale = w.max(h);
+        let u = |p: crate::annotations::Pt| {
+            (
+                (p.x - min_x) / scale,
+                // PDF 的 y 向上，符号坐标也是 y 向上，所以不减反
+                (p.y - min_y) / scale,
+            )
+        };
+
+        let mut paths = Vec::new();
+        let mut texts = Vec::new();
+        let mut skipped = 0usize;
+        for a in items {
+            match &a.shape {
+                Shape::Rect { a: p, b: q } => {
+                    let (x0, x1) = (p.x.min(q.x), p.x.max(q.x));
+                    let (y0, y1) = (p.y.min(q.y), p.y.max(q.y));
+                    paths.push(SymbolPath::outline(
+                        vec![
+                            u(crate::annotations::Pt::new(x0, y0)),
+                            u(crate::annotations::Pt::new(x1, y0)),
+                            u(crate::annotations::Pt::new(x1, y1)),
+                            u(crate::annotations::Pt::new(x0, y1)),
+                        ],
+                        a.style.fill.is_some(),
+                    ));
+                }
+                Shape::Ellipse { a: p, b: q } => {
+                    let (cx, cy) = ((p.x + q.x) * 0.5, (p.y + q.y) * 0.5);
+                    let (rx, ry) = ((q.x - p.x).abs() * 0.5, (q.y - p.y).abs() * 0.5);
+                    let pts = (0..24)
+                        .map(|i| {
+                            let t = i as f32 / 24.0 * std::f32::consts::TAU;
+                            u(crate::annotations::Pt::new(cx + rx * t.cos(), cy + ry * t.sin()))
+                        })
+                        .collect();
+                    paths.push(SymbolPath::outline(pts, a.style.fill.is_some()));
+                }
+                Shape::Line { a: p, b: q, bulge } | Shape::Arrow { a: p, b: q, bulge } => {
+                    let pts = Shape::sample_arc(*p, *q, *bulge);
+                    paths.push(SymbolPath::line(pts.into_iter().map(u).collect()));
+                }
+                Shape::Polyline { points, .. } | Shape::Freehand { points } => {
+                    paths.push(SymbolPath::line(points.iter().map(|p| u(*p)).collect()));
+                }
+                Shape::Polygon { points, .. } => {
+                    paths.push(SymbolPath::outline(
+                        points.iter().map(|p| u(*p)).collect(),
+                        a.style.fill.is_some(),
+                    ));
+                }
+                Shape::Text { pos, text } | Shape::Label { pos, text, .. } => {
+                    let (uw, _) = u(*pos);
+                    texts.push(SymbolText {
+                        at: (uw, u(*pos).1),
+                        text: text.clone(),
+                        size_ratio: 0.12,
+                    });
+                }
+                // 测量/尺寸/文字标记/图片/嵌套符号：不适合进图库
+                _ => skipped += 1,
+            }
+        }
+
+        let def = SymbolDef {
+            id,
+            name,
+            category,
+            tags: Vec::new(),
+            paths,
+            texts,
+        };
+        (def, skipped)
+    }
+
+    /// 写成一个符号文件（`symbols/<id>.kurisu-symbol.json`）。
+    pub fn save_to_dir(&self, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了图库目录：{e}"))?;
+        let path = dir.join(format!("{}.kurisu-symbol.json", self.id));
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("写符号文件失败：{e}"))?;
+        Ok(path)
+    }
+
     /// 把归一化路径放到 `a`–`b` 指定的矩形里（PDF 坐标，y 向上），
     /// 再绕矩形中心旋转 `rot` 弧度。返回 (点集, 闭合, 填充)。
     pub fn place(&self, a: Pt, b: Pt, rot: f32) -> Vec<(Vec<Pt>, bool, bool)> {
@@ -277,6 +389,32 @@ impl SymbolLibrary {
             } else {
                 return Err(format!("{path:?} 不是合法的符号定义"));
             }
+        }
+        Ok(n)
+    }
+
+    /// 图库目录：程序目录下的 `symbols/`（绿色版：跟着 exe 走，拷走就在）。
+    pub fn dir_near_exe() -> Option<std::path::PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        Some(exe.parent()?.join("symbols"))
+    }
+
+    /// 从一个文件里读符号并加进库（导入单个 `.kurisu-symbol.json`）。
+    pub fn import_file(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path:?}: {e}"))?;
+        let mut n = 0;
+        if let Ok(list) = serde_json::from_str::<Vec<SymbolDef>>(&text) {
+            for d in list {
+                if self.add(d) {
+                    n += 1;
+                }
+            }
+        } else if let Ok(def) = serde_json::from_str::<SymbolDef>(&text) {
+            if self.add(def) {
+                n += 1;
+            }
+        } else {
+            return Err(format!("{path:?} 不是合法的符号定义"));
         }
         Ok(n)
     }
@@ -451,5 +589,115 @@ mod tests {
         let text = serde_json::to_string(&d).unwrap();
         let back: SymbolDef = serde_json::from_str(&text).unwrap();
         assert_eq!(back, d, "序列化要能原样回来（图库文件就是它）");
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use crate::annotations::{Annotation, Shape, Style};
+
+    fn note(shape: Shape, page: usize) -> Annotation {
+        Annotation {
+            id: 1,
+            page,
+            shape,
+            style: Style::default(),
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::default(),
+        }
+    }
+
+    #[test]
+    fn capturing_a_drawing_normalizes_to_unit_box() {
+        // 图纸上画的一扇门：一个 900×900 的方框 + 一条斜线
+        let rect = note(
+            Shape::Rect {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(1000.0, 1000.0),
+            },
+            0,
+        );
+        let line = note(
+            Shape::Line {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(1000.0, 1000.0),
+                bulge: 0.0,
+            },
+            0,
+        );
+        let (def, skipped) =
+            SymbolDef::from_annotations(&[&rect, &line], "my-door".to_string(), "我的门".into(), SymbolCategory::Door);
+        assert_eq!(skipped, 0, "这两种形状都该收下");
+        assert_eq!(def.paths.len(), 2);
+        assert_eq!(def.id, "my-door");
+        // 归一化到 0..1，且长边是 1
+        for path in &def.paths {
+            for (u, v) in &path.points {
+                assert!((0.0..=1.0).contains(u), "u 越界：{u}");
+                assert!((0.0..=1.0).contains(v), "v 越界：{v}");
+            }
+        }
+        assert!(def.paths[0].closed, "矩形是闭合轮廓");
+        assert!(!def.paths[1].closed, "直线不是闭合的");
+    }
+
+    #[test]
+    fn non_unit_aspect_keeps_proportions() {
+        // 200×400 的竖长条：归一化后仍是 1:2，不该被拉成正方形
+        let rect = note(
+            Shape::Rect {
+                a: Pt::new(0.0, 0.0),
+                b: Pt::new(200.0, 400.0),
+            },
+            0,
+        );
+        let (def, _) =
+            SymbolDef::from_annotations(&[&rect], "tall".to_string(), "竖条".into(), SymbolCategory::Other);
+        let pts = &def.paths[0].points;
+        let (max_u, max_v) = pts
+            .iter()
+            .fold((0.0f32, 0.0f32), |(u, v), p| (u.max(p.0), v.max(p.1)));
+        assert!((max_u - 0.5).abs() < 1e-3, "宽只剩一半：{max_u}");
+        assert!((max_v - 1.0).abs() < 1e-3, "高是满的：{max_v}");
+    }
+
+    #[test]
+    fn measurements_and_images_are_skipped() {
+        let m = note(Shape::MeasureLen {
+            points: vec![Pt::new(0.0, 0.0), Pt::new(50.0, 0.0)],
+        }, 0);
+        let img = note(Shape::Image {
+            asset: "abc".into(),
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(10.0, 10.0),
+        }, 0);
+        let (def, skipped) =
+            SymbolDef::from_annotations(&[&m, &img], "x".to_string(), "x".into(), SymbolCategory::Other);
+        assert_eq!(skipped, 2, "测量和图片不该进图库");
+        assert!(def.paths.is_empty());
+    }
+
+    #[test]
+    fn saved_symbol_can_be_loaded_back() {
+        // 目录名要和别的测试区分开：并行跑时共用一个目录会互相干扰
+        let dir = std::env::temp_dir().join(format!("kurisu_sym_capture_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rect = note(Shape::Rect { a: Pt::new(0.0, 0.0), b: Pt::new(10.0, 10.0) }, 0);
+        let (def, _) = SymbolDef::from_annotations(&[&rect], "roundtrip".to_string(), "往返".into(), SymbolCategory::Sanitary);
+        let path = def.save_to_dir(&dir).expect("应该能存");
+        assert!(path.exists());
+
+        let mut lib = SymbolLibrary::new();
+        assert_eq!(lib.import_file(&path).expect("应该能读"), 1);
+        let back = lib.get("roundtrip").expect("读回来应该有");
+        assert_eq!(back.name, "往返");
+        assert_eq!(back.category, SymbolCategory::Sanitary);
+        assert_eq!(back.paths.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
