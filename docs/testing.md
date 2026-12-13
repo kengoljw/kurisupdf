@@ -132,6 +132,8 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `KURISU_DRAG_DEMO=1` | 假装正从图库拖一个符号（配 `KURISU_CURSOR` 看半透明预览） |
 | `KURISU_CAPTURE_DEMO=1` | 画一个矩形+对角线并打开「存进图库」弹窗（核对归一化/命名界面） |
 | `KURISU_SYMBOLS=1` | 启动就打开建筑图库面板 |
+| `KURISU_SEARCH=<词>` | 打开就搜这个词（配 `KURISU_TIMING` 看"首次抽取 vs 二次命中"耗时） |
+| `KURISU_SEARCH2=<词>` | 第一次搜完再接一个词（验证文本层已缓存、只剩纯匹配） |
 | `KURISU_NO_RESTORE=1` | 不恢复上次会话（核对"空启动"用） |
 | `KURISU_SCALE_DEMO=1` | 插一张图章图并把「按参考点缩放」点到第二步（配 `KURISU_CURSOR` 看橡皮线/预览框） |
 | `KURISU_IMAGE_DEMO=<png>` | 把这张图按正片叠底插进当前页（核对图片渲染与叠加） |

@@ -590,7 +590,13 @@ impl PdfApp {
                 )
                 .on_hover_text("回车跳到下一个，Esc 清除");
                 // TextEdit 变化后由 trigger_search 触发检索
-                if self.search.has_results() {
+                if self.search.pending {
+                    ui.label(
+                        egui::RichText::new("搜索中…")
+                            .small()
+                            .weak(),
+                    );
+                } else if self.search.has_results() {
                     let r = icons::button(ui, "close", "清除搜索结果", true, false, ICON_BTN);
                     ui.label(egui::RichText::new(format!(
                         "{} / {}",

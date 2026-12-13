@@ -849,6 +849,27 @@ fn demo_stamp_png() -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// 搜索演示的"发过一次/报过一次"标记。
+struct SearchDemo(std::sync::atomic::AtomicU8);
+impl SearchDemo {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(0))
+    }
+    fn done(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) & 1 == 1
+    }
+    fn set_done(&self) {
+        self.0.fetch_or(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn reported(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) & 2 == 2
+    }
+    fn set_reported(&self) {
+        self.0.fetch_or(2, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+static SEARCH_DEMO: SearchDemo = SearchDemo::new();
+
 /// 存进图库的演示只做一次（`KURISU_CAPTURE_DEMO`）。
 static CAPTURE_DEMO_SEEDED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1611,6 +1632,8 @@ struct PdfApp {
     show_sidebar: bool,
     continuous_mode: bool,
     search: search::SearchState,
+    /// 后台搜索线程（文本层缓存按 doc_gen 失效）
+    search_service: search::SearchService,
     /// 标注集合与工具状态
     annot: AnnotStore,
     /// 交互临时状态
@@ -1871,6 +1894,7 @@ impl PdfApp {
             // 可用 KURISU_CONTINUOUS=1 强制以连续模式启动（调试用）
             continuous_mode: std::env::var("KURISU_CONTINUOUS").map(|v| v == "1").unwrap_or(false),
             search: search::SearchState::new(),
+            search_service: search::SearchService::new(),
             annot,
             drag: None,
             text_editor: None,
@@ -3640,6 +3664,44 @@ impl PdfApp {
                 let _ = path;
             }
             Err(e) => self.toast(e),
+        }
+    }
+
+    /// 把当前搜索词投给后台线程（空词直接清空结果）。
+    pub(crate) fn search_submit(&mut self, ctx: &egui::Context) {
+        let query = self.search.query.trim().to_string();
+        if query.is_empty() {
+            self.search.clear();
+            self.search.pending = false;
+            self.search.trigger_search = false;
+            return;
+        }
+        self.search.mark_issued(&query);
+        let tag = self.search.last_tag();
+        let gen = self.doc_gen;
+        let ci = true; // 大小写不敏感：图纸编号、图名经常大小写混着写
+        let doc = self.doc.clone();
+        self.search_service.run(doc, gen, query, ci, tag);
+        ctx.request_repaint();
+    }
+
+    /// 收后台搜索结果（过期代次/过期搜索词自动丢）。
+    fn poll_search(&mut self, ctx: &egui::Context) {
+        while let Some(reply) = self.search_service.poll() {
+            if reply.gen != self.doc_gen {
+                continue;
+            }
+            let ms = self
+                .search
+                .issued_at
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(0);
+            self.search.apply_reply(&reply);
+            self.search.trigger_search = false;
+            if std::env::var("KURISU_TIMING").is_ok() {
+                eprintln!("SEARCH 「{}」{}ms，命中 {} 处", reply.query, ms, reply.hits.len());
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -6177,6 +6239,7 @@ impl PdfApp {
                 _ => {}
             }
         }
+        self.poll_search(&ctx);
         // 会话快照：状态变了才写盘，且最多 2 秒一次（崩了/被强杀之后能原样回来）
         self.save_session_throttled(false);
         // 点窗口关闭：有没保存的页面改动就先问一句
@@ -6358,6 +6421,29 @@ impl PdfApp {
                             self.scale_ref = Some(pick);
                         }
                     }
+                }
+            }
+        }
+        // 截图核对用：KURISU_SEARCH=<词> 打开就搜（顺便量"首次抽取 vs 二次命中"）
+        if let Ok(q) = std::env::var("KURISU_SEARCH") {
+            if self.doc.is_some() && !SEARCH_DEMO.done() {
+                self.search.query = q.clone();
+                self.search.trigger_search = true;
+                self.search.skip_debounce(); // 截图时不等 300ms
+                SEARCH_DEMO.set_done();
+            }
+            // 结果回来了就打在日志里（KURISU_TIMING/REGION_LOG 都能看见）
+            if self.search.has_results() && !SEARCH_DEMO.reported() {
+                SEARCH_DEMO.set_reported();
+                eprintln!(
+                    "SEARCH 命中 {} 处（共 {} 页）",
+                    self.search.hits.len(),
+                    self.page_count
+                );
+                // 第二个词：文本层已经建好，这一次应该只剩纯匹配的耗时
+                if let Ok(q2) = std::env::var("KURISU_SEARCH2") {
+                    self.search.query = q2;
+                    self.search.skip_debounce();
                 }
             }
         }
@@ -7368,6 +7454,7 @@ mod dash_tests {
             show_sidebar: false,
             continuous_mode: false,
             search: search::SearchState::new(),
+            search_service: search::SearchService::new(),
             annot: AnnotStore::new(),
             drag: None,
             bench: None,

@@ -1072,10 +1072,13 @@ impl PdfApp {
         }
     }
     pub(crate) fn viewer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.search.trigger_search {
-            if let Some(doc) = &self.doc {
-                self.search.perform_search(doc, ctx);
-            }
+        // 搜索：输入变了才重搜（300ms 防抖），实际抽取/匹配在后台线程做，
+        // 主线程一帧都不等——密集图纸首次数秒也不会把界面冻住。
+        if self.search.query_changed() {
+            self.search.trigger_search = true;
+        }
+        if self.search.trigger_search && self.search.should_run_now() {
+            self.search_submit(ctx);
         }
 
         // 侧边栏必须先于中央面板声明，才能正确占用左侧空间

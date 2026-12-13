@@ -19,4 +19,5 @@ pub mod render;
 pub mod snap;
 pub mod softrender;
 pub mod symbols;
+pub mod textlayer;
 pub mod theme;
