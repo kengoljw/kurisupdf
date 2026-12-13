@@ -263,6 +263,11 @@ impl PdfApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.pending_symbol.is_some() {
             self.pending_symbol = None;
         }
+        // Esc：退出"按参考点缩放"的取点
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.scale_ref.is_some() {
+            self.scale_ref = None;
+            self.toast("已取消按参考点缩放");
+        }
     }
 
     /// 画布右键菜单的内容（抽出来是为了能单独预览/测试，避免菜单项和动作脱节）。

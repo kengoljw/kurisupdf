@@ -69,6 +69,8 @@ pub(crate) struct DocState {
     pub(crate) annot: AnnotStore,
     pub(crate) text_editor: Option<TextEditor>,
     pub(crate) calib_first: Option<(usize, Pt)>,
+    /// 按参考点缩放：正在点选的三步（基点 → 参考点 1 → 参考点 2）
+    pub(crate) scale_ref: Option<crate::ScaleRefPick>,
     pub(crate) calib_dialog: Option<(usize, Pt, Pt, String)>,
     pub(crate) save_path: Option<std::path::PathBuf>,
     pub(crate) save_dirty: Option<std::time::Instant>,

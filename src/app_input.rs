@@ -65,6 +65,12 @@ impl PdfApp {
         let Some(pt) = self.screen_to_pdf(page, pos, avail) else {
             return false;
         };
+        // 按参考点缩放：连点三下（基点 → 参考点 1 → 参考点 2），和当前工具无关。
+        // 放在最前面：这三下只用来量长度，不该同时去选别的标注或落新图形。
+        if pressed && self.scale_ref.is_some() {
+            self.scale_ref_click(page, pt);
+            return true;
+        }
         // 图库里选了符号：这一次点按就是在图上落一个（保持选中，方便连续放）
         if pressed {
             if let Some(id) = self.pending_symbol.clone() {

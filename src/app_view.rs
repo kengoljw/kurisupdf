@@ -1344,6 +1344,94 @@ impl PdfApp {
                     }
                 }
             }
+            // 按参考点缩放：基点、参考点 1、两点连线和缩放预览
+            if let Some(pick) = self.scale_ref.clone() {
+                let accent = egui::Color32::from_rgb(40, 130, 200);
+                let font = egui::FontId::proportional(11.0);
+                let pick_page = self.annot.get(pick.id).map(|a| a.page).unwrap_or(0);
+                if let Some(base) = pick.base {
+                    if let Some(sb) = self.pdf_to_screen(pick_page, base, avail) {
+                        // 基点：双圈 + 十字，和吸附提示区分开
+                        painter.circle_stroke(sb, 5.0, egui::Stroke::new(1.6, accent));
+                        painter.circle_stroke(sb, 8.5, egui::Stroke::new(1.0, accent));
+                        painter.line_segment(
+                            [sb - egui::vec2(12.0, 0.0), sb + egui::vec2(12.0, 0.0)],
+                            egui::Stroke::new(1.0, accent),
+                        );
+                        painter.line_segment(
+                            [sb - egui::vec2(0.0, 12.0), sb + egui::vec2(0.0, 12.0)],
+                            egui::Stroke::new(1.0, accent),
+                        );
+                        painter.text(
+                            sb + egui::vec2(11.0, -16.0),
+                            egui::Align2::LEFT_TOP,
+                            "基点",
+                            font.clone(),
+                            accent,
+                        );
+                    }
+                }
+                if let (Some(p1), Some((hpage, hpt))) = (pick.p1, mouse_pdf) {
+                    if let (Some(sp1), Some(sh)) = (
+                        self.pdf_to_screen(pick_page, p1, avail),
+                        self.pdf_to_screen(hpage, hpt, avail),
+                    ) {
+                        painter.circle_filled(sp1, 4.0, accent);
+                        painter.add(egui::Shape::dashed_line(
+                            &[sp1, sh],
+                            egui::Stroke::new(1.4, accent),
+                            6.0,
+                            4.0,
+                        ));
+                        // 距离按当前比例尺换算成实际长度，顺手显示出来
+                        let d = p1.dist(&hpt);
+                        let mm = d * self.annot.scale.mm_per_pt;
+                        let label = if self.annot.measure_unit == kurisupdf::annotations::MeasureUnit::Mm {
+                            format!("{mm:.1} mm")
+                        } else {
+                            format!("{:.3} m", mm / 1000.0)
+                        };
+                        let mid = sp1 + (sh - sp1) * 0.5;
+                        painter.text(
+                            mid + egui::vec2(8.0, -8.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            label,
+                            font.clone(),
+                            accent,
+                        );
+                        // 预览：把图片按当前比例缩放后的虚线框（还没点下去就能看出大小）
+                        if let Some(a) = self.annot.get(pick.id) {
+                            if let Shape::Image { a: c0, b: c1, .. } = &a.shape {
+                                let w = (c1.x - c0.x).abs().max(0.1);
+                                let s = (d / w).clamp(0.01, 100.0);
+                                let base = pick.base.unwrap_or(*c0);
+                                let m = |p: &Pt| {
+                                    Pt::new(base.x + (p.x - base.x) * s, base.y + (p.y - base.y) * s)
+                                };
+                                let (n0, n1) = (m(c0), m(c1));
+                                if let (Some(s0), Some(s1)) = (
+                                    self.pdf_to_screen(a.page, n0, avail),
+                                    self.pdf_to_screen(a.page, n1, avail),
+                                ) {
+                                    let r = egui::Rect::from_two_pos(s0, s1);
+                                    painter.add(egui::Shape::dashed_line(
+                                        &[
+                                            r.left_top(),
+                                            r.right_top(),
+                                            r.right_bottom(),
+                                            r.left_bottom(),
+                                            r.left_top(),
+                                        ],
+                                        egui::Stroke::new(1.0, accent.gamma_multiply(0.75)),
+                                        5.0,
+                                        4.0,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // 标定比例尺：标出尺寸标注的两个端点（它们本身没有可见标记）
             if self.annot.tool == Tool::Calibrate {
                 self.paint_calibrate_targets(&painter, avail);

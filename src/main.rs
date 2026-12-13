@@ -750,6 +750,30 @@ mod console {
     }
 }
 
+/// 「按参考点缩放」的取点进度。
+///
+/// 三步：先给基点（缩放时这个点不动），再点参考点 1 和 2，
+/// 它们之间的距离就是图**新的宽度**——图的宽度和自己比，得到缩放比。
+/// 这就是 CAD 里 `SCALE → 基点 → 参照` 那套动作，只是"原长度"直接取图片当前宽度。
+#[derive(Clone, Debug)]
+pub(crate) struct ScaleRefPick {
+    pub id: u64,
+    pub base: Option<Pt>,
+    pub p1: Option<Pt>,
+}
+
+impl ScaleRefPick {
+    pub fn hint(&self) -> &'static str {
+        if self.base.is_none() {
+            "指定基点（缩放时这个点不动）"
+        } else if self.p1.is_none() {
+            "指定参考点 1"
+        } else {
+            "指定参考点 2（这段距离＝图片新宽度）"
+        }
+    }
+}
+
 /// 文字编辑弹窗状态。
 pub(crate) struct TextEditor {
     id: u64,
@@ -761,6 +785,40 @@ fn defaults_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.join("annot_defaults.conf"))
 }
+
+/// 造一张 240×200 的"图章"图（白底 + 黑框 + 红圈），截图演示用。
+fn demo_stamp_png() -> Result<Vec<u8>, String> {
+    let (w, h) = (240u32, 200u32);
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
+    for x in 0..w {
+        for y in [2u32, 3, h - 4, h - 3] {
+            img.put_pixel(x, y, image::Rgba([20, 20, 20, 255]));
+        }
+    }
+    for y in 0..h {
+        for x in [2u32, 3, w - 4, w - 3] {
+            img.put_pixel(x, y, image::Rgba([20, 20, 20, 255]));
+        }
+    }
+    let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+    for y in 0..h {
+        for x in 0..w {
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            if (58.0..66.0).contains(&d) {
+                img.put_pixel(x, y, image::Rgba([200, 30, 30, 255]));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// 按参考点缩放的演示只做一次（`KURISU_SCALE_DEMO`）。
+static SCALE_DEMO_SEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// 插入图片的演示只做一次（`KURISU_IMAGE_DEMO`）。
 static IMAGE_DEMO_SEEDED: std::sync::atomic::AtomicBool =
@@ -1524,6 +1582,8 @@ struct PdfApp {
     show_pdf_annots: bool,
     /// 标定时两点的第一点（等第二点）
     calib_first: Option<(usize, Pt)>,
+    /// 按参考点缩放：正在点选的三个点
+    scale_ref: Option<ScaleRefPick>,
     /// 标定弹窗
     calib_dialog: Option<(usize, Pt, Pt, String)>,
     /// 当前打开的 PDF 路径（写回用）
@@ -1746,6 +1806,7 @@ impl PdfApp {
             menu_rect: None,
             show_pdf_annots: true,
             calib_first: None,
+            scale_ref: None,
             calib_dialog: None,
             saved_hash: 0,
             dim_first: None,
@@ -2204,6 +2265,7 @@ impl PdfApp {
             annot: std::mem::replace(&mut self.annot, AnnotStore::new()),
             text_editor: self.text_editor.take(),
             calib_first: self.calib_first.take(),
+            scale_ref: self.scale_ref.take(),
             calib_dialog: self.calib_dialog.take(),
             save_path: self.save_path.take(),
             save_dirty: self.save_dirty.take(),
@@ -2239,6 +2301,7 @@ impl PdfApp {
         self.annot = d.annot;
         self.text_editor = d.text_editor;
         self.calib_first = d.calib_first;
+        self.scale_ref = d.scale_ref;
         self.calib_dialog = d.calib_dialog;
         self.save_path = d.save_path;
         self.save_dirty = d.save_dirty;
@@ -2285,6 +2348,7 @@ impl PdfApp {
             annot: AnnotStore::new(),
             text_editor: None,
             calib_first: None,
+            scale_ref: None,
             calib_dialog: None,
             save_path: None,
             save_dirty: None,
@@ -3233,6 +3297,92 @@ impl PdfApp {
         self.region_requested.clear();
         self.sidebar.set_gray(on);
         self.toast(if on { "底图灰显：开" } else { "底图灰显：关" });
+    }
+
+    /// 开始「按参考点缩放」：先要求点基点，再点两个参考点。
+    fn begin_scale_ref(&mut self, id: u64) {
+        let Some(a) = self.annot.get(id) else { return };
+        if !matches!(a.shape, Shape::Image { .. }) {
+            self.toast("只有插入的图片能按参考点缩放");
+            return;
+        }
+        self.annot.select_only(id);
+        self.annot.tool = Tool::Select;
+        self.annot.draft = None;
+        let pick = ScaleRefPick {
+            id,
+            base: None,
+            p1: None,
+        };
+        let hint = pick.hint();
+        self.scale_ref = Some(pick);
+        self.toast(hint);
+    }
+
+    /// 取点：基点 → 参考点 1 → 参考点 2，第三下落定时立即缩放。
+    fn scale_ref_click(&mut self, page: usize, pt: Pt) {
+        let Some(mut pick) = self.scale_ref.clone() else {
+            return;
+        };
+        let Some(a) = self.annot.get(pick.id) else {
+            self.scale_ref = None;
+            return;
+        };
+        // 跨页取点没有几何意义（图片只属于一页）
+        if a.page != page {
+            self.toast("三下都要点在同一页上");
+            return;
+        }
+        if pick.base.is_none() {
+            pick.base = Some(pt);
+            let hint = pick.hint();
+            self.scale_ref = Some(pick);
+            self.toast(hint);
+        } else if pick.p1.is_none() {
+            pick.p1 = Some(pt);
+            let hint = pick.hint();
+            self.scale_ref = Some(pick);
+            self.toast(hint);
+        } else {
+            let (base, p1) = (pick.base.unwrap_or(pt), pick.p1.unwrap_or(pt));
+            self.scale_ref = None;
+            self.apply_scale_ref(pick.id, base, p1, pt);
+        }
+    }
+
+    /// 缩放：绕基点把图片放大/缩小，使**宽度**等于参考点 1→2 的距离。
+    fn apply_scale_ref(&mut self, id: u64, base: Pt, p1: Pt, p2: Pt) {
+        let target = p1.dist(&p2);
+        let Some(a) = self.annot.get(id) else { return };
+        let (w, h) = match &a.shape {
+            Shape::Image { a: c0, b: c1, .. } => (
+                (c1.x - c0.x).abs(),
+                (c1.y - c0.y).abs(),
+            ),
+            _ => return,
+        };
+        if w < 0.5 || h < 0.5 {
+            self.toast("这张图片的放置框太小，先拖大一点再缩放");
+            return;
+        }
+        if target < 0.5 {
+            self.toast("两个参考点重合了，再点一次");
+            return;
+        }
+        let s = (target / w).clamp(0.01, 100.0);
+        // 绕基点缩放：基点不动，其余点按比例外扩/内收
+        let scaled = |p: &Pt| Pt::new(base.x + (p.x - base.x) * s, base.y + (p.y - base.y) * s);
+        self.annot.push_undo();
+        let Some(item) = self.annot.get_mut(id) else { return };
+        if let Shape::Image { a: c0, b: c1, .. } = &mut item.shape {
+            *c0 = scaled(c0);
+            *c1 = scaled(c1);
+        }
+        let (nw, nh) = (w * s, h * s);
+        self.annot.select_only(id);
+        self.toast(format!(
+            "已按参考点缩放 {s:.3}×（宽 {w:.1} → {nw:.1} pt，高 {nh:.1} pt）"
+        ));
     }
 
     /// 用户点了"这一页渲不出来"那块提示：清掉退避和失败标记，让下一帧重新请求。
@@ -5191,6 +5341,25 @@ impl PdfApp {
                         self.annot.apply_style_to_selected();
                     }
                 });
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("按参考点缩放…")
+                        .on_hover_text(
+                            "点三下：基点 → 参考点 1 → 参考点 2；两点之间的距离＝图片新宽度",
+                        )
+                        .clicked()
+                    {
+                        // 多选时只缩放"主选中"的那一个：三点定的是它的宽度
+                        if let Some(id) = self.annot.selected {
+                            self.begin_scale_ref(id);
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new("三点定宽")
+                            .small()
+                            .weak(),
+                    );
+                });
             }
             if is_text {
                 ui.horizontal(|ui| {
@@ -5703,6 +5872,40 @@ impl PdfApp {
                 && !ANNOT_DEMO_SEEDED.load(std::sync::atomic::Ordering::Relaxed)
             {
                 demo::seed(self, which.trim());
+            }
+        }
+        // 截图核对用：把一段"按参考点缩放"的取点点到第二步，看清叠加提示
+        // （配合 KURISU_CURSOR 一起用：能看到基线、参考点 1、橡皮线和缩放预览框）
+        if std::env::var("KURISU_SCALE_DEMO").is_ok()
+            && !SCALE_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(pdf) = self.doc_path.clone() {
+                // 现场生成一张"图章"样的图，不往仓库里塞二进制
+                let bytes = demo_stamp_png();
+                if let Ok(bytes) = bytes {
+                    if let Ok(hash) = kurisupdf::assets::store(&pdf, &bytes) {
+                        let mut st = Style::default();
+                        st.blend = kurisupdf::annotations::BlendMode::Multiply;
+                        self.annot.push_undo();
+                        let id = self.annot.add(
+                            0,
+                            Shape::Image {
+                                asset: hash,
+                                a: Pt::new(120.0, 380.0),
+                                b: Pt::new(300.0, 500.0),
+                            },
+                            st,
+                        );
+                        self.sync_image_textures(&ctx);
+                        self.begin_scale_ref(id);
+                        // 直接补上前两步：基点、参考点 1
+                        if let Some(mut pick) = self.scale_ref.clone() {
+                            pick.base = Some(Pt::new(120.0, 500.0));
+                            pick.p1 = Some(Pt::new(120.0, 380.0));
+                            self.scale_ref = Some(pick);
+                        }
+                    }
+                }
             }
         }
         // 截图核对用：把 KURISU_IMAGE_DEMO 指定的图片插进来（正片叠底）
@@ -6676,6 +6879,7 @@ mod dash_tests {
             menu_rect: None,
             show_pdf_annots: true,
             calib_first: None,
+            scale_ref: None,
             calib_dialog: None,
             saved_hash: 0,
             dim_first: None,
@@ -7714,6 +7918,95 @@ mod dash_tests {
         let h = app.props_rect.expect("面板应该显示出来了").height();
         let est = props_panel_height(true, false, true, false);
         assert!(h <= est + 2.0, "实际 {h} 超过估算 {est}（会画到框外）");
+    }
+
+    /// 按参考点缩放：三下点完，图片宽度正好等于两点距离，基点不动。
+    #[test]
+    fn scale_ref_three_clicks_resize_the_image() {
+        let mut app = test_app();
+        app.page_dims = vec![(800.0, 600.0)];
+        let id = app.annot.add(
+            0,
+            Shape::Image {
+                asset: "abc0123456789def".into(),
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 260.0),
+            },
+            Style::default(),
+        );
+        app.begin_scale_ref(id);
+        // 基点：图片左下角 —— 缩放后这个点必须原地不动
+        app.scale_ref_click(0, Pt::new(100.0, 100.0));
+        app.scale_ref_click(0, Pt::new(0.0, 500.0));
+        // 参考点 1→2 相距 400：图片宽度从 200 变成 400（2 倍）
+        app.scale_ref_click(0, Pt::new(400.0, 500.0));
+
+        assert!(app.scale_ref.is_none(), "第三下之后应该退出取点");
+        let (a, b) = match &app.annot.get(id).unwrap().shape {
+            Shape::Image { a, b, .. } => (*a, *b),
+            other => panic!("形状变了：{other:?}"),
+        };
+        assert!((b.x - a.x - 400.0).abs() < 1e-3, "宽度应等于参考距离：{}", b.x - a.x);
+        assert!((b.y - a.y - 320.0).abs() < 1e-3, "高度按同一比例：{}", b.y - a.y);
+        assert!((a.x - 100.0).abs() < 1e-3 && (a.y - 100.0).abs() < 1e-3, "基点不能动");
+        // 撤销要能回退整次缩放
+        app.annot.undo();
+        let (a2, b2) = match &app.annot.get(id).unwrap().shape {
+            Shape::Image { a, b, .. } => (*a, *b),
+            other => panic!("形状变了：{other:?}"),
+        };
+        assert!(((b2.x - a2.x) - 200.0).abs() < 1e-3, "撤销后回到原宽");
+    }
+
+    /// 取点中途 Esc：图片不动，只退出取点。
+    #[test]
+    fn cancelling_scale_ref_leaves_the_image_alone() {
+        let mut app = test_app();
+        app.page_dims = vec![(800.0, 600.0)];
+        let id = app.annot.add(
+            0,
+            Shape::Image {
+                asset: "abc0123456789def".into(),
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 260.0),
+            },
+            Style::default(),
+        );
+        app.begin_scale_ref(id);
+        app.scale_ref_click(0, Pt::new(100.0, 100.0));
+        app.scale_ref = None; // Esc 走的就是这一句
+        let (a, b) = match &app.annot.get(id).unwrap().shape {
+            Shape::Image { a, b, .. } => (*a, *b),
+            other => panic!("形状变了：{other:?}"),
+        };
+        assert!((b.x - a.x - 200.0).abs() < 1e-3);
+        assert!((a.x - 100.0).abs() < 1e-3);
+    }
+
+    /// 参考点重合（距离 0）要拒绝，不能把图片缩成一条线。
+    #[test]
+    fn zero_length_reference_is_rejected() {
+        let mut app = test_app();
+        app.page_dims = vec![(800.0, 600.0)];
+        let id = app.annot.add(
+            0,
+            Shape::Image {
+                asset: "abc0123456789def".into(),
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 260.0),
+            },
+            Style::default(),
+        );
+        app.begin_scale_ref(id);
+        app.scale_ref_click(0, Pt::new(100.0, 100.0));
+        app.scale_ref_click(0, Pt::new(200.0, 300.0));
+        app.scale_ref_click(0, Pt::new(200.0, 300.0));
+        let (a, b) = match &app.annot.get(id).unwrap().shape {
+            Shape::Image { a, b, .. } => (*a, *b),
+            other => panic!("形状变了：{other:?}"),
+        };
+        assert!((b.x - a.x - 200.0).abs() < 1e-3, "距离为 0 时不该改尺寸");
+        assert!(app.scale_ref.is_none(), "但也要退出取点，别卡住");
     }
 
     // ---- 离屏光栅化：不开窗口、不用显卡驱动 ----

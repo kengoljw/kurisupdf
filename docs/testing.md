@@ -129,6 +129,8 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `KURISU_SNAPSHOT=<png>` | 第 20 帧截图并保存，**存完立刻退出**；窗口默认挪到屏幕外、不抢焦点（`ctx.request_screenshot`，不是读 framebuffer） |
 | `KURISU_SNAPSHOT_ONSCREEN=1` | 让截图窗口留在屏幕上（调试窗口本身的摆放时用） |
 | `KURISU_NO_THUMBS=1` | 不生成侧栏缩略图（二分"是不是并发崩"用） |
+| `KURISU_SCALE_DEMO=1` | 插一张图章图并把「按参考点缩放」点到第二步（配 `KURISU_CURSOR` 看橡皮线/预览框） |
+| `KURISU_IMAGE_DEMO=<png>` | 把这张图按正片叠底插进当前页（核对图片渲染与叠加） |
 | `KURISU_FAIL_PAGE=<页>` | 让这一页（从 0 数）固定"渲染失败"，核对画布上那块「这一页渲不出来 / 点一下重试」；命中磁盘缓存也照样失败 |
 | `KURISU_NO_REGION=1` | 完全不走区域渲染（怀疑区域渲染有问题时用） |
 | `KURISU_SNAPSHOT_FRAME=<n>` | 第 n 帧再截图（深度放大/大图要等渲染，默认 20） |
