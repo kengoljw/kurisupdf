@@ -71,24 +71,21 @@ impl PdfApp {
             self.scale_ref_click(page, pt);
             return true;
         }
+        // 从图库面板拖过来的符号：**松手**就落位（和"点一下再点画布"等价的两条路）
+        if let Some(id) = self.drag_symbol.clone() {
+            if released {
+                self.drag_symbol = None;
+                if avail.contains(raw) {
+                    self.place_symbol(&id, page, pt);
+                }
+            }
+            return true;
+        }
         // 图库里选了符号：这一次点按就是在图上落一个（保持选中，方便连续放）
         if pressed {
             if let Some(id) = self.pending_symbol.clone() {
                 if self.symbols.get(&id).is_some() {
-                    // 默认放置框：48pt 见方，跟着吸附走
-                    let size = 48.0f32;
-                    let c = Pt::new(pt.x, pt.y);
-                    self.begin_edit();
-                    let shape = Shape::Symbol {
-                        id,
-                        a: Pt::new(c.x - size * 0.5, c.y - size * 0.5),
-                        b: Pt::new(c.x + size * 0.5, c.y + size * 0.5),
-                    };
-                    let style = self.annot.style.clone();
-                    let new_id = self.annot.add(page, shape, style);
-                    self.annot.select_only(new_id);
-                    self.annot.sub = SubSel::None;
-                    self.toast("已放置符号（Esc 结束）");
+                    self.place_symbol(&id, page, pt);
                 }
                 return true;
             }

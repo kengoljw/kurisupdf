@@ -1623,6 +1623,8 @@ struct PdfApp {
     scale_ref: Option<ScaleRefPick>,
     /// 「存进图库」弹窗
     capture_symbol: Option<CaptureSymbolDialog>,
+    /// 正从图库面板拖出来的符号 id（松手即落位）
+    drag_symbol: Option<String>,
     /// 已经写过"干净退出"标记（关窗那一帧只写一次）
     clean_exit_saved: bool,
     /// 上次写出去的会话 JSON（一样就不重复写盘）＋ 上次写盘时刻
@@ -1863,6 +1865,7 @@ impl PdfApp {
             calib_first: None,
             scale_ref: None,
             capture_symbol: None,
+            drag_symbol: None,
             clean_exit_saved: false,
             session_json: None,
             session_at: None,
@@ -3482,6 +3485,23 @@ impl PdfApp {
             self.switch_tab(active);
         }
         self.toast(format!("上次没有正常退出，已恢复 {n} 个标签页"));
+    }
+
+    /// 在 `pt` 处落一个图库符号（默认放置框 48pt 见方）。
+    fn place_symbol(&mut self, id: &str, page: usize, pt: Pt) {
+        // 默认放置框：48pt 见方，跟着吸附走
+        let size = 48.0f32;
+        self.begin_edit();
+        let shape = Shape::Symbol {
+            id: id.to_string(),
+            a: Pt::new(pt.x - size * 0.5, pt.y - size * 0.5),
+            b: Pt::new(pt.x + size * 0.5, pt.y + size * 0.5),
+        };
+        let style = self.annot.style.clone();
+        let new_id = self.annot.add(page, shape, style);
+        self.annot.select_only(new_id);
+        self.annot.sub = SubSel::None;
+        self.toast("已放置符号（Esc 结束）");
     }
 
     /// 打开「存进图库」：把选中的标注（多选也行）抽成一个符号。
@@ -6181,6 +6201,13 @@ impl PdfApp {
                 }
             }
         }
+        // 截图核对用：假装正从图库拖一个符号（KURISU_DRAG_DEMO=1 + KURISU_CURSOR）
+        if std::env::var("KURISU_DRAG_DEMO").is_ok() && self.doc_path.is_some() {
+            if self.drag_symbol.is_none() {
+                self.drag_symbol = Some("door-single".to_string());
+                self.pending_symbol = None;
+            }
+        }
         // 截图核对用：画三笔再打开「存进图库」弹窗（KURISU_CAPTURE_DEMO=1）
         if std::env::var("KURISU_CAPTURE_DEMO").is_ok()
             && !CAPTURE_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -7186,6 +7213,7 @@ mod dash_tests {
             calib_first: None,
             scale_ref: None,
             capture_symbol: None,
+            drag_symbol: None,
             clean_exit_saved: false,
             session_json: None,
             session_at: None,

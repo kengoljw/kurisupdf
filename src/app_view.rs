@@ -1344,6 +1344,44 @@ impl PdfApp {
                     }
                 }
             }
+            // 从图库面板拖出来的符号：在光标处画半透明预览（松手就落在这里）
+            if let (Some(id), Some((hpage, hpt))) = (self.drag_symbol.as_deref(), mouse_pdf) {
+                if let (Some(def), Some(c)) = (
+                    self.symbols.get(id),
+                    self.pdf_to_screen(hpage, hpt, avail),
+                ) {
+                    let half = 24.0 * self.scale.max(0.05);
+                    let rect = egui::Rect::from_center_size(c, egui::vec2(half * 2.0, half * 2.0));
+                    let tint = egui::Color32::from_rgba_unmultiplied(40, 130, 200, 200);
+                    for path in &def.paths {
+                        let pts: Vec<egui::Pos2> = path
+                            .points
+                            .iter()
+                            .map(|(u, v)| {
+                                egui::pos2(
+                                    rect.left() + u * rect.width(),
+                                    // 符号 y 向上，屏幕 y 向下
+                                    rect.bottom() - v * rect.height(),
+                                )
+                            })
+                            .collect();
+                        if pts.len() < 2 {
+                            continue;
+                        }
+                        if path.filled {
+                            painter.add(egui::Shape::convex_polygon(
+                                pts.clone(),
+                                tint.gamma_multiply(0.25),
+                                egui::Stroke::new(1.2, tint),
+                            ));
+                        } else if path.closed {
+                            painter.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.2, tint)));
+                        } else {
+                            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.2, tint)));
+                        }
+                    }
+                }
+            }
             // 按参考点缩放：基点、参考点 1、两点连线和缩放预览
             if let Some(pick) = self.scale_ref.clone() {
                 let accent = egui::Color32::from_rgb(40, 130, 200);

@@ -600,6 +600,7 @@ impl PdfApp {
             (scr.top() + 110.0).max(scr.top() + 40.0),
         );
         let mut cat = self.symbol_category;
+        let mut drag_started: Option<String> = None;
         egui::Window::new("建筑图库")
             .open(&mut open)
             .resizable(true)
@@ -711,13 +712,21 @@ impl PdfApp {
                             let resp = ui.interact(
                                 row.response.rect,
                                 ui.scope_id().with(&def.id),
-                                egui::Sense::click(),
+                                egui::Sense::click_and_drag(),
                             );
                             if resp.clicked() {
                                 chosen = Some(def.id.clone());
                             }
+                            // 拖出去：按住符号拖到图上，松手就落在那里
+                            if resp.drag_started() {
+                                drag_started = Some(def.id.clone());
+                            }
                             if resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ctx.set_cursor_icon(if resp.dragged() {
+                                    egui::CursorIcon::Grabbing
+                                } else {
+                                    egui::CursorIcon::PointingHand
+                                });
                             }
                             ui.separator();
                         }
@@ -745,6 +754,11 @@ impl PdfApp {
         self.show_symbols = open;
         self.symbol_category = cat;
         if let Some(id) = chosen {
+            self.pending_symbol = Some(id);
+        }
+        if let Some(id) = drag_started {
+            // 拖拽中：画布那边会画半透明预览，松手处落位
+            self.drag_symbol = Some(id.clone());
             self.pending_symbol = Some(id);
         }
     }
