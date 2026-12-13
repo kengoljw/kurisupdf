@@ -21,6 +21,7 @@ mod theme;
 mod titlebar;
 mod winbar;
 mod search;
+mod session;
 mod sidebar;
 mod textsel;
 
@@ -330,6 +331,10 @@ fn main() -> eframe::Result {
                 } else {
                     app.open_in_tab(p, &cc.egui_ctx);
                 }
+            }
+            // 没带命令行文件时才恢复：双击一个 PDF 打开，用户要的是那个文件
+            if files.is_empty() && std::env::var("KURISU_NO_RESTORE").is_err() {
+                app.restore_session(&cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),
@@ -1584,6 +1589,11 @@ struct PdfApp {
     calib_first: Option<(usize, Pt)>,
     /// 按参考点缩放：正在点选的三个点
     scale_ref: Option<ScaleRefPick>,
+    /// 已经写过"干净退出"标记（关窗那一帧只写一次）
+    clean_exit_saved: bool,
+    /// 上次写出去的会话 JSON（一样就不重复写盘）＋ 上次写盘时刻
+    session_json: Option<String>,
+    session_at: Option<std::time::Instant>,
     /// 标定弹窗
     calib_dialog: Option<(usize, Pt, Pt, String)>,
     /// 当前打开的 PDF 路径（写回用）
@@ -1807,6 +1817,9 @@ impl PdfApp {
             show_pdf_annots: true,
             calib_first: None,
             scale_ref: None,
+            clean_exit_saved: false,
+            session_json: None,
+            session_at: None,
             calib_dialog: None,
             saved_hash: 0,
             dim_first: None,
@@ -3297,6 +3310,132 @@ impl PdfApp {
         self.region_requested.clear();
         self.sidebar.set_gray(on);
         self.toast(if on { "底图灰显：开" } else { "底图灰显：关" });
+    }
+
+    /// 把当前界面状态攒成一份会话快照（前台标签用活着的状态，其余用存着的）。
+    fn session_snapshot(&self) -> session::Session {
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let Some(path) = tab.path.as_ref() else {
+                continue;
+            };
+            let live = i == self.active_tab;
+            // 前台标签的状态在 PdfApp 自己的字段里；后台的在 tab.state 里
+            let (page, zoom, scroll_y, offset, rotation) = if live {
+                (
+                    self.page_index,
+                    self.scale,
+                    self.scroll_y,
+                    (self.offset.x, self.offset.y),
+                    self.rotation,
+                )
+            } else if let Some(d) = tab.state.as_ref() {
+                (
+                    d.page_index,
+                    d.scale,
+                    d.scroll_y,
+                    (d.offset.x, d.offset.y),
+                    d.rotation,
+                )
+            } else {
+                (0, 0.0, 0.0, (0.0, 0.0), 0)
+            };
+            // tab 的索引和 tabs 数组可能因为"没路径的标签"而不一致，按实际收进来的算
+            let _ = i;
+            tabs.push(session::SessionTab {
+                path: path.display().to_string(),
+                page,
+                zoom,
+                scroll_y,
+                offset,
+                rotation: rotation as i16,
+            });
+        }
+        // 活动标签在收窄之后的位置
+        let active = self
+            .tabs
+            .iter()
+            .take(self.active_tab.saturating_add(1))
+            .filter(|t| t.path.is_some())
+            .count()
+            .saturating_sub(1);
+        session::Session {
+            clean: false,
+            tabs,
+            active,
+        }
+    }
+
+    /// 每帧调用：状态变了才写盘，且最多 2 秒写一次（写盘是 IO，不能每帧做）。
+    fn save_session_throttled(&mut self, force: bool) {
+        let due = self
+            .session_at
+            .map(|t| t.elapsed().as_millis() >= 2000)
+            .unwrap_or(true);
+        if !due && !force {
+            return;
+        }
+        let snap = self.session_snapshot();
+        let Ok(json) = serde_json::to_string(&snap) else {
+            return;
+        };
+        if self.session_json.as_deref() == Some(json.as_str()) {
+            return;
+        }
+        if session::save(&snap).is_ok() {
+            self.session_json = Some(json);
+            self.session_at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 正常退出：把会话标成干净的（下次启动就不提示"上次异常退出"）。
+    fn mark_clean_exit(&mut self) {
+        let mut snap = self.session_snapshot();
+        snap.clean = true;
+        let _ = session::save(&snap);
+    }
+
+    /// 开一页并把页码/缩放/滚动/旋转摆到上次的样子。
+    fn restore_tab(&mut self, t: &session::SessionTab, ctx: &egui::Context, first: bool) {
+        let path = std::path::PathBuf::from(&t.path);
+        if first {
+            self.open_initial(&path, ctx);
+        } else {
+            self.open_in_tab(&path, ctx);
+        }
+        // 打开失败（文件损坏/需要密码）时 page_count 还是 0，别硬套
+        if self.doc.is_none() || self.page_count == 0 {
+            return;
+        }
+        if t.zoom > 0.01 {
+            self.scale = t.zoom.clamp(0.05, 40.0);
+        }
+        self.page_index = t.page.min(self.page_count.saturating_sub(1));
+        self.scroll_y = t.scroll_y.max(0.0);
+        self.offset = egui::vec2(t.offset.0, t.offset.1);
+        self.rotation = match t.rotation {
+            90 => 90,
+            180 => 180,
+            270 => 270,
+            _ => 0,
+        };
+        self.request_render();
+    }
+
+    /// 启动时：上次没正常退出就把标签页带回来。
+    fn restore_session(&mut self, ctx: &egui::Context) {
+        let Some(sess) = session::recoverable() else {
+            return;
+        };
+        let n = sess.tabs.len();
+        for (i, t) in sess.tabs.iter().enumerate() {
+            self.restore_tab(t, ctx, i == 0);
+        }
+        let active = sess.active.min(self.tabs.len().saturating_sub(1));
+        if active != self.active_tab && !self.tabs.is_empty() {
+            self.switch_tab(active);
+        }
+        self.toast(format!("上次没有正常退出，已恢复 {n} 个标签页"));
     }
 
     /// 开始「按参考点缩放」：先要求点基点，再点两个参考点。
@@ -5730,11 +5869,17 @@ impl PdfApp {
         // 好处是增删/拖动/改顺序时号自己就接上，不需要任何"重新编号"按钮
         self.seq_nums = self.annot.seq_numbers();
         self.sync_image_textures(&ctx);
+        // 会话快照：状态变了才写盘，且最多 2 秒一次（崩了/被强杀之后能原样回来）
+        self.save_session_throttled(false);
         // 点窗口关闭：有没保存的页面改动就先问一句
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.any_unsaved() && !self.close_allowed {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_confirm = true;
+            } else if !self.clean_exit_saved {
+                // 没有未保存改动，直接关：这也是正常退出
+                self.mark_clean_exit();
+                self.clean_exit_saved = true;
             }
         }
         // 界面缩放 / 主题
@@ -6880,6 +7025,9 @@ mod dash_tests {
             show_pdf_annots: true,
             calib_first: None,
             scale_ref: None,
+            clean_exit_saved: false,
+            session_json: None,
+            session_at: None,
             calib_dialog: None,
             saved_hash: 0,
             dim_first: None,

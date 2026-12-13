@@ -442,10 +442,13 @@ impl PdfApp {
             self.save_all();
             self.close_allowed = true;
             self.close_confirm = false;
+            // 正常退出：会话标成干净的，下次启动不提示"上次异常退出"
+            self.mark_clean_exit();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if discard {
             self.close_allowed = true;
             self.close_confirm = false;
+            self.mark_clean_exit();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if cancel || !open {
             self.close_confirm = false;
