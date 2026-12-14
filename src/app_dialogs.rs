@@ -459,7 +459,11 @@ impl PdfApp {
             }
             self.password = Some(pwd);
             self.open_pdf(&path, ctx);
-            if self.doc.is_some() {
+            if self.pending_open.is_some() {
+                // PDFium 正被后台任务占着：没立即打开不是密码错，下一帧会重试
+                self.pwd_dialog = None;
+                self.toast("正在解锁…");
+            } else if self.doc.is_some() {
                 self.pwd_dialog = None;
                 self.toast("已解锁");
             } else if let Some(d) = &mut self.pwd_dialog {

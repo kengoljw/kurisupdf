@@ -1266,6 +1266,10 @@ impl PdfApp {
                 .size_range(180.0..=360.0)
                 .show(ui, |ui| {
                     self.sidebar.tick();
+                    if self.sidebar.needs_work() {
+                        // 书签/页尺寸等锁被推迟了：几十毫秒后再来试，不然没输入就永远不刷新
+                        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                    }
                     // 正在整页渲染的页、当前页/下一页都不排缩略图
                     // （整页图出来直接缩，见 provide_thumb）
                     let mut pending: Vec<usize> = self.requested.keys().copied().collect();
@@ -1465,22 +1469,6 @@ impl PdfApp {
 
             if self.doc.is_none() {
                 self.empty_state(&painter, avail, &response, ctx);
-                // 拖个 PDF 进来也能打开
-                let dropped = ctx.input(|i| {
-                    i.raw
-                        .dropped_files
-                        .iter()
-                        .map(|f| f.path().to_path_buf())
-                        .find(|p| {
-                            p.extension()
-                                .and_then(|e| e.to_str())
-                                .map(|e| e.eq_ignore_ascii_case("pdf"))
-                                .unwrap_or(false)
-                        })
-                });
-                if let Some(path) = dropped {
-                    self.open_in_tab(&path, ctx);
-                }
                 return;
             }
 

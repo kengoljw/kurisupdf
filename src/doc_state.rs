@@ -31,6 +31,8 @@ pub(crate) struct RegionTex {
     pub(crate) region: Region,
     pub(crate) width_px: i32,
     pub(crate) tex: egui::TextureHandle,
+    /// 区域原图（当前页才留）：吸附用，1 纹理像素 ≈ 1 屏幕像素，比整页图准得多
+    pub(crate) color: Option<std::sync::Arc<egui::ColorImage>>,
 }
 
 /// 放大镜用的高分辨率小块（单独一条渲染线程，见 `paint_loupe`）。

@@ -14,12 +14,18 @@
 //!   **绝不能让 UI 线程等一整页渲染**。
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::{Mutex, MutexGuard};
 
 #[cfg(windows)]
 static PDFIUM_LOCK: Mutex<()> = Mutex::new(());
+/// 当前持锁时刻（毫秒，自进程启动）；0 = 空闲。供看门狗判断“卡在谁身上”。
+#[cfg(windows)]
+static HOLDER_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+/// 正在等锁的线程数。
+#[cfg(windows)]
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
 /// "有人正等着清单块"（区域渲染）：后台活儿要先让路
 #[cfg(windows)]
 static URGENT: AtomicBool = AtomicBool::new(false);
@@ -33,11 +39,38 @@ static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static FOREGROUND: AtomicBool = AtomicBool::new(false);
 
+/// 持锁凭据：Drop 时清掉占锁时间（看门狗据此知道锁在哪里卡住）。
+#[cfg(windows)]
+pub struct LockGuard {
+    guard: Option<MutexGuard<'static, ()>>,
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for LockGuard {
+    type Target = ();
+    fn deref(&self) -> &() {
+        self.guard.as_ref().map(|g| &**g).unwrap_or(&())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        if self.guard.take().is_some() {
+            HOLDER_SINCE_MS.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// 独占 PDFium（阻塞）。只给后台线程用。
 #[cfg(windows)]
-pub fn lock() -> MutexGuard<'static, ()> {
+pub fn lock() -> LockGuard {
+    WAITERS.fetch_add(1, Ordering::Relaxed);
     // 别的线程 panic 时锁会中毒，但 PDFium 的全局状态仍然可用，继续用
-    PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let g = PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    WAITERS.fetch_sub(1, Ordering::Relaxed);
+    HOLDER_SINCE_MS.store(elapsed_ms().max(1), Ordering::Relaxed);
+    LockGuard { guard: Some(g) }
 }
 
 /// 标记"区域渲染在等锁"。
@@ -90,8 +123,22 @@ pub fn set_foreground(busy: bool) {
 
 /// 尝试独占 PDFium。主线程用：拿不到就这一帧先不调用。
 #[cfg(windows)]
-pub fn try_lock() -> Option<MutexGuard<'static, ()>> {
-    PDFIUM_LOCK.try_lock().ok()
+pub fn try_lock() -> Option<LockGuard> {
+    let g = PDFIUM_LOCK.try_lock().ok()?;
+    HOLDER_SINCE_MS.store(elapsed_ms().max(1), Ordering::Relaxed);
+    Some(LockGuard { guard: Some(g) })
+}
+
+/// 看门狗用：当前锁状态（谁占多久 / 几个线程在等）。
+#[cfg(windows)]
+pub fn status() -> String {
+    let since = HOLDER_SINCE_MS.load(Ordering::Relaxed);
+    let held = if since == 0 {
+        "空闲".to_owned()
+    } else {
+        format!("已占用 {}ms", elapsed_ms().saturating_sub(since))
+    };
+    format!("pdfium锁 {held}，等锁 {} 个", WAITERS.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]

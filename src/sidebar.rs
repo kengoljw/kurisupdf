@@ -180,18 +180,25 @@ impl Sidebar {
         self.thumb_requested.insert(page);
     }
 
-    pub fn set_document(&mut self, doc: &Arc<PdfDocument<'static>>, _ctx: &egui::Context) {
+    /// `page_count` 由调用方在持 PDFium 锁时读好再传进来
+    /// （这里再去 `doc.pages().len()` 就会在没有锁的情况下调 PDFium，
+    /// 也可能被渲染线程卡住；旧版还在主线程同步解析书签，大图纸上会卡帧）。
+    pub fn set_document(
+        &mut self,
+        doc: &Arc<PdfDocument<'static>>,
+        page_count: usize,
+        _ctx: &egui::Context,
+    ) {
         self.thumb_textures.clear();
         self.thumb_requested.clear();
         self.bookmarks.clear();
         self.bookmarks_dirty = true;
         self.doc_ref = Some(doc.clone());
         // 页数在打开文档时就定下来：缩略图列表按它铺满，不等渲染结果
-        self.page_count = doc.pages().len() as usize;
-        // 页面尺寸晚点再采：此刻渲染线程已经在画首页、锁肯定不在我们手上（见 tick）
+        self.page_count = page_count;
+        // 页面尺寸/书签晚点再采：此刻渲染线程已经在画首页、锁肯定不在我们手上（见 tick）
         self.page_aspect = vec![None; self.page_count];
         self.aspect_pending = true;
-        self.parse_bookmarks(doc);
         // 缩略图先攒着：等首页画出来再开始，不然会和首页渲染抢 PDFium（首屏会明显变慢）
         self.pending_doc = Some(doc.clone());
     }
@@ -210,9 +217,18 @@ impl Sidebar {
         }
         if self.bookmarks_dirty {
             if let Some(doc) = self.doc_ref.clone() {
-                self.parse_bookmarks(&doc);
+                // 拿不到锁就下一帧再试：绝不能为了书签让 UI 线程等渲染
+                if let Some(_guard) = kurisupdf::pdfguard::try_lock() {
+                    self.parse_bookmarks(&doc);
+                    self.bookmarks_dirty = false;
+                }
             }
         }
+    }
+
+    /// 还有没拿到锁、需要下一帧再试的后台初始化（书签/页面尺寸）。
+    pub fn needs_work(&self) -> bool {
+        self.aspect_pending || self.bookmarks_dirty
     }
 
     /// 首页已经画完，可以开始生成缩略图了。
@@ -225,10 +241,12 @@ impl Sidebar {
         let Some(doc) = self.pending_doc.take() else {
             return;
         };
-        // **只排前 3 页**：一张缩略图就是一次整页渲染（密集图纸 ~500ms，还要抢 PDFium 锁），
+        // **只排前几页**：一张缩略图就是一次整页渲染（密集图纸 ~500ms，还要抢 PDFium 锁），
         // 50 页的图纸一次排满会把渲染线程占住十几秒，用户想翻页/放大都没反应。
         // 其余页在侧栏真正画到它（滚到可见区）时再排，见 show_thumbnails。
-        for page in 0..self.page_count.min(3) {
+        // 慢机上只先排第 1 页，把 PDFium 留给用户当前要看的那页。
+        let n = if kurisupdf::mem::slow_machine() { 1 } else { 3 };
+        for page in 0..self.page_count.min(n) {
             self.request_thumb(page, &doc);
         }
     }

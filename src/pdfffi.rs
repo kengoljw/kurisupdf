@@ -284,7 +284,10 @@ impl PdfFfi {
         // "首次放大慢"改用缩放防抖解决（见 `request_single`），不靠切碎条带。
         // 实测：这类 48 万对象的页，整页一条 2.73s，切两条各 0.89/1.65s，
         // 合计反而更快（pdfium 会按裁剪带提前丢掉看不见的对象），所以不按对象数改条数。
-        let strip = ((600_000 / width_px) as i32).max(64);
+        // 低配/慢机（2~4 线程、8GB 内存）降到 0.35MP：单次占锁更短，
+        // 打开文件/区域图不用等一整条那种“几秒不放锁”。
+        let strip_px: i32 = if crate::mem::slow_machine() { 350_000 } else { 600_000 };
+        let strip = ((strip_px / width_px) as i32).max(64);
         let mut y = 0i32;
         while y < height_px {
             if abort() {

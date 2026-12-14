@@ -995,3 +995,46 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
 **决定**：画图形工具（矩形/椭圆/线/箭头/折线/多边形/测长测面）生效时，
 **手柄不抢点击**（`drawing_geom`）；要手柄就切回「选择」。这条和决议 43 是同一个思路。
 回归测试：`drawing_tool_click_wins_over_vertex_handle`。
+
+---
+
+## 48. 慢机器（T450）上拖文件/关窗口卡死、放大镜不出：别让 UI 线程等后台
+
+**问题（用户报的）**：同一版 exe 在 G5（8 核 / 32GB）上很顺，在 T450（2 核 / 8GB /
+机械盘 / Intel 核显）上：拖文件进窗口卡死、点关闭按钮卡死、吸附放大镜不出现。
+
+**根因**（不是 T450 特有 bug，是慢机上必然暴露的结构问题）：
+
+1. `open_pdf` / `load_view_from` / `replace_base` 在 UI 线程直接 `pdfguard::lock()`；
+   后台整页渲染、缩略图一次调用就能占锁几秒（慢机上十几秒），拖文件/改页面正好撞上
+   就干等，窗口看起来死了。
+2. 拖文件只在空画布时处理；已有文档时 `dropped_files` 被完全忽略。
+3. 放大镜挂在"吸附命中"上，吸附又要求整页 CPU 位图宽度**正好等于**当前需要宽度；
+   慢机上区域图来晚、整页位图缺席/精度不足时 `snap_hint` 一直是 `None`；`paint_loupe`
+   在整页纹理缺席时直接 return，哪怕区域图盖住了。
+4. "保存并退出"在 UI 线程用 lopdf 重写整份 PDF + 复制 `.bak.pdf`；退出阶段没有现场
+   记录。侧栏 `set_document` 还在主线程无锁调 `doc.pages().len()` / 同步解析书签。
+
+**做法**：
+- UI 线程不碰阻塞锁：`open_pdf`、`load_view_from`、`replace_base` 改 `try_lock`，拿不到
+  就排队、40ms 后重试并 `set_urgent(true)` 让后台在下一个让路点停手；状态栏提示在等。
+- 拖拽统一在 `ui_impl` 收 `dropped_files`：任何状态都能开、多文件排队、只收 `.pdf`；
+  丢文件也记 `note_input` 让缩略图让路。
+- 侧栏 `set_document(doc, page_count, ctx)` 不再自己调 PDFium；书签/页尺寸懒加载里
+  `try_lock` 拿到才做，拿不到下一帧重试（`needs_work()` 驱动刷新）。
+- 慢机档位 `mem::slow_machine()`（2~4 线程 / ≤9GB / 低内存；`KURISU_SLOW=1` 模拟）：
+  整页条带 0.6MP→0.35MP、区域超时初始 8s、侧栏先只排 1 张缩略图、预算收紧。
+- 放大镜/吸附不自断后路：`RegionTex` 保留当前页原图用于优先吸附；整页图吸附改按
+  精度（≤4 px/texel）判定，不再要求宽度精确相等；整页纹理缺席时用区域图画放大镜；
+  区域超时继续自动重试。
+- "保存并退出"把备份 + 写整份 PDF 放后台线程并显示"正在保存，完成后自动退出…"，
+  成功后 `mark_clean_exit` 再关窗；失败恢复工作副本并重新确认。PNG 导出同样后台化，
+  每页单独拿锁。
+- 卡顿取证：`src/diag.rs` 1 秒周期看门狗，主线程 4 秒没新帧就把硬件、GL 版本、当前
+  阶段、`pdfguard` 占锁时长/等锁数追加到 `%TEMP%\kurisupdf-hang.log`；`--diag` 报告
+  里也会带上卡顿日志和 GL 信息。
+
+**验收**：`cargo test` 新增 `opening_defers_instead_of_blocking_the_ui_thread`、
+`view_reload_defers_instead_of_blocking_the_ui_thread`、
+`loupe_paints_from_region_texture_without_page_texture` 等；真机 T450 按
+`docs/testing.md` 的低配验收步骤跑一遍。

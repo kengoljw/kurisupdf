@@ -71,16 +71,84 @@ impl PdfApp {
         }
     }
 
-    /// 备份一次原文件（`<名字>.bak.pdf`，已存在就不覆盖）。
-    pub(crate) fn backup_once(&self) -> Option<std::path::PathBuf> {
+    fn backup_path_for(&self) -> Option<std::path::PathBuf> {
         let src = self.doc_path.as_ref()?;
         let dir = src.parent()?;
         let stem = src.file_stem()?.to_string_lossy().to_string();
-        let bak = dir.join(format!("{stem}.bak.pdf"));
+        Some(dir.join(format!("{stem}.bak.pdf")))
+    }
+
+    /// 备份一次原文件（`<名字>.bak.pdf`，已存在就不覆盖）。
+    pub(crate) fn backup_once(&self) -> Option<std::path::PathBuf> {
+        let bak = self.backup_path_for()?;
         if !bak.exists() {
-            let _ = std::fs::copy(src, &bak);
+            if let Some(src) = self.doc_path.as_ref() {
+                let _ = std::fs::copy(src, &bak);
+            }
         }
         Some(bak)
+    }
+
+    /// 「保存并退出」：侧车 json 先写（很小），整份 PDF 的写盘/备份放后台线程，
+    /// 写完由 `ui_impl` 自动关窗口。绝不让 UI 线程在关闭时同步重写大 PDF（慢机
+    /// 机械盘 + 杀毒扫描会直接“未响应”几秒到几十秒）。
+    pub(crate) fn begin_save_and_close(&mut self, ctx: &egui::Context) {
+        crate::diag::stage("关闭：保存并退出");
+        if self.save_path.is_some() {
+            self.save_project_now();
+            self.saved_hash = self.annot.user_hash();
+            self.save_dirty = None;
+        }
+        let pdf_dirty = self.working.as_ref().map(|w| w.dirty).unwrap_or(false);
+        if pdf_dirty {
+            let Some(path) = self.doc_path.clone() else { return };
+            let Some(mut w) = self.working.take() else { return };
+            let password = self.password.clone();
+            let bak = self.backup_path_for();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.close_save_rx = Some(rx);
+            std::thread::Builder::new()
+                .name("save-on-exit".into())
+                .spawn(move || {
+                    let res: Result<(), String> = (|| {
+                        if let Some(bak) = &bak {
+                            if !bak.exists() {
+                                std::fs::copy(&path, bak)
+                                    .map_err(|e| format!("备份失败：{e}"))?;
+                            }
+                        }
+                        match &password {
+                            Some(pw) if !pw.is_empty() => {
+                                kurisupdf::pdfcrypt::save_encrypted(&w.doc, &path, pw)
+                            }
+                            _ => w
+                                .doc
+                                .save(&path)
+                                .map(|_| ())
+                                .map_err(|e| format!("保存失败：{e}")),
+                        }?;
+                        w.dirty = false;
+                        Ok(())
+                    })();
+                    let keep = if res.is_ok() {
+                        let _ = std::fs::remove_file(&w.temp);
+                        None
+                    } else {
+                        Some(w)
+                    };
+                    let _ = tx.send((res, keep));
+                })
+                .ok();
+            self.status = "正在保存 PDF，完成后自动退出…".to_owned();
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
+        self.close_allowed = true;
+        self.close_confirm = false;
+        self.mark_clean_exit();
+        self.clean_exit_saved = true;
+        crate::diag::stage("退出：关闭窗口");
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// 页数变化后把标注的页码跟着挪（否则标注会跑到别的页上）。
@@ -134,7 +202,17 @@ impl PdfApp {
         ctx: &egui::Context,
     ) {
         let Some(pdfium) = self.pdfium else { return };
-        let _guard = pdfguard::lock();
+        let Some(_guard) = pdfguard::try_lock() else {
+            self.pending_view_reload = Some((
+                path.to_path_buf(),
+                password.map(|s| s.to_owned()),
+            ));
+            self.status = "正在等待后台渲染完成，稍后刷新视图…".to_owned();
+            pdfguard::set_urgent(true);
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            return;
+        };
+        pdfguard::set_urgent(false);
         let doc = match pdfium.load_pdf_from_file(path, password) {
             Ok(d) => d,
             Err(e) => {
@@ -169,7 +247,7 @@ impl PdfApp {
         self.renderer.set_src(src.clone());
         self.region_renderer.set_src(src.clone());
         self.loupe_renderer.set_src(src);
-        self.sidebar.set_document(&doc, ctx);
+        self.sidebar.set_document(&doc, self.page_count, ctx);
         self.doc = Some(doc);
         self.request_render();
     }
@@ -582,41 +660,59 @@ impl PdfApp {
             self.toast("PDFium 未加载");
             return;
         };
-        let doc = match pdfium.load_pdf_from_file(&path, self.password.as_deref()) {
-            Ok(d) => d,
-            Err(e) => {
-                self.toast(format!("导出失败：{e}"));
-                return;
-            }
-        };
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "page".into());
-        let _guard = pdfguard::lock();
-        let n = doc.pages().len();
-        let mut ok = 0usize;
-        for i in 0..n {
-            let Ok(page) = doc.pages().get(i) else { continue };
-            let width = (page.width().value * 2.0).round().max(16.0) as i32;
-            let cfg = PdfRenderConfig::new().set_target_width(width);
-            let Ok(bitmap) = page.render_with_config(&cfg) else {
-                continue;
-            };
-            let Ok(img) = bitmap.as_image() else { continue };
-            let out = dir.join(format!("{stem}-{:03}.png", i + 1));
-            if img.save(&out).is_ok() {
-                ok += 1;
-            }
-        }
-        if ok == 0 {
-            self.toast("导出失败：没有生成任何图片");
-        } else {
-            self.toast(format!(
-                "已导出 {ok} 张 PNG → {}",
-                dir.display()
-            ));
-        }
+        let pwd = self.password.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_rx = Some(rx);
+        self.toast("正在导出图片…");
+        std::thread::Builder::new()
+            .name("export-png".into())
+            .spawn(move || {
+                let res: Result<String, String> = (|| {
+                    let doc = {
+                        let _guard = pdfguard::lock();
+                        pdfium
+                            .load_pdf_from_file(&path, pwd.as_deref())
+                            .map_err(|e| format!("导出失败：{e}"))?
+                    };
+                    let n = {
+                        let _guard = pdfguard::lock();
+                        doc.pages().len()
+                    };
+                    let mut ok = 0usize;
+                    for i in 0..n {
+                        // 每页单独拿锁：导出期间用户仍然能缩放/翻页/拖新文件
+                        let img = {
+                            let _guard = pdfguard::lock();
+                            let Ok(page) = doc.pages().get(i) else { continue };
+                            let width = (page.width().value * 2.0).round().max(16.0) as i32;
+                            let cfg = PdfRenderConfig::new().set_target_width(width);
+                            page.render_with_config(&cfg)
+                                .ok()
+                                .and_then(|b| b.as_image().ok())
+                        };
+                        let Some(img) = img else { continue };
+                        let out = dir.join(format!("{stem}-{:03}.png", i + 1));
+                        if img.save(&out).is_ok() {
+                            ok += 1;
+                        }
+                    }
+                    {
+                        let _guard = pdfguard::lock();
+                        drop(doc);
+                    }
+                    if ok == 0 {
+                        Err("导出失败：没有生成任何图片".to_owned())
+                    } else {
+                        Ok(format!("已导出 {ok} 张 PNG → {}", dir.display()))
+                    }
+                })();
+                let _ = tx.send(res);
+            })
+            .ok();
     }
 
     /// 解析页码范围："1-3,5,8-10" ；空串表示全部。

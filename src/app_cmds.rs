@@ -418,6 +418,21 @@ impl PdfApp {
 
     /// 关闭窗口前的确认。
     pub(crate) fn close_confirm_window(&mut self, ctx: &egui::Context) {
+        if self.close_save_rx.is_some() {
+            // 后台正在写盘：给个明确反馈，别让用户以为又卡死了
+            egui::Window::new("正在保存")
+                .collapsible(false)
+                .resizable(false)
+                .title_bar(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label("正在保存 PDF，完成后自动退出…");
+                    });
+                });
+            return;
+        }
         if !self.close_confirm {
             return;
         }
@@ -455,16 +470,15 @@ impl PdfApp {
                 });
             });
         if save {
-            self.save_all();
+            // 后台写盘，完成后由 ui_impl 自动关窗口（慢机上同步写大 PDF 会“未响应”）
+            self.begin_save_and_close(ctx);
+        } else if discard {
             self.close_allowed = true;
             self.close_confirm = false;
             // 正常退出：会话标成干净的，下次启动不提示"上次异常退出"
             self.mark_clean_exit();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if discard {
-            self.close_allowed = true;
-            self.close_confirm = false;
-            self.mark_clean_exit();
+            self.clean_exit_saved = true;
+            crate::diag::stage("退出：不保存关闭窗口");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if cancel || !open {
             self.close_confirm = false;

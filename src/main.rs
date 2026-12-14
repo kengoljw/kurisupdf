@@ -13,6 +13,7 @@ mod app_input;
 mod app_view;
 mod clipboard;
 mod demo;
+mod diag;
 mod doc_state;
 mod fonts;
 mod icons;
@@ -272,6 +273,7 @@ fn main() -> eframe::Result {
     }
     console::install_panic_log();
     console::install_crash_log();
+    diag::start();
     // 窗口初始尺寸；KURISU_WIN=900x600 可在调试/截图时指定（顺便验证窄窗口布局）
     let mut size = [1280.0f32, 860.0];
     if let Ok(v) = std::env::var("KURISU_WIN") {
@@ -715,11 +717,16 @@ mod console {
         let total = kurisupdf::mem::total_ram_mb();
         let avail = kurisupdf::mem::avail_ram_mb();
         out.push_str(&format!(
-            "内存: 总 {} MB / 可用 {} MB（低内存档={}）\n",
+            "内存: 总 {} MB / 可用 {} MB（低内存档={} 慢机档={}）\n",
             total,
             avail,
-            kurisupdf::mem::low_memory()
+            kurisupdf::mem::low_memory(),
+            kurisupdf::mem::slow_machine()
         ));
+        out.push_str(&format!("逻辑核数: {}\n", kurisupdf::mem::cpu_cores()));
+        if !crate::diag::gl_info().is_empty() {
+            out.push_str(&format!("{}\n", crate::diag::gl_info()));
+        }
         out.push_str(&format!("界面缩放: {pixels_per_point:.2}x\n"));
         match crate::locate_pdfium() {
             Some(p) => {
@@ -753,6 +760,19 @@ mod console {
                 }
             }
             Err(_) => out.push_str("（没有崩溃记录）\n"),
+        }
+        let hang = crate::diag::hang_log_path();
+        out.push_str(&format!("\n卡顿日志（UI 主线程 4s 不出帧时记录）: {}\n", hang.display()));
+        match std::fs::read_to_string(&hang) {
+            Ok(text) => {
+                let lines: Vec<&str> = text.lines().collect();
+                let skip = lines.len().saturating_sub(20);
+                for l in &lines[skip..] {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+            Err(_) => out.push_str("（没有卡顿记录）\n"),
         }
         out
     }
@@ -1760,6 +1780,20 @@ struct PdfApp {
     close_confirm: bool,
     /// 已经确认过，下一帧直接退出
     close_allowed: bool,
+    /// 等 PDFium 锁空出来再打开的路径（不在 UI 线程等锁）
+    pending_open: Option<PathBuf>,
+    /// 用户一次拖进来多个 PDF：排队一个一个开
+    pending_open_queue: std::collections::VecDeque<PathBuf>,
+    /// 等锁重试的视图重载（页面编辑生成临时镜像后）
+    pending_view_reload: Option<(PathBuf, Option<String>)>,
+    /// 等锁重试的替换底图
+    pending_replace_base: Option<PathBuf>,
+    /// 关窗口时后台写盘的接收端（保存完自动退出，不卡 UI）
+    close_save_rx: Option<
+        std::sync::mpsc::Receiver<(Result<(), String>, Option<WorkingDoc>)>,
+    >,
+    /// 后台导出 PNG 的结果（导出大图纸时不能把 UI 卡住）
+    export_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// 加密 PDF 的密码输入框
     pwd_dialog: Option<PwdDialog>,
     /// 提取 / 拆分页面对话框
@@ -1846,6 +1880,18 @@ pub(crate) enum DragKind {
 impl PdfApp {
     fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         fonts::setup_chinese_fonts(&_cc.egui_ctx);
+        // 记下显卡/驱动，卡顿日志里能看到（老 Intel 驱动 / 软件渲染一目了然）
+        if let Some(gl) = &_cc.gl {
+            use eframe::glow::HasContext as _;
+            let (r, v, ver) = unsafe {
+                (
+                    gl.get_parameter_string(eframe::glow::RENDERER),
+                    gl.get_parameter_string(eframe::glow::VENDOR),
+                    gl.get_parameter_string(eframe::glow::VERSION),
+                )
+            };
+            diag::set_gl(&r, &v, &ver);
+        }
 
         // 读取用户保存的默认标注样式
         let mut annot = AnnotStore::new();
@@ -2010,6 +2056,12 @@ impl PdfApp {
             props_slot: 0,
             textsel: textsel::TextSel::default(),
             chars_cache: HashMap::new(),
+            pending_open: None,
+            pending_open_queue: std::collections::VecDeque::new(),
+            pending_view_reload: None,
+            pending_replace_base: None,
+            close_save_rx: None,
+            export_rx: None,
             bench: std::env::var("KURISU_BENCH")
                 .map(|v| v == "1")
                 .unwrap_or(false)
@@ -2632,6 +2684,20 @@ impl PdfApp {
     }
 
     fn open_pdf(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        // 主线程绝不等 PDFium 锁：后台整页渲染/缩略图可能正占着几秒到几十秒。
+        // 拿不到锁就记下来，下一帧再试（界面继续刷新，状态栏告诉用户在等）。
+        let Some(open_guard) = pdfguard::try_lock() else {
+            self.pending_open = Some(path.to_path_buf());
+            self.status = "正在打开：等后台渲染让出…".to_owned();
+            diag::stage("等待打开：PDFium 被后台任务占用");
+            // 让后台缩略图/整页渲染让路，下一帧优先把锁抢回来
+            pdfguard::set_urgent(true);
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            return;
+        };
+        pdfguard::set_urgent(false);
+        self.pending_open = None;
+        diag::stage("打开文件");
         // KURISU_TIMING=1 时打印各阶段耗时（排查"打开慢"用）
         let timing = std::env::var("KURISU_TIMING").is_ok();
         let mut mark = std::time::Instant::now();
@@ -2693,6 +2759,7 @@ impl PdfApp {
         self.save_dirty = None;
         let Some(pdfium) = self.pdfium else {
             self.status = "PDFium 未绑定，无法打开文档".to_owned();
+            diag::stage("界面主循环");
             return;
         };
 
@@ -2701,7 +2768,6 @@ impl PdfApp {
         let encrypted = kurisupdf::pdfedit::looks_encrypted(path);
         phase("加密检查", &mut mark);
         let pwd = self.password.clone();
-        let open_guard = pdfguard::lock();
         match pdfium.load_pdf_from_file(path, pwd.as_deref()) {
             Ok(doc) => {
                 phase("pdfium 打开", &mut mark);
@@ -2741,7 +2807,8 @@ impl PdfApp {
         self.render_failed.clear();
         self.region_hard_fail = false;
         self.region_stall = 0;
-        self.region_wait_s = 3.0;
+        // 慢机上区域渲染可能要等整页/缩略图让出锁，一开始就把超时放宽
+        self.region_wait_s = if mem::slow_machine() { 8.0 } else { 3.0 };
         self.region_sent_at = None;
                 self.requested.clear();
 
@@ -2751,7 +2818,7 @@ impl PdfApp {
                 self.renderer.set_src(src.clone());
                 self.region_renderer.set_src(src.clone());
                 self.loupe_renderer.set_src(src);
-                self.sidebar.set_document(&doc, ctx);
+                self.sidebar.set_document(&doc, self.page_count, ctx);
                 phase("侧栏(书签/缩略图初始化)", &mut mark);
                 self.search.reset();
                 // PDF 自带的标注**只读当前页**：逐页读会触发 pdfium 解析每页的
@@ -2787,6 +2854,7 @@ impl PdfApp {
                 }
             }
         }
+        diag::stage("界面主循环");
     }
 
     /// 替换底图：换一份 PDF 当底图，**标注留在原地**。
@@ -2809,7 +2877,14 @@ impl PdfApp {
         let old_dims = self.page_dims.clone();
 
         let pwd = self.password.clone();
-        let guard = pdfguard::lock();
+        let Some(guard) = pdfguard::try_lock() else {
+            self.pending_replace_base = Some(path.to_path_buf());
+            self.status = "正在等待后台渲染完成，稍后替换底图…".to_owned();
+            pdfguard::set_urgent(true);
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            return;
+        };
+        pdfguard::set_urgent(false);
         let doc = match pdfium.load_pdf_from_file(path, pwd.as_deref()) {
             Ok(d) => d,
             Err(e) => {
@@ -2866,7 +2941,7 @@ impl PdfApp {
         self.region_sent_at = None;
         self.region_hard_fail = false;
         self.region_stall = 0;
-        self.region_wait_s = 3.0;
+        self.region_wait_s = if mem::slow_machine() { 8.0 } else { 3.0 };
         self.pdf_annots_scanned.clear();
         self.pdf_annot_colors = None;
         self.chars_cache.clear();
@@ -2879,7 +2954,7 @@ impl PdfApp {
         self.renderer.set_src(src.clone());
         self.region_renderer.set_src(src.clone());
         self.loupe_renderer.set_src(src);
-        self.sidebar.set_document(&doc, ctx);
+        self.sidebar.set_document(&doc, count, ctx);
         self.doc = Some(doc);
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.title = Self::tab_title(path);
@@ -4070,6 +4145,8 @@ impl PdfApp {
                     // 缓存存**原图**：底图灰显只是显示开关，不该污染缓存
                     // （否则关掉灰显之后，这块区域还是灰的）
                     let raw = image.clone();
+                    let keep_color = result.page == self.page_index;
+                    let color = keep_color.then(|| std::sync::Arc::new(image.clone()));
                     let mut image = image;
                     if self.gray_base {
                         gray_in_place(&mut image);
@@ -4079,12 +4156,20 @@ impl PdfApp {
                         image,
                         egui::TextureOptions::LINEAR,
                     );
+                    if keep_color {
+                        for (p, rt) in self.region_tex.iter_mut() {
+                            if *p != result.page {
+                                rt.color = None;
+                            }
+                        }
+                    }
                     self.region_tex.insert(
                         result.page,
                         RegionTex {
                             region,
                             width_px: result.width_px,
                             tex: tex.clone(),
+                            color,
                         },
                     );
                     // 进缓存：下次平移回同一片网格直接贴，不用再调 PDFium
@@ -4123,6 +4208,7 @@ impl PdfApp {
             return;
         };
         let width_px = (hit.region.w * hit.px_per_pt).round() as i32;
+        let color = (page == self.page_index).then(|| hit.image.clone());
         // 纹理已经传过：直接换过去（TextureHandle 的克隆是引用计数，很便宜）
         if let Some(tex) = hit.tex.clone() {
             self.region_tex.insert(
@@ -4131,6 +4217,7 @@ impl PdfApp {
                     region: hit.region,
                     width_px,
                     tex,
+                    color,
                 },
             );
             if region_log() {
@@ -4161,6 +4248,7 @@ impl PdfApp {
                 region: cached_region,
                 width_px,
                 tex,
+                color,
             },
         );
         if region_log() {
@@ -4838,9 +4926,6 @@ impl PdfApp {
         let Some(page) = self.page_at_screen(cursor, avail) else {
             return;
         };
-        let Some(tex) = self.page_textures.get(&page) else {
-            return;
-        };
         let Some((w_pt, h_pt)) = self.page_dims.get(page).copied() else {
             return;
         };
@@ -4957,13 +5042,42 @@ impl PdfApp {
             }
         }
         if !drawn {
-            // 一块高清图都没有：先用区域图（1:1 屏幕像素）或整页图顶着
-            painter.image(
-                tex.tex.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
-                egui::Color32::WHITE,
-            );
+            // 一块高清图都没有：先用区域图（1:1 屏幕像素）或整页图顶着。
+            // 整页纹理不在（低内存被淘汰/还没出图）时，只要区域图盖住了就用区域图，
+            // 不要因为整页纹理缺席就把放大镜整个吞掉。
+            let mut used = false;
+            if let Some(rt) = self.region_tex.get(&page) {
+                let r = rt.region;
+                if r.w > 0.5
+                    && r.h > 0.5
+                    && px0 >= r.x
+                    && px1 <= r.right()
+                    && top >= r.y
+                    && bottom <= r.bottom()
+                {
+                    painter.image(
+                        rt.tex.id(),
+                        rect,
+                        egui::Rect::from_min_max(
+                            egui::pos2((px0 - r.x) / r.w, (top - r.y) / r.h),
+                            egui::pos2((px1 - r.x) / r.w, (bottom - r.y) / r.h),
+                        ),
+                        egui::Color32::WHITE,
+                    );
+                    used = true;
+                }
+            }
+            if !used {
+                let Some(tex) = self.page_textures.get(&page) else {
+                    return;
+                };
+                painter.image(
+                    tex.tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
+                    egui::Color32::WHITE,
+                );
+            }
         }
         // 边框 + 十字（十字的位置 = 最终落点）
         let accent = egui::Color32::from_rgb(240, 160, 40);
@@ -5015,29 +5129,83 @@ impl PdfApp {
             return (cp, Some(cp));
         }
 
-        // 2) 页面像素边缘（全分辨率 + 亚像素，吸到线的中心而不是边)
+        // 2) 页面像素边缘（全分辨率 + 亚像素，吸到线的中心而不是边）
+        //
+        // 图源有两种：**区域图**（深度放大时屏幕上真正看到的那张，1 纹理像素 ≈ 1 屏幕像素）
+        // 和整页图（放大时只是占位底图，分辨率按窗口来）。
+        // 旧实现要求整页图宽度**正好等于**当前需要的宽度才肯吸——深度放大下这个条件
+        // 永远不成立（整页图停在窗口宽度上），于是放大看图纸时吸附整个失效。
         let mut snapped: Option<Pt> = None;
-        if let (Some(dims), Some(tex)) = (self.page_dims.get(page).copied(), self.page_textures.get(&page)) {
-            let (w_pt, h_pt) = dims;
-            match tex.color.as_ref() {
-                // 这一页的 CPU 像素被省掉了（低内存）：标记一下，下一帧补渲再吸附
-                None => self.color_refill_cell.set(Some(page)),
-                Some(color) => {
-                    if w_pt > 1.0 && h_pt > 1.0 && tex.width_px == self.page_width_px(page) {
-                        let u = (pt.x / w_pt).clamp(0.0, 1.0);
-                        let v = ((h_pt - pt.y) / h_pt).clamp(0.0, 1.0);
-                        let tw = color.resolution()[0] as f32;
-                        let radius_px = (px_tol / w_pt) * tw;
-                        // 阈值 28：图纸上的细线（0.13mm）在 100% 下只有半个像素宽，太严会吸不上
-                        if let Some((su, sv)) = kurisupdf::snap::nearest_line_center(
-                            color.as_ref(),
-                            u,
-                            v,
-                            radius_px.max(2.0),
-                            28.0,
-                        ) {
-                            snapped = Some(Pt::new(su * w_pt, h_pt - sv * h_pt));
+        if let Some((w_pt, h_pt)) = self.page_dims.get(page).copied() {
+            if w_pt > 1.0 && h_pt > 1.0 {
+                let v_down = h_pt - pt.y;
+                let debug = std::env::var("KURISU_SNAP_DEBUG").is_ok();
+                // 2a) 区域图：最清晰，优先
+                if let Some(rt) = self.region_tex.get(&page) {
+                    let r = rt.region;
+                    if let Some(color) = rt.color.as_ref() {
+                        if r.w > 0.5
+                            && r.h > 0.5
+                            && pt.x >= r.x
+                            && pt.x <= r.right()
+                            && v_down >= r.y
+                            && v_down <= r.bottom()
+                        {
+                            let tw = color.resolution()[0] as f32;
+                            let u = ((pt.x - r.x) / r.w).clamp(0.0, 1.0);
+                            let v = ((v_down - r.y) / r.h).clamp(0.0, 1.0);
+                            let radius_px = (px_tol * tw / r.w).max(2.0);
+                            if let Some((su, sv)) = kurisupdf::snap::nearest_line_center(
+                                color.as_ref(),
+                                u,
+                                v,
+                                radius_px,
+                                28.0,
+                            ) {
+                                snapped = Some(Pt::new(
+                                    r.x + su * r.w,
+                                    h_pt - (r.y + sv * r.h),
+                                ));
+                                if debug {
+                                    eprintln!("SNAP region hit -> {:?}", snapped);
+                                }
+                            }
                         }
+                    }
+                }
+                // 2b) 整页图：区域图没覆盖（或还没渲好）时用；太糊就别硬吸
+                if snapped.is_none() {
+                    match self.page_textures.get(&page) {
+                        Some(tex) => match tex.color.as_ref() {
+                            // 这一页的 CPU 像素被省掉了（低内存）：标记一下，下一帧补渲再吸附
+                            None => self.color_refill_cell.set(Some(page)),
+                            Some(color) => {
+                                let tw = color.resolution()[0] as f32;
+                                let precision = (w_pt / tw) * self.scale; // 1 像素 ≈ 多少屏幕像素
+                                // 精度阈值放到 4：慢机上区域图可能还在路上，原先要求
+                                // 宽度正好匹配，放大一点后吸附就彻底失效、放大镜也不出来。
+                                if tw >= 32.0 && precision <= 4.0 {
+                                    let u = (pt.x / w_pt).clamp(0.0, 1.0);
+                                    let v = (v_down / h_pt).clamp(0.0, 1.0);
+                                    let radius_px = (px_tol / w_pt) * tw;
+                                    // 阈值 28：图纸上的细线（0.13mm）在 100% 下只有半个像素宽，太严会吸不上
+                                    let hit = kurisupdf::snap::nearest_line_center(
+                                        color.as_ref(),
+                                        u,
+                                        v,
+                                        radius_px.max(2.0),
+                                        28.0,
+                                    );
+                                    if debug {
+                                        eprintln!("SNAP page hit={:?}", hit);
+                                    }
+                                    if let Some((su, sv)) = hit {
+                                        snapped = Some(Pt::new(su * w_pt, h_pt - sv * h_pt));
+                                    }
+                                }
+                            }
+                        },
+                        None => {}
                     }
                 }
             }
@@ -6566,6 +6734,10 @@ impl Drop for PdfApp {
 }
 
 impl eframe::App for PdfApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        diag::stage("退出：销毁 GL 资源/窗口");
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // 窗口标题以这里为准（winit 某些路径会用 app_name 覆盖 viewport 标题）
@@ -6579,6 +6751,9 @@ impl eframe::App for PdfApp {
         }
 
         self.ui_impl(ui);
+        if !self.close_allowed && self.close_save_rx.is_none() {
+            diag::stage("界面主循环");
+        }
         self.snap_after_frame(_frame, &ctx);
     }
 }
@@ -6590,6 +6765,7 @@ impl PdfApp {
     /// `egui_kittest` 把它离屏渲染出来——不需要真的开一个窗口。
     fn ui_impl(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        diag::heartbeat();
         // 自动编号：每帧重算一遍（几十条标注的排序，代价可以忽略），
         // 好处是增删/拖动/改顺序时号自己就接上，不需要任何"重新编号"按钮
         self.seq_nums = self.annot.seq_numbers();
@@ -6613,16 +6789,123 @@ impl PdfApp {
         self.poll_search(&ctx);
         // 会话快照：状态变了才写盘，且最多 2 秒一次（崩了/被强杀之后能原样回来）
         self.save_session_throttled(false);
+        // 关窗口时后台写盘的结果：保存完自动关，失败就把工作副本放回去
+        if self.close_save_rx.is_some() {
+            let done = self.close_save_rx.as_ref().and_then(|rx| match rx.try_recv() {
+                Ok(v) => Some(Ok(v)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    None
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            });
+            match done {
+                Some(Ok((Ok(()), w))) => {
+                    self.close_save_rx = None;
+                    if let Some(w) = w {
+                        let _ = std::fs::remove_file(&w.temp);
+                    }
+                    self.saved_hash = self.annot.user_hash();
+                    self.save_dirty = None;
+                    self.close_allowed = true;
+                    self.close_confirm = false;
+                    self.mark_clean_exit();
+                    self.clean_exit_saved = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(Ok((Err(e), w))) => {
+                    self.close_save_rx = None;
+                    self.working = w;
+                    self.toast(format!("保存失败：{e}"));
+                    self.close_allowed = false;
+                    self.close_confirm = true;
+                }
+                Some(Err(())) => {
+                    self.close_save_rx = None;
+                    self.toast("保存线程异常退出");
+                    self.close_allowed = false;
+                }
+                None => {}
+            }
+        }
+        // 后台导出 PNG 的结果
+        if self.export_rx.is_some() {
+            match self.export_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(res)) => {
+                    self.export_rx = None;
+                    match res {
+                        Ok(msg) => self.toast(msg),
+                        Err(e) => self.toast(e),
+                    }
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                _ => {
+                    self.export_rx = None;
+                }
+            }
+        }
         // 点窗口关闭：有没保存的页面改动就先问一句
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.any_unsaved() && !self.close_allowed {
+            if self.close_save_rx.is_some() {
+                // 后台还在保存：别让窗口先跑掉
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.any_unsaved() && !self.close_allowed {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_confirm = true;
-            } else if !self.clean_exit_saved {
+            } else if !self.clean_exit_saved && self.close_allowed {
                 // 没有未保存改动，直接关：这也是正常退出
                 self.mark_clean_exit();
                 self.clean_exit_saved = true;
+            } else if !self.clean_exit_saved {
+                self.mark_clean_exit();
+                self.clean_exit_saved = true;
             }
+        }
+        // 拖进窗口的 PDF：不管当前有没有打开文档都能直接开（多文件排队）
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| {
+                    let p = f.path().to_path_buf();
+                    let is_pdf = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("pdf"))
+                        .unwrap_or(false);
+                    is_pdf.then_some(p)
+                })
+                .collect()
+        });
+        if !dropped.is_empty() {
+            // 丢文件进来也是用户操作：后台缩略图/渲染先让路
+            pdfguard::note_input();
+            for p in dropped {
+                if !self.pending_open_queue.contains(&p)
+                    && !self.tabs.iter().any(|t| t.path.as_deref() == Some(p.as_path()))
+                {
+                    self.pending_open_queue.push_back(p);
+                }
+            }
+            ctx.request_repaint();
+        }
+        // 等锁重试：打开文件 / 页面编辑后的视图重载。
+        // 绝不在 UI 线程等 PDFium 锁（慢机上整页渲染一占就是几秒到几十秒）。
+        if let Some((path, pwd)) = self.pending_view_reload.take() {
+            self.load_view_from(&path, pwd.as_deref(), &ctx);
+        }
+        if let Some(path) = self.pending_replace_base.take() {
+            self.replace_base(&path, &ctx);
+        }
+        if let Some(path) = self.pending_open.take() {
+            self.open_pdf(&path, &ctx);
+        } else if let Some(path) = self.pending_open_queue.pop_front() {
+            self.open_in_tab(&path, &ctx);
+        }
+        if !self.pending_open_queue.is_empty() {
+            ctx.request_repaint();
         }
         // 界面缩放 / 主题
         ctx.set_zoom_factor(self.ui_scale);
@@ -7926,6 +8209,12 @@ mod dash_tests {
             snap_frames: 0,
             textsel: textsel::TextSel::default(),
             chars_cache: HashMap::new(),
+            pending_open: None,
+            pending_open_queue: std::collections::VecDeque::new(),
+            pending_view_reload: None,
+            pending_replace_base: None,
+            close_save_rx: None,
+            export_rx: None,
             status: String::new(),
         }
     }
@@ -8346,7 +8635,16 @@ mod dash_tests {
         let ctx = egui::Context::default();
         let mut app = test_app();
         app.pdfium = Some(Box::leak(Box::new(pdfium)));
-        app.open_pdf(&work, &ctx);
+        // 拿不到锁会推迟到下一帧：测试里循环重试（和真 UI 的 pending_open 一样）
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.open_pdf(&work, &ctx);
+            if app.pending_open.is_none() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "等 PDFium 锁超时");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let pages = app.page_count;
         assert!(pages >= 2);
         // 工作副本是延迟创建的：只是看的时候不该花几百毫秒去解析整份 PDF
@@ -8354,6 +8652,18 @@ mod dash_tests {
         app.page_index = 0;
         app.insert_blank_page(&ctx);
         assert!(app.working.is_some(), "真正改页面时才建工作副本");
+        // 页面编辑后的视图重载也可能因后台渲染占锁而推迟：同样等到它完成
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.page_count != pages + 1 {
+            if let Some((p, pw)) = app.pending_view_reload.take() {
+                app.load_view_from(&p, pw.as_deref(), &ctx);
+            }
+            if app.page_count == pages + 1 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "等视图重载超时");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
 
         // 视图已经按新文档重建（来自临时镜像）
         assert_eq!(app.page_count, pages + 1, "插入后页数要 +1");
@@ -8367,6 +8677,104 @@ mod dash_tests {
         assert_eq!(std::fs::read(&work).unwrap(), before);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 主线程拿不到 PDFium 锁时，打开文件必须立即返回并排队，
+    /// 不能在 UI 线程死等（慢机上后台渲染/缩略图一占就是几秒到几十秒）。
+    #[test]
+    fn opening_defers_instead_of_blocking_the_ui_thread() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let held = pdfguard::lock();
+        let start = std::time::Instant::now();
+        app.open_pdf(std::path::Path::new("does-not-exist.pdf"), &ctx);
+        let took = start.elapsed();
+        drop(held);
+        assert!(took < std::time::Duration::from_millis(200), "不应阻塞：{took:?}");
+        assert!(
+            app.pending_open.is_some(),
+            "拿不到锁应该记下来等下一帧，而不是丢掉"
+        );
+    }
+
+    /// 页面编辑后的视图重载也不能在 UI 线程等锁。
+    #[test]
+    fn view_reload_defers_instead_of_blocking_the_ui_thread() {
+        let mut app = test_app();
+        let Some(pdfium) = locate_pdfium().and_then(|p| {
+            Pdfium::bind_to_library(&p).ok().map(Pdfium::new)
+        }) else {
+            eprintln!("跳过：没有 pdfium.dll");
+            return;
+        };
+        app.pdfium = Some(Box::leak(Box::new(pdfium)));
+        let ctx = egui::Context::default();
+        let held = pdfguard::lock();
+        let start = std::time::Instant::now();
+        app.load_view_from(std::path::Path::new("does-not-exist.pdf"), None, &ctx);
+        let took = start.elapsed();
+        drop(held);
+        assert!(took < std::time::Duration::from_millis(200), "不应阻塞：{took:?}");
+        assert!(app.pending_view_reload.is_some(), "应该排队等下一帧");
+    }
+
+    /// 整页纹理缺席（低内存被淘汰/还没出图）但区域图盖住了时，
+    /// 放大镜仍然要画出来，不能因为 page_textures 里没这一页就直接 return。
+    #[test]
+    fn loupe_paints_from_region_texture_without_page_texture() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 300.0)];
+        app.dims_known = vec![true];
+        app.page_count = 1;
+        app.scale = 1.0;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let img = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
+        let tex = ctx.load_texture("region", img, egui::TextureOptions::LINEAR);
+        app.region_tex.insert(
+            0,
+            RegionTex {
+                region: Region {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 400.0,
+                    h: 300.0,
+                },
+                width_px: 400,
+                tex,
+                color: None,
+            },
+        );
+        assert!(app.page_textures.is_empty());
+        app.snap_hint = Some((0, Pt::new(200.0, 150.0)));
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let cursor = app
+            .pdf_to_screen(0, Pt::new(206.0, 155.0), avail)
+            .expect("光标应在页内");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.paint_loupe(ui.painter(), avail, cursor);
+        });
+        out.textures_delta.clear();
+        fn texts_of(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        texts_of(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            texts_of(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("6×")),
+            "没有整页纹理时放大镜也应从区域图画出：{texts:?}"
+        );
     }
 
     /// 真的能键盘输入：把文字喂给 egui 事件流，编辑框要收进去；
@@ -9408,6 +9816,7 @@ mod dash_tests {
                 },
                 width_px: 842,
                 tex,
+                color: None,
             },
         );
 
@@ -9449,6 +9858,7 @@ mod dash_tests {
                 },
                 width_px: 1684 * 12,
                 tex,
+                color: None,
             },
         );
 

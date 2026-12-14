@@ -49,6 +49,13 @@ pub fn avail_ram_mb() -> u64 {
     status().map(|s| s.avail_phys / (1024 * 1024)).unwrap_or(0)
 }
 
+/// 逻辑 CPU 核数；取不到时返回 0。
+pub fn cpu_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0)
+}
+
 /// 小内存机器（< 8GB 总量，或当下可用 < 1.2GB）：各项位图预算减半。
 pub fn low_memory() -> bool {
     let total = total_ram_mb();
@@ -62,13 +69,39 @@ pub fn low_memory() -> bool {
     avail > 0 && avail < 1_200
 }
 
+/// 慢机/低配档位（比如办公本 T450：2~4 线程、8GB 内存）。
+///
+/// 和 `low_memory()` 的区别：8GB 机器内存不算“极小”，但 CPU 只有两核时
+/// 后台光栅化会明显拖慢前台，所以后台活儿要更保守、超时要更宽松。
+/// `KURISU_SLOW=1/0` 可以在快机上强制模拟/关闭这一档（用于兼容性验收）。
+pub fn slow_machine() -> bool {
+    if let Ok(v) = std::env::var("KURISU_SLOW") {
+        let v = v.trim();
+        if v == "1" || v.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if v == "0" || v.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    if low_memory() {
+        return true;
+    }
+    let total = total_ram_mb();
+    if total > 0 && total <= 9 * 1024 {
+        return true;
+    }
+    let cores = cpu_cores();
+    cores > 0 && cores <= 4
+}
+
 /// 所有页面位图加起来的上限（像素）。
 pub fn cache_pixel_budget() -> f32 {
     if let Some(v) = env_pixels("KURISU_CACHE_MP") {
         return v;
     }
-    if low_memory() {
-        16_000_000.0
+    if slow_machine() {
+        20_000_000.0
     } else {
         40_000_000.0
     }
@@ -79,7 +112,7 @@ pub fn max_render_pixels() -> f32 {
     if let Some(v) = env_pixels("KURISU_RENDER_MP") {
         return v;
     }
-    if low_memory() {
+    if slow_machine() {
         10_000_000.0
     } else {
         16_000_000.0

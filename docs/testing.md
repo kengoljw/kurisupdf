@@ -42,7 +42,23 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 > 历史教训：这两个复制测试原来先写 `SENTINEL` 再读"原内容"，等于把 `SENTINEL` 当成了用户原内容 ——
 > 跑完测试剪贴板里就剩 `SENTINEL`。现在先读后写，并有 `cargo test` 前后的实测记录。
 
-## 测试清单（216 个）
+## 低配/慢机兼容性（T450 这一类机器）
+
+开发机（G5：8 核 / 32GB）上测过不代表办公本上能用。交活前多做三件事：
+
+1. **在快机上模拟慢机**：`set KURISU_SLOW=1` 启动，内存预算按低配档走、区域超时放宽、
+   缩略图只排 1 张。再叠 `KURISU_RENDER_MP=6`、`KURISU_CACHE_MP=12` 压一压。
+2. **压着后台任务做操作**：打开一份大图纸后，趁着「渲染中/清晰化中」立刻再拖一个 PDF
+   进窗口、缩放、画尺寸标注（看放大镜），再点关闭。任何一步窗口都应该能重绘，不该
+   出现"未响应"。
+3. **卡住看日志**：真机卡住时等 5 秒，`%TEMP%\kurisupdf-hang.log` 会记下卡在哪个阶段、
+   PDFium 锁被占了多久、显卡驱动版本；设置面板的「导出诊断报告」/ `--diag` 也会带上。
+
+对应回归测试：`opening_defers_instead_of_blocking_the_ui_thread`、
+`view_reload_defers_instead_of_blocking_the_ui_thread`、
+`loupe_paints_from_region_texture_without_page_texture`。
+
+## 测试清单（275 个）
 
 ### lib（118 个）
 
@@ -151,6 +167,8 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `KURISU_PICK_DEMO=1` | 两个叠放的矩形 + 已弹出的候选列表（没有真鼠标也能看排版） |
 | `KURISU_LOUPE_DUMP=1` | 把放大镜那块高清图存到 `%TEMP%\kurisu_loupe_dump.png` |
 | `KURISU_HEAVY=black` | 面积标注用 Arial Black（默认是 Arial Bold，小字号下更清楚） |
+| `KURISU_SLOW=1` | 强制慢机档（低配预算/更宽容的区域超时/缩略图先只排 1 张；`0` 强制关闭） |
+| `KURISU_DIAG=1` | 启动时打印硬件档位；卡顿日志仍写 `%TEMP%\\kurisupdf-hang.log` |
 | `KURISU_NO_LOUPE=1` | 关掉标定时的放大镜 |
 | `KURISU_LOUPE_DEBUG=1` | 每帧打印放大镜的 raw/target/uv（核对取图位置） |
 | `KURISU_ZOOM_SEQ=4,8,12` | 逐级放大（每级 40 帧），用来验证"放大后会不会重新渲染区域图"——只设一次 `KURISU_ZOOM` 测不出来 |
