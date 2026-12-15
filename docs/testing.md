@@ -58,7 +58,7 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 `view_reload_defers_instead_of_blocking_the_ui_thread`、
 `loupe_paints_from_region_texture_without_page_texture`。
 
-## 测试清单（275 个）
+## 测试清单（279 个）
 
 ### lib（118 个）
 

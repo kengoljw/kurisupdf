@@ -73,6 +73,7 @@ impl PdfApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.textsel.clear();
             self.dim_first = None;
+            self.pending_pick = None;
             self.calib_first = None;
             self.show_help = false;
             self.annot.clear_selection();
@@ -296,6 +297,18 @@ impl PdfApp {
                             self.annot.tool = tool;
                             self.textsel.clear();
                         }
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("测量").small().weak());
+                for (tool, icon, label) in [
+                    (Tool::MeasureAngle, "angle", "角度（依次点顶点、两边上的点）"),
+                    (Tool::MeasureRadius, "radius", "半径（圆/弧上点三个点）"),
+                    (Tool::MeasureCoord, "coord", "点坐标（相对页面左下角）"),
+                ] {
+                    if icons::menu_item(ui, icon, label, self.annot.tool == tool, true).clicked() {
+                        self.set_tool(tool);
                         ui.close();
                     }
                 }

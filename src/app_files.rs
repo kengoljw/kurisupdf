@@ -229,6 +229,7 @@ impl PdfApp {
             };
             self.page_dims.push(dims);
         }
+        self.dims_rev = self.dims_rev.wrapping_add(1);
         drop(_guard);
         self.page_index = self.page_index.min(self.page_count.saturating_sub(1));
         self.page_textures.clear();

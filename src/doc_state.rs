@@ -8,7 +8,7 @@ use crate::search;
 use crate::textsel;
 use crate::{DragState, TextEditor};
 use eframe::egui;
-use kurisupdf::annotations::{AnnotStore, Pt};
+use kurisupdf::annotations::{AnnotStore, Pt, Tool};
 use kurisupdf::pdfffi::Region;
 use pdfium_render::prelude::PdfDocument;
 use std::collections::HashMap;
@@ -93,6 +93,7 @@ pub(crate) struct DocState {
     pub(crate) save_dirty: Option<std::time::Instant>,
     pub(crate) saved_hash: u64,
     pub(crate) dim_first: Option<(usize, Pt)>,
+    pub(crate) pending_pick: Option<(Tool, usize, Vec<Pt>)>,
     pub(crate) snap_hint: Option<(usize, Pt)>,
     pub(crate) rotation: u16,
     pub(crate) textsel: textsel::TextSel,

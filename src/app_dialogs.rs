@@ -1088,7 +1088,7 @@ impl PdfApp {
                 ui.separator();
                 if ui
                     .button("导出测量结果 CSV")
-                    .on_hover_text("测长/测面/尺寸结果，Excel 可直接打开")
+                    .on_hover_text("测长/测面/尺寸/角度/半径/坐标结果，Excel 可直接打开")
                     .clicked()
                 {
                     self.export_csv();

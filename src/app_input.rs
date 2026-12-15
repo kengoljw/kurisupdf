@@ -105,7 +105,14 @@ impl PdfApp {
             || self.annot.tool.is_multi_point()
             || matches!(
                 self.annot.tool,
-                Tool::Dimension | Tool::Calibrate | Tool::Freehand | Tool::Text | Tool::Label
+                Tool::Dimension
+                    | Tool::MeasureAngle
+                    | Tool::MeasureRadius
+                    | Tool::MeasureCoord
+                    | Tool::Calibrate
+                    | Tool::Freehand
+                    | Tool::Text
+                    | Tool::Label
             );
         let ortho_anchor = self
             .annot
@@ -125,6 +132,11 @@ impl PdfApp {
                 _ => None,
             })
             .or_else(|| self.dim_first.map(|(_, a)| a))
+            .or_else(|| {
+                self.pending_pick
+                    .as_ref()
+                    .and_then(|(_, _, pts)| pts.last().copied())
+            })
             .or_else(|| self.calib_first.map(|(_, a)| a));
         let (pt, snap_hit) = if want_snap {
             self.snap_point(page, pt, ortho_anchor)
@@ -159,7 +171,12 @@ impl PdfApp {
             // 画图形时（矩形/椭圆/线/箭头/折线/多边形/测长测面）**手柄不抢点击**：
             // 吸附把指针拉到已有顶点上，正好也是那个标注的手柄——松手就变成拖顶点，
             // 想接着画的那个点根本落不下去（用户报的"吸附端点失效"就是这个）。
-            let drawing_geom = self.annot.tool.is_drag() || self.annot.tool.is_multi_point();
+            let drawing_geom = self.annot.tool.is_drag()
+                || self.annot.tool.is_multi_point()
+                || matches!(
+                    self.annot.tool,
+                    Tool::MeasureAngle | Tool::MeasureRadius | Tool::MeasureCoord
+                );
             // 0) 测量文字可以拖到别处（点在文字上才生效）
             let label_hit = self.annot.selected.and_then(|id| {
                 let a = self.annot.get(id)?;
@@ -532,6 +549,52 @@ impl PdfApp {
                     }
                     return true;
                 }
+                Tool::MeasureCoord => {
+                    self.begin_edit();
+                    let style = self.annot.style.clone();
+                    let id = self.annot.add(page, Shape::Coord { p: pt }, style);
+                    self.annot.selected = Some(id);
+                    self.annot.tool = Tool::Select;
+                    self.status = "已标注坐标".to_owned();
+                    return true;
+                }
+                Tool::MeasureAngle | Tool::MeasureRadius => {
+                    let tool = self.annot.tool;
+                    let need = tool.pick_count().unwrap_or(3);
+                    let same = matches!(
+                        &self.pending_pick,
+                        Some((t, pg, _)) if *t == tool && *pg == page
+                    );
+                    if !same {
+                        self.pending_pick = Some((tool, page, vec![pt]));
+                        self.status = match tool {
+                            Tool::MeasureAngle => "角度：再点第 1 条边上的一点".to_owned(),
+                            _ => "半径：再点圆上第 2 个点".to_owned(),
+                        };
+                        return true;
+                    }
+                    let mut done_pts: Option<Vec<Pt>> = None;
+                    if let Some((_, _, pts)) = &mut self.pending_pick {
+                        // 同一个点连点两下不算一步（手抖/双击）
+                        if pts.last().map(|p| p.dist(&pt) < 0.5).unwrap_or(false) {
+                            return true;
+                        }
+                        pts.push(pt);
+                        self.status = match (tool, pts.len()) {
+                            (Tool::MeasureAngle, 2) => "角度：再点第 2 条边上的一点".to_owned(),
+                            (Tool::MeasureRadius, 2) => "半径：再点圆上第 3 个点".to_owned(),
+                            _ => self.status.clone(),
+                        };
+                        if pts.len() >= need {
+                            done_pts = Some(pts.clone());
+                        }
+                    }
+                    if let Some(pts) = done_pts {
+                        self.pending_pick = None;
+                        self.finish_pick_measure(tool, page, &pts);
+                    }
+                    return true;
+                }
                 Tool::Calibrate => {
                     match self.calib_first {
                         None => self.calib_first = Some((page, pt)),
@@ -635,6 +698,49 @@ impl PdfApp {
             self.drag = None;
         }
         false
+    }
+
+    /// 角度/半径三点选完后落成标注。
+    ///
+    /// 角度：第 1 下点**顶点**，第 2、3 下点两条边上的点；
+    /// 半径：三个点在同一个圆/弧上，三点定圆。
+    fn finish_pick_measure(&mut self, tool: Tool, page: usize, pts: &[Pt]) {
+        let shape = match tool {
+            Tool::MeasureAngle => {
+                if pts.len() < 3 {
+                    return;
+                }
+                Shape::Angle {
+                    a: pts[1],
+                    b: pts[0],
+                    c: pts[2],
+                }
+            }
+            Tool::MeasureRadius => {
+                if pts.len() < 3 {
+                    return;
+                }
+                let Some(center) = annotations::circumcenter(pts[0], pts[1], pts[2]) else {
+                    self.toast("三点共线，定不出圆");
+                    return;
+                };
+                Shape::Radius {
+                    center,
+                    on: pts[0],
+                }
+            }
+            _ => return,
+        };
+        self.begin_edit();
+        let style = self.annot.style.clone();
+        let id = self.annot.add(page, shape, style);
+        self.annot.selected = Some(id);
+        self.annot.sub = SubSel::None;
+        self.annot.tool = Tool::Select;
+        self.status = match tool {
+            Tool::MeasureAngle => "已标注角度".to_owned(),
+            _ => "已标注半径".to_owned(),
+        };
     }
 
     pub(crate) fn finish_draft(&mut self) {

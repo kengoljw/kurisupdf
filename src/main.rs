@@ -1140,6 +1140,9 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("标签（引线标注）", "—"),
             ("自由绘制", "—"),
             ("尺寸标注", "—"),
+            ("角度测量（三点）", "—"),
+            ("半径测量（三点定圆）", "—"),
+            ("点坐标标注", "—"),
             ("校准比例", "—"),
             ("吸附开关", "—"),
             ("临时关闭吸附 / 正交", "Alt（拖动时）"),
@@ -1719,6 +1722,8 @@ struct PdfApp {
     saved_hash: u64,
     /// 尺寸标注的第一点
     dim_first: Option<(usize, Pt)>,
+    /// 点选式测量（角度/半径/坐标）已经点下的点
+    pending_pick: Option<(Tool, usize, Vec<Pt>)>,
     /// 吸附命中点（PDF 坐标），用于画反馈
     snap_hint: Option<(usize, Pt)>,
     /// 吸附开关
@@ -1764,6 +1769,10 @@ struct PdfApp {
     shortcuts_filter: String,
     /// 文档代次：切换文件/标签时 +1，用来丢弃旧的渲染结果
     doc_gen: u64,
+    /// 页面尺寸变化计数（缓存 page_tops 用；只在页尺寸/旋转/缩放/换文档时失效）
+    dims_rev: u64,
+    /// 连续模式页顶位置缓存：((doc_gen, dims_rev, rotation, scale_bits), tops)
+    page_tops_cache: std::cell::RefCell<Option<((u64, u64, u16, u32), std::rc::Rc<Vec<f32>>)>>,
     /// 打开的标签页
     tabs: Vec<Tab>,
     /// 当前标签页下标
@@ -2005,6 +2014,7 @@ impl PdfApp {
             calib_dialog: None,
             saved_hash: 0,
             dim_first: None,
+            pending_pick: None,
             snap_hint: None,
             snap_enabled: true,
             last_modifiers: egui::Modifiers::default(),
@@ -2027,6 +2037,8 @@ impl PdfApp {
             show_shortcuts: false,
             shortcuts_filter: String::new(),
             doc_gen: 0,
+            dims_rev: 0,
+            page_tops_cache: std::cell::RefCell::new(None),
             tabs: Vec::new(),
             active_tab: 0,
             annot_clip: Vec::new(),
@@ -2475,6 +2487,7 @@ impl PdfApp {
             save_dirty: self.save_dirty.take(),
             saved_hash: self.saved_hash,
             dim_first: self.dim_first.take(),
+            pending_pick: self.pending_pick.take(),
             snap_hint: self.snap_hint.take(),
             rotation: self.rotation,
             textsel: std::mem::take(&mut self.textsel),
@@ -2511,6 +2524,7 @@ impl PdfApp {
         self.save_dirty = d.save_dirty;
         self.saved_hash = d.saved_hash;
         self.dim_first = d.dim_first;
+        self.pending_pick = d.pending_pick;
         self.snap_hint = d.snap_hint;
         self.rotation = d.rotation;
         self.textsel = d.textsel;
@@ -2520,6 +2534,7 @@ impl PdfApp {
         self.working = d.working;
         // 换了文档：旧的在途请求作废，浮动窗位置也重算
         self.doc_gen = self.doc_gen.wrapping_add(1);
+        self.page_tops_cache.borrow_mut().take();
         self.props_rect = None;
         self.editor_rect = None;
         self.menu_rect = None;
@@ -2559,6 +2574,7 @@ impl PdfApp {
             save_dirty: None,
             saved_hash: 0,
             dim_first: None,
+            pending_pick: None,
             snap_hint: None,
             rotation: 0,
             textsel: textsel::TextSel::default(),
@@ -2710,6 +2726,7 @@ impl PdfApp {
         self.chars_cache.clear();
         self.textsel.clear();
         self.calib_first = None;
+        self.pending_pick = None;
         self.calib_dialog = None;
         self.doc_path = Some(path.to_path_buf());
         self.save_path = None;
@@ -2780,6 +2797,7 @@ impl PdfApp {
                 // 图纸集几乎所有页同尺寸；真翻过去时再取准确的（ensure_page_dims）。
                 // 全量取一遍会让 pdfium 逐页解析内容流，大图纸要好几百毫秒。
                 self.page_dims.clear();
+                self.dims_rev = self.dims_rev.wrapping_add(1);
                 let first = match doc.pages().get(0) {
                     Ok(p) => (p.width().value, p.height().value),
                     Err(_) => (595.0, 842.0),
@@ -2923,6 +2941,7 @@ impl PdfApp {
         self.page_count = count;
         self.page_dims.clear();
         self.page_dims.resize(count, first);
+        self.dims_rev = self.dims_rev.wrapping_add(1);
         self.dims_known.clear();
         self.dims_known.resize(count, false);
         if count > 0 {
@@ -2993,6 +3012,7 @@ impl PdfApp {
         if let Ok(p) = doc.pages().get(page as i32) {
             if page < self.page_dims.len() {
                 self.page_dims[page] = (p.width().value, p.height().value);
+                self.dims_rev = self.dims_rev.wrapping_add(1);
             }
         }
         if page < self.dims_known.len() {
@@ -3160,12 +3180,23 @@ impl PdfApp {
     }
 
     /// 连续模式下每页顶部相对文档顶部的 y 偏移（像素）。
-    fn page_tops(&self) -> Vec<f32> {
+    ///
+    /// 缓存按（文档代次、页尺寸修订、视图旋转、缩放）失效：绘制每帧都要查它，
+    /// 页多时反复分配/装满 Vec 是纯浪费（11.4）。
+    fn page_tops(&self) -> std::rc::Rc<Vec<f32>> {
+        let key = (self.doc_gen, self.dims_rev, self.rotation, self.scale.to_bits());
+        if let Some((k, v)) = &*self.page_tops_cache.borrow() {
+            if *k == key {
+                return v.clone();
+            }
+        }
         // 布局用"旋转后"的页面尺寸，这样 90° 旋转时页面高度自动变成原宽度
         let dims: Vec<(f32, f32)> = (0..self.page_dims.len())
             .map(|p| self.view_dims(p))
             .collect();
-        layout::page_tops(&dims, self.scale, PAGE_GAP)
+        let tops = std::rc::Rc::new(layout::page_tops(&dims, self.scale, PAGE_GAP));
+        *self.page_tops_cache.borrow_mut() = Some((key, tops.clone()));
+        tops
     }
 
     /// 连续模式文档总高度（像素）。
@@ -4775,6 +4806,8 @@ impl PdfApp {
         self.annot.draft = None;
         self.annot.selected = None;
         self.annot.tool = t;
+        self.pending_pick = None;
+        self.dim_first = None;
         self.textsel.clear();
     }
 
@@ -5238,7 +5271,7 @@ impl PdfApp {
             self.annot.style.decimals,
         );
         if csv.lines().count() <= 1 {
-            self.toast("没有可导出的测量结果（先画测长/测面）");
+            self.toast("没有可导出的测量结果（先画测长/测面/角度/半径/坐标）");
             return;
         }
         let name = self
@@ -7542,6 +7575,9 @@ pub(crate) fn shape_kind_label(shape: &Shape) -> &'static str {
         Shape::MeasureLen { .. } => "测长",
         Shape::MeasureArea { .. } => "测面积",
         Shape::Dimension { .. } => "尺寸",
+        Shape::Angle { .. } => "角度",
+        Shape::Radius { .. } => "半径",
+        Shape::Coord { .. } => "坐标",
         Shape::TextMark { kind, .. } => kind.label(),
     }
 }
@@ -7589,6 +7625,16 @@ pub(crate) fn translate_shape(shape: &mut Shape, dx: f32, dy: f32) {
             mv(a);
             mv(b);
         }
+        Shape::Angle { a, b, c } => {
+            mv(a);
+            mv(b);
+            mv(c);
+        }
+        Shape::Radius { center, on } => {
+            mv(center);
+            mv(on);
+        }
+        Shape::Coord { p } => mv(p),
     }
 }
 
@@ -7609,6 +7655,9 @@ pub(crate) fn is_degenerate(shape: &Shape) -> bool {
         Shape::MeasureLen { points } => points.len() < 2,
         Shape::MeasureArea { points, .. } => points.len() < 3,
         Shape::Dimension { a, b, .. } => a.dist(b) < 1.5,
+        Shape::Angle { a, b, c } => a.dist(b) < 1.5 || b.dist(c) < 1.5,
+        Shape::Radius { center, on } => center.dist(on) < 1.5,
+        Shape::Coord { .. } => false,
         // 文字标记只要有一行就算有效
         Shape::TextMark { rects, .. } => rects.is_empty(),
     }
@@ -8162,6 +8211,7 @@ mod dash_tests {
             calib_dialog: None,
             saved_hash: 0,
             dim_first: None,
+            pending_pick: None,
             snap_hint: None,
             snap_enabled: true,
             last_modifiers: egui::Modifiers::default(),
@@ -8178,6 +8228,8 @@ mod dash_tests {
             show_shortcuts: false,
             shortcuts_filter: String::new(),
             doc_gen: 0,
+            dims_rev: 0,
+            page_tops_cache: std::cell::RefCell::new(None),
             tabs: Vec::new(),
             active_tab: 0,
             annot_clip: Vec::new(),
@@ -8332,6 +8384,54 @@ mod dash_tests {
         assert_eq!(app.annot.items.len(), 1, "松开后应生成一个标注");
         assert!(matches!(app.annot.items[0].shape, Shape::Rect { .. }));
         assert_eq!(app.annot.selected, Some(app.annot.items[0].id));
+    }
+
+    /// 12.3：角度/半径/坐标三个点选式测量工具。
+    #[test]
+    fn angle_radius_coord_tools_create_annotations() {
+        let mut app = test_app();
+        app.scale = 1.0;
+        app.snap_enabled = false;
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let click = |app: &mut PdfApp, pt: Pt| {
+            let sp = app.pdf_to_screen(0, pt, avail).expect("页内点");
+            app.handle_annotation_input(avail, Some(sp), true, false, true, false);
+            app.handle_annotation_input(avail, Some(sp), false, false, false, true);
+        };
+
+        app.annot.tool = Tool::MeasureAngle;
+        click(&mut app, Pt::new(300.0, 300.0)); // 顶点
+        click(&mut app, Pt::new(400.0, 300.0));
+        click(&mut app, Pt::new(300.0, 400.0));
+        let angle = app.annot.items.last().expect("角度标注应生成").shape.clone();
+        match angle {
+            Shape::Angle { a, b, c } => {
+                let deg = kurisupdf::annotations::angle_between(a, b, c).to_degrees();
+                assert!((deg - 90.0).abs() < 1.0, "角度应约 90°，实际 {deg}");
+            }
+            other => panic!("不是角度：{other:?}"),
+        }
+        assert_eq!(app.annot.tool, Tool::Select, "选完自动切回选择");
+
+        app.annot.tool = Tool::MeasureRadius;
+        click(&mut app, Pt::new(350.0, 400.0));
+        click(&mut app, Pt::new(300.0, 450.0));
+        click(&mut app, Pt::new(250.0, 400.0));
+        match &app.annot.items.last().expect("半径标注应生成").shape {
+            Shape::Radius { center, on } => {
+                assert!(center.dist(&Pt::new(300.0, 400.0)) < 1.0, "圆心不对：{center:?}");
+                assert!((center.dist(on) - 50.0).abs() < 1.0, "半径不对");
+            }
+            other => panic!("不是半径：{other:?}"),
+        }
+
+        app.annot.tool = Tool::MeasureCoord;
+        click(&mut app, Pt::new(123.0, 456.0));
+        assert!(matches!(
+            app.annot.items.last().map(|a| &a.shape),
+            Some(Shape::Coord { .. })
+        ));
+        assert_eq!(app.annot.tool, Tool::Select);
     }
 
     /// 回归（用户报的「吸附端点失效」）：画图形时，吸附到已有顶点后按下，
@@ -9103,7 +9203,7 @@ mod dash_tests {
             !ORDINARY_TOOLS.iter().any(|(_, icon, _)| *icon == "cloud"),
             "工具栏不应再有云线按钮"
         );
-        assert_eq!(annotations::Tool::ALL.len(), 16);
+        assert_eq!(annotations::Tool::ALL.len(), 19);
         assert!(annotations::LineStyle::ALL.contains(&LineStyle::Cloud));
         assert_eq!(LineStyle::Cloud.label(), "云线");
         // 线型能存盘再读回来

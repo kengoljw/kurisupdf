@@ -840,31 +840,56 @@ pub fn measure_csv(
         if a.from_pdf || !a.visible {
             continue;
         }
-        let (kind, value) = if let Some(l) = shape_length_pt(&a.shape) {
-            let is_area = shape_area_pt2(&a.shape).is_some()
-                && matches!(a.shape, Shape::MeasureArea { .. } | Shape::Polygon { .. });
-            if is_area {
-                let area = shape_area_pt2(&a.shape).unwrap_or(0.0);
-                ("面积", pt2_to_units(scale.mm_per_pt, unit, area))
-            } else {
-                ("长度", pt_to_units(scale.mm_per_pt, unit, l))
-            }
-        } else if let Some(area) = shape_area_pt2(&a.shape) {
-            ("面积", pt2_to_units(scale.mm_per_pt, unit, area))
-        } else {
-            continue;
-        };
-        // 数值用点号小数，Excel 中文环境也能识别
-        let v = format!("{:.*}", decimals as usize, value);
-        let unit_txt = if kind == "面积" {
-            format!("{}²", unit.label())
-        } else {
-            unit.label().to_string()
-        };
-        let note = if a.content.is_empty() {
+        let mut note = if a.content.is_empty() {
             String::new()
         } else {
             a.content.replace(',', "，").replace('\n', " ")
+        };
+        // 新增的角度/半径/坐标先单独处理（不混进"长度"）
+        let (kind, value, unit_override) = match &a.shape {
+            Shape::Angle { a: pa, b: pb, c: pc } => {
+                ("角度", angle_between(*pa, *pb, *pc).to_degrees(), Some("°".to_string()))
+            }
+            Shape::Radius { center, on } => (
+                "半径",
+                pt_to_units(scale.mm_per_pt, unit, center.dist(on)),
+                None,
+            ),
+            Shape::Coord { p } => {
+                let x = pt_to_units(scale.mm_per_pt, unit, p.x);
+                let y = pt_to_units(scale.mm_per_pt, unit, p.y);
+                let u = unit.label();
+                let extra = format!("Y={y:.d$} {u}", d = decimals as usize);
+                if note.is_empty() {
+                    note = extra;
+                } else {
+                    note = format!("{extra}；{note}");
+                }
+                ("坐标", x, None)
+            }
+            shape => {
+                if let Some(l) = shape_length_pt(shape) {
+                    let is_area = shape_area_pt2(shape).is_some()
+                        && matches!(shape, Shape::MeasureArea { .. } | Shape::Polygon { .. });
+                    if is_area {
+                        let area = shape_area_pt2(shape).unwrap_or(0.0);
+                        ("面积", pt2_to_units(scale.mm_per_pt, unit, area), None)
+                    } else {
+                        ("长度", pt_to_units(scale.mm_per_pt, unit, l), None)
+                    }
+                } else if let Some(area) = shape_area_pt2(shape) {
+                    ("面积", pt2_to_units(scale.mm_per_pt, unit, area), None)
+                } else {
+                    continue;
+                }
+            }
+        };
+        // 数值用点号小数，Excel 中文环境也能识别
+        let v = format!("{:.*}", decimals as usize, value);
+        let unit_txt = match unit_override {
+            Some(u) => u,
+            None if kind == "面积" => format!("{}²", unit.label()),
+            None => unit.label().to_string(),
         };
         out.push_str(&format!(
             "{},{},{},{},{}\n",
@@ -892,6 +917,12 @@ pub enum Tool {
     MeasureArea,
     /// 尺寸标注（两点 + 尺寸线）
     Dimension,
+    /// 三点角度测量：a、c 是两条边上的点，b 是顶点
+    MeasureAngle,
+    /// 圆/弧半径：图上点三个点定一个圆，标中心到第一点的半径
+    MeasureRadius,
+    /// 点坐标标注：点一个点，标它相对页面左下角的坐标
+    MeasureCoord,
     /// 比例尺两点标定
     Calibrate,
     Rect,
@@ -914,6 +945,9 @@ impl Tool {
             Tool::MeasureLen => "测长",
             Tool::MeasureArea => "测面",
             Tool::Dimension => "尺寸",
+            Tool::MeasureAngle => "角度",
+            Tool::MeasureRadius => "半径",
+            Tool::MeasureCoord => "坐标",
             Tool::Calibrate => "标定",
             Tool::Rect => "矩形",
             Tool::Ellipse => "椭圆",
@@ -942,8 +976,23 @@ impl Tool {
     pub fn is_measure(self) -> bool {
         matches!(
             self,
-            Tool::MeasureLen | Tool::MeasureArea | Tool::Dimension | Tool::Calibrate
+            Tool::MeasureLen
+                | Tool::MeasureArea
+                | Tool::Dimension
+                | Tool::MeasureAngle
+                | Tool::MeasureRadius
+                | Tool::MeasureCoord
+                | Tool::Calibrate
         )
+    }
+
+    /// 点选式测量工具需要点几下（0 = 不是点选式）。
+    pub fn pick_count(self) -> Option<usize> {
+        match self {
+            Tool::MeasureAngle | Tool::MeasureRadius => Some(3),
+            Tool::MeasureCoord => Some(1),
+            _ => None,
+        }
     }
 
     pub fn is_drag(self) -> bool {
@@ -953,13 +1002,16 @@ impl Tool {
         )
     }
 
-    pub const ALL: [Tool; 16] = [
+    pub const ALL: [Tool; 19] = [
         Tool::Select,
         Tool::Hand,
         Tool::TextSelect,
         Tool::MeasureLen,
         Tool::MeasureArea,
         Tool::Dimension,
+        Tool::MeasureAngle,
+        Tool::MeasureRadius,
+        Tool::MeasureCoord,
         Tool::Calibrate,
         Tool::Rect,
         Tool::Ellipse,
@@ -997,6 +1049,12 @@ pub enum Shape {
     MeasureArea { points: Vec<Pt>, bulges: Vec<f32> },
     /// 尺寸标注：`a`,`b` 是被测两点，`gap` 是尺寸线偏移（点，正=法线正侧）。
     Dimension { a: Pt, b: Pt, gap: f32 },
+    /// 三点角度：`b` 是顶点，`a`、`c` 是两条边上的点。
+    Angle { a: Pt, b: Pt, c: Pt },
+    /// 圆/弧半径：`center` 是圆心，`on` 是圆周上一点（长度 = 半径）。
+    Radius { center: Pt, on: Pt },
+    /// 点坐标标注：`p` 是要标坐标的点（相对页面左下角，按比例尺换算）。
+    Coord { p: Pt },
     /// 建筑图库符号：`id` 是符号库里的名字，`a`/`b` 是放置框的两个对角。
     /// 几何来自符号库（归一化路径），sidecar 里**只存 id**，改路径不用重存文档。
     Symbol { id: String, a: Pt, b: Pt },
@@ -1034,6 +1092,40 @@ impl TextMarkKind {
     }
 }
 
+/// 两点对顶点 `b` 张成的夹角（弧度，0..π）。
+///
+/// `a`、`c` 的先后不影响大小（取绝对值），画面上标的就是这个内角。
+pub fn angle_between(a: Pt, b: Pt, c: Pt) -> f32 {
+    let u = (a.x - b.x, a.y - b.y);
+    let v = (c.x - b.x, c.y - b.y);
+    let dot = u.0 * v.0 + u.1 * v.1;
+    let cross = u.0 * v.1 - u.1 * v.0;
+    if dot == 0.0 && cross == 0.0 {
+        return 0.0;
+    }
+    cross.atan2(dot).abs()
+}
+
+/// 三点定圆：返回圆心（三点共线或重合时返回 None）。
+pub fn circumcenter(a: Pt, b: Pt, c: Pt) -> Option<Pt> {
+    let ux = b.x - a.x;
+    let uy = b.y - a.y;
+    let vx = c.x - a.x;
+    let vy = c.y - a.y;
+    let cross = ux * vy - uy * vx;
+    let scale = (ux * ux + uy * uy).sqrt().max((vx * vx + vy * vy).sqrt()).max(1.0);
+    if cross.abs() < 1e-4 * scale * scale {
+        return None;
+    }
+    let a2 = a.x * a.x + a.y * a.y;
+    let b2 = b.x * b.x + b.y * b.y;
+    let c2 = c.x * c.x + c.y * c.y;
+    let d = 2.0 * cross;
+    let cx = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d;
+    let cy = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
+    Some(Pt::new(cx, cy))
+}
+
 impl Shape {
     /// 测面积形状。
     pub fn measure_area(points: Vec<Pt>) -> Self {
@@ -1061,7 +1153,12 @@ impl Shape {
     pub fn is_measure(&self) -> bool {
         matches!(
             self,
-            Shape::MeasureLen { .. } | Shape::MeasureArea { .. } | Shape::Dimension { .. }
+            Shape::MeasureLen { .. }
+                | Shape::MeasureArea { .. }
+                | Shape::Dimension { .. }
+                | Shape::Angle { .. }
+                | Shape::Radius { .. }
+                | Shape::Coord { .. }
         )
     }
 
@@ -1219,6 +1316,16 @@ impl Shape {
                 b: r(*b),
                 gap: *gap,
             },
+            Shape::Angle { a, b, c } => Shape::Angle {
+                a: r(*a),
+                b: r(*b),
+                c: r(*c),
+            },
+            Shape::Radius { center, on } => Shape::Radius {
+                center: r(*center),
+                on: r(*on),
+            },
+            Shape::Coord { p } => Shape::Coord { p: r(*p) },
             // 符号**不烘焙**：几何来自图库的归一化路径，必须交给 `SymbolDef::place()`
             // 绕放置框中心刚性旋转。烘焙 a/b 两个角点会把放置框变成"旋转后的包围盒"，
             // place() 再按 min/max 归一化，符号就被拉歪/转错（门就是这个问题）。
@@ -1254,6 +1361,9 @@ impl Shape {
             | Shape::Arrow { a, b, .. }
             | Shape::Symbol { a, b, .. }
             | Shape::Image { a, b, .. } => vec![*a, *b],
+            Shape::Angle { a, b, c } => vec![*a, *b, *c],
+            Shape::Radius { center, on } => vec![*center, *on],
+            Shape::Coord { p } => vec![*p],
             Shape::TextMark { rects, .. } => rects
                 .iter()
                 .flat_map(|(a, b)| [*a, *b])
@@ -1351,6 +1461,9 @@ impl Shape {
             | Shape::Arrow { a, b, .. }
             | Shape::Symbol { a, b, .. }
             | Shape::Image { a, b, .. } => vec![*a, *b],
+            Shape::Angle { a, b, c } => vec![*a, *b, *c],
+            Shape::Radius { center, on } => vec![*center, *on],
+            Shape::Coord { p } => vec![*p],
             Shape::Polyline { points, .. }
             | Shape::Polygon { points, .. }
             | Shape::Freehand { points } => points.clone(),
@@ -1486,6 +1599,20 @@ impl Shape {
                 }
                 _ => false,
             },
+            Shape::Angle { a, b, c } => match idx {
+                0 => { *a = p; true }
+                1 => { *b = p; true }
+                2 => { *c = p; true }
+                _ => false,
+            },
+            Shape::Radius { center, on } => match idx {
+                0 => { *center = p; true }
+                1 => { *on = p; true }
+                _ => false,
+            },
+            Shape::Coord { p: q } => {
+                if idx == 0 { *q = p; true } else { false }
+            }
             Shape::TextMark { .. } => false,
             Shape::Text { pos, .. } => {
                 if idx == 0 {
@@ -2697,6 +2824,13 @@ fn shape_hit(shape: &Shape, font_size: f32, pt: Pt, tol: f32) -> bool {
         Shape::Freehand { points } => points
             .windows(2)
             .any(|w| dist_point_segment(w[0], w[1], pt) <= tol),
+        Shape::Angle { a, b, c } => {
+            dist_point_segment(*a, *b, pt) <= tol || dist_point_segment(*b, *c, pt) <= tol
+        }
+        Shape::Radius { center, on } => {
+            dist_point_segment(*center, *on, pt) <= tol || pt.dist(center) <= tol
+        }
+        Shape::Coord { p } => pt.dist(p) <= tol.max(4.0),
         _ => {
             let (min, max) = shape.bounds();
             pt.x >= min.x - tol && pt.x <= max.x + tol && pt.y >= min.y - tol && pt.y <= max.y + tol
@@ -4068,6 +4202,50 @@ mod tests {
         assert!(csv.contains("1500.0"), "面积应为 1500.0 mm²：{csv}");
         assert!(csv.contains("20.0"), "长度应为 20.0 mm：{csv}");
         assert!(csv.contains("mm²"));
+    }
+
+    #[test]
+    fn angle_and_circumcircle_math() {
+        // 直角：b 是顶点
+        let deg = angle_between(Pt::new(10.0, 0.0), Pt::new(0.0, 0.0), Pt::new(0.0, 10.0)).to_degrees();
+        assert!((deg - 90.0).abs() < 1e-3, "应算出 90°，实际 {deg}");
+        // 180°（三点共线）
+        let deg2 = angle_between(Pt::new(-5.0, 0.0), Pt::new(0.0, 0.0), Pt::new(5.0, 0.0)).to_degrees();
+        assert!((deg2 - 180.0).abs() < 1e-3);
+        // 三点定圆：圆心 (0,0) 半径 10
+        let c = circumcenter(Pt::new(10.0, 0.0), Pt::new(0.0, 10.0), Pt::new(-10.0, 0.0)).unwrap();
+        assert!(c.dist(&Pt::new(0.0, 0.0)) < 1e-3, "圆心不对：{c:?}");
+        // 共线定不出圆
+        assert!(circumcenter(Pt::new(0.0, 0.0), Pt::new(5.0, 0.0), Pt::new(10.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn measure_csv_covers_angle_radius_coord() {
+        let mut st = AnnotStore::new();
+        st.scale.mm_per_pt = 0.5;
+        st.add(
+            0,
+            Shape::Angle {
+                a: Pt::new(10.0, 0.0),
+                b: Pt::new(0.0, 0.0),
+                c: Pt::new(0.0, 10.0),
+            },
+            Style::default(),
+        );
+        st.add(
+            0,
+            Shape::Radius {
+                center: Pt::new(0.0, 0.0),
+                on: Pt::new(20.0, 0.0),
+            },
+            Style::default(),
+        );
+        st.add(0, Shape::Coord { p: Pt::new(10.0, 20.0) }, Style::default());
+        let csv = measure_csv(&st.items, &st.scale, MeasureUnit::Mm, 1);
+        assert!(csv.contains("角度,90.0,°"), "角度行缺失：{csv}");
+        assert!(csv.contains("半径,10.0,mm"), "半径行缺失：{csv}");
+        assert!(csv.contains("坐标,5.0,mm"), "坐标行缺失：{csv}");
+        assert!(csv.contains("Y=10.0 mm"), "坐标 Y 应写在说明里：{csv}");
     }
 
     #[test]

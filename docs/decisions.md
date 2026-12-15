@@ -1038,3 +1038,18 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
 `view_reload_defers_instead_of_blocking_the_ui_thread`、
 `loupe_paints_from_region_texture_without_page_texture` 等；真机 T450 按
 `docs/testing.md` 的低配验收步骤跑一遍。
+
+
+---
+
+## 49. 角度 / 半径 / 坐标测量（12.3）+ 页布局缓存（11.4）
+
+**角度/半径/坐标**：新增三个点选式工具（`Tool::MeasureAngle/MeasureRadius/MeasureCoord`
+和 `Shape::Angle/Radius/Coord`）。角度按"先点顶点、再点两边上的点"的直觉顺序；半径用三点定圆
+（`circumcenter`，共线直接拒绝并提示），不要求用户猜圆心；坐标按页面左下角为原点、
+跟当前比例尺与显示单位走。写回 PDF 分别落成 PolyLine / Line / FreeText，测量 CSV 也同步
+覆盖这三类。全部是纯几何计算，不碰 PDFium 锁，慢机（T450）上不会拖主线程。
+
+**页布局缓存**：连续模式里 `page_tops()` 被绘制每帧调用、每帧重新分配整张页顶表。改为按
+（`doc_gen`、页尺寸修订 `dims_rev`、视图旋转、缩放位）缓存 `Rc<Vec<f32>>`；页尺寸懒加载
+或文档变更时递增修订号，读路径直接拿缓存的引用。

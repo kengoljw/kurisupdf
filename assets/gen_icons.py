@@ -79,6 +79,13 @@ ICONS = [
     ("page_import", "file-import", "从 PDF 插入页面"),
 ]
 
+# 图标库里没有的新图标：直接写路径（重出生成时不会被覆盖）
+LOCAL_ICONS = [
+    ("angle", ["M4 19l7 -12", "M4 19l15 -5", "M8 15a5 5 0 0 1 4 -3"]),
+    ("radius", ["M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0", "M12 12l6.5 -6.5", "M12 12m-1.5 0a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0"]),
+    ("coord", ["M4 4v16h16", "M7 17l10 -10", "M14 7h3v3"]),
+]
+
 PATH_RE = re.compile(r"<path\b[^>]*>", re.S)
 ATTR_RE = re.compile(r'([a-zA-Z-]+)\s*=\s*"([^"]*)"')
 
@@ -114,6 +121,8 @@ def main():
             missing.append(name)
             continue
         rows.append((name, ds))
+
+    rows.extend(LOCAL_ICONS)
 
     lines = [
         "//! 图标路径数据（由 `assets/gen_icons.py` 从 Tabler Icons 生成，勿手改）。",

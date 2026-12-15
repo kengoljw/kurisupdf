@@ -31,6 +31,15 @@ fn rgb(style: &Style) -> Vec<Object> {
 }
 
 fn rect_of(shape: &Shape) -> Vec<Object> {
+    // 点坐标只有位置没有尺寸：给一个放得下文字的矩形
+    if let Shape::Coord { p } = shape {
+        return vec![
+            Object::Real(p.x - 2.0),
+            Object::Real(p.y - 8.0),
+            Object::Real(p.x + 70.0),
+            Object::Real(p.y + 8.0),
+        ];
+    }
     let (a, b) = shape.bounds();
     let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
     let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
@@ -573,6 +582,45 @@ pub fn write_annotations(
                     ]),
                 );
                 d.set("Contents", Object::string_literal("尺寸标注"));
+                true
+            }
+            Shape::Angle { a: p, b: q, c: r } => {
+                // 两条边 = 顶点到两边上一点的折线
+                d.set("Subtype", Object::Name(b"PolyLine".to_vec()));
+                d.set("Vertices", Object::Array(verts(&[*p, *q, *r])));
+                d.set("Contents", Object::string_literal("角度测量"));
+                true
+            }
+            Shape::Radius { center, on } => {
+                d.set("Subtype", Object::Name(b"Line".to_vec()));
+                d.set(
+                    "L",
+                    Object::Array(vec![
+                        Object::Real(center.x),
+                        Object::Real(center.y),
+                        Object::Real(on.x),
+                        Object::Real(on.y),
+                    ]),
+                );
+                d.set("Contents", Object::string_literal("半径测量"));
+                true
+            }
+            Shape::Coord { .. } => {
+                d.set("Subtype", Object::Name(b"FreeText".to_vec()));
+                d.set("Contents", Object::string_literal("坐标标注"));
+                d.set(
+                    "DA",
+                    Object::string_literal(format!(
+                        "/Helv 10.000 Tf {:.3} {:.3} {:.3} rg",
+                        a.style.stroke[0] as f32 / 255.0,
+                        a.style.stroke[1] as f32 / 255.0,
+                        a.style.stroke[2] as f32 / 255.0,
+                    )),
+                );
+                d.set(
+                    "DR",
+                    dictionary! { "Font" => dictionary! { "Helv" => font_ref.clone() } },
+                );
                 true
             }
             Shape::Freehand { points } => {
@@ -1227,6 +1275,54 @@ mod tests {
     }
 
     /// 旋转过的标注：写回时把旋转烘焙进几何（矩形 → 多边形），视觉不变
+    #[test]
+    fn angle_radius_coord_write_back() {
+        let src = Path::new("test_bookmarks.pdf");
+        if !src.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kurisu_meas_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join("meas.pdf");
+        let st = Style::default();
+        let mk = |id: u64, shape: Shape| Annotation {
+            id,
+            page: 0,
+            shape,
+            style: st.clone(),
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::default(),
+        };
+        let items = vec![
+            mk(1, Shape::Angle {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(100.0, 200.0),
+                c: Pt::new(200.0, 200.0),
+            }),
+            mk(2, Shape::Radius {
+                center: Pt::new(300.0, 300.0),
+                on: Pt::new(350.0, 300.0),
+            }),
+            mk(3, Shape::Coord { p: Pt::new(200.0, 400.0) }),
+        ];
+        let report = write_annotations(
+            src,
+            &dst,
+            &items,
+            &Default::default(),
+            None,
+            &crate::symbols::SymbolLibrary::builtin(),
+            &Default::default(),
+        )
+        .expect("写回应成功");
+        assert_eq!(report.written, 3, "三个测量标注都要写进去");
+        assert_eq!(report.skipped, 0);
+    }
+
     #[test]
     fn rotated_rect_is_baked_into_polygon() {
         let src = Path::new("test_bookmarks.pdf");

@@ -630,6 +630,15 @@ impl PdfApp {
             Shape::Dimension { a, b, gap } => {
                 self.paint_dimension(painter, page, avail, *a, *b, *gap, style, w, color);
             }
+            Shape::Angle { a, b, c } => {
+                self.paint_angle(painter, page, avail, *a, *b, *c, style, w, color);
+            }
+            Shape::Radius { center, on } => {
+                self.paint_radius(painter, page, avail, *center, *on, style, w, color);
+            }
+            Shape::Coord { p } => {
+                self.paint_coord(painter, page, avail, *p, style, color);
+            }
             Shape::TextMark { kind, rects } => {
                 for (a, b) in rects {
                     let (Some(sa), Some(sb)) = (conv(*a), conv(*b)) else {
@@ -1241,6 +1250,138 @@ impl PdfApp {
         self.paint_dimension(painter, page, avail, a, b, 20.0 / self.scale.max(1e-6), style, w, color);
     }
 
+    /// 三点角度：两条边 + 一段圆弧 + 角度文字。
+    pub(crate) fn paint_angle(
+        &self,
+        painter: &egui::Painter,
+        page: usize,
+        avail: egui::Rect,
+        a: Pt,
+        b: Pt,
+        c: Pt,
+        style: &Style,
+        w: f32,
+        color: egui::Color32,
+    ) {
+        let (Some(sa), Some(sb), Some(sc)) = (
+            self.pdf_to_screen(page, a, avail),
+            self.pdf_to_screen(page, b, avail),
+            self.pdf_to_screen(page, c, avail),
+        ) else {
+            return;
+        };
+        let u = sa - sb;
+        let v = sc - sb;
+        let (lu, lv) = (u.length(), v.length());
+        if lu < 1e-3 || lv < 1e-3 {
+            return;
+        }
+        let stroke = egui::Stroke::new(w, color);
+        let thin = egui::Stroke::new((w * 0.6).max(0.6), color);
+        painter.line_segment([sb, sa], thin);
+        painter.line_segment([sb, sc], thin);
+        // 圆弧半径跟着边长走，但别小到看不清
+        let r = (0.32 * lu.min(lv)).clamp(10.0, 160.0);
+        let ang1 = u.y.atan2(u.x);
+        let mut d = v.y.atan2(v.x) - ang1;
+        while d > std::f32::consts::PI {
+            d -= std::f32::consts::TAU;
+        }
+        while d < -std::f32::consts::PI {
+            d += std::f32::consts::TAU;
+        }
+        let n = 28;
+        let arc: Vec<egui::Pos2> = (0..=n)
+            .map(|i| {
+                let t = ang1 + d * (i as f32 / n as f32);
+                sb + egui::vec2(t.cos(), t.sin()) * r
+            })
+            .collect();
+        painter.add(egui::Shape::line(arc, stroke));
+        let deg = annotations::angle_between(a, b, c).to_degrees();
+        let mid = ang1 + d * 0.5;
+        let lr = r + 16.0;
+        let pos = sb + egui::vec2(mid.cos(), mid.sin()) * lr;
+        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        painter.text(
+            pos,
+            egui::Align2::CENTER_CENTER,
+            format!("{deg:.1}°"),
+            egui::FontId::new(px, self.text_family(style)),
+            color,
+        );
+    }
+
+    /// 半径：圆心十字符 + 到圆周上一点的半径线 + `R=...`。
+    pub(crate) fn paint_radius(
+        &self,
+        painter: &egui::Painter,
+        page: usize,
+        avail: egui::Rect,
+        center: Pt,
+        on: Pt,
+        style: &Style,
+        w: f32,
+        color: egui::Color32,
+    ) {
+        let (Some(sc), Some(so)) = (
+            self.pdf_to_screen(page, center, avail),
+            self.pdf_to_screen(page, on, avail),
+        ) else {
+            return;
+        };
+        let stroke = egui::Stroke::new(w, color);
+        let thin = egui::Stroke::new((w * 0.6).max(0.6), color);
+        // 圆心十字
+        let arm = 5.0;
+        painter.line_segment([sc - egui::vec2(arm, 0.0), sc + egui::vec2(arm, 0.0)], thin);
+        painter.line_segment([sc - egui::vec2(0.0, arm), sc + egui::vec2(0.0, arm)], thin);
+        painter.line_segment([sc, so], stroke);
+        painter.circle_filled(so, (w * 1.2).max(2.5), color);
+        let rad_pt = center.dist(&on);
+        let label = format!("R={}", self.length_number(rad_pt, style));
+        let dir = (so - sc) / (so - sc).length().max(1e-6);
+        let nrm = egui::vec2(-dir.y, dir.x);
+        let mid = sc.lerp(so, 0.5) + nrm * 14.0;
+        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        painter.text(
+            mid,
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::new(px, self.text_family(style)),
+            color,
+        );
+    }
+
+    /// 点坐标：十字标记 + `X=...  Y=...`（相对页面左下角，按比例尺换算）。
+    pub(crate) fn paint_coord(
+        &self,
+        painter: &egui::Painter,
+        page: usize,
+        avail: egui::Rect,
+        p: Pt,
+        style: &Style,
+        color: egui::Color32,
+    ) {
+        let Some(sp) = self.pdf_to_screen(page, p, avail) else {
+            return;
+        };
+        let arm = 6.0;
+        let stroke = egui::Stroke::new(1.4, color);
+        painter.line_segment([sp - egui::vec2(arm, 0.0), sp + egui::vec2(arm, 0.0)], stroke);
+        painter.line_segment([sp - egui::vec2(0.0, arm), sp + egui::vec2(0.0, arm)], stroke);
+        let x = self.length_number(p.x, style);
+        let y = self.length_number(p.y, style);
+        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        painter.text(
+            sp + egui::vec2(9.0, -9.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("X={x}  Y={y}"),
+            egui::FontId::new(px, self.text_family(style)),
+            color,
+        );
+    }
+
     pub(crate) fn font_px(&self, style: &Style) -> f32 {
         if style.screen_fixed {
             style.font_size
@@ -1511,6 +1652,55 @@ impl PdfApp {
                     if let (Some(sa), Some(sb)) = (self.pdf_to_screen(pg, a, avail), self.pdf_to_screen(hpage, hpt, avail)) {
                         painter.line_segment([sa, sb], egui::Stroke::new(1.5, egui::Color32::from_rgb(240, 160, 40)));
                         painter.circle_filled(sa, 3.5, egui::Color32::from_rgb(240, 160, 40));
+                    }
+                }
+            }
+            // 角度/半径的三点预览：已点下的点 + 到光标处的橡皮筋
+            if let Some((tool, pg, pts)) = &self.pending_pick {
+                if let Some((hpage, hpt)) = mouse_pdf {
+                    if hpage == *pg {
+                        let accent = egui::Color32::from_rgb(240, 160, 40);
+                        for p in pts {
+                            if let Some(sp) = self.pdf_to_screen(*pg, *p, avail) {
+                                painter.circle_filled(sp, 3.5, accent);
+                            }
+                        }
+                        if let Some(last) = pts.last() {
+                            if let (Some(s0), Some(s1)) = (
+                                self.pdf_to_screen(*pg, *last, avail),
+                                self.pdf_to_screen(hpage, hpt, avail),
+                            ) {
+                                paint_dashed(
+                                    &painter,
+                                    vec![s0, s1],
+                                    1.5,
+                                    accent,
+                                    (5.0, 4.0),
+                                );
+                            }
+                        }
+                        if *tool == Tool::MeasureAngle && pts.len() == 2 {
+                            let style = self.annot.style.clone();
+                            let mut preview = style.clone();
+                            preview.opacity = 150;
+                            preview.line_style = LineStyle::Dashed;
+                            self.paint_shape(
+                                &painter,
+                                avail,
+                                *pg,
+                                &Shape::Angle {
+                                    a: pts[1],
+                                    b: pts[0],
+                                    c: hpt,
+                                },
+                                &preview,
+                                None,
+                                false,
+                                None,
+                                0.0,
+                                Pt::default(),
+                            );
+                        }
                     }
                 }
             }
@@ -2309,6 +2499,31 @@ impl PdfApp {
                 Cmd::MarkText(annotations::TextMarkKind::Strikeout),
                 has_text_sel,
                 None,
+            ),
+        ]);
+
+        // 点选式测量：角度 / 半径 / 点坐标（都不碰 PDFium，纯几何）
+        g.push(vec![
+            TKind::btn(
+                "angle",
+                "角度测量：依次点顶点、两条边上的点",
+                Cmd::Tool(Tool::MeasureAngle),
+                true,
+                Some(self.annot.tool == Tool::MeasureAngle),
+            ),
+            TKind::btn(
+                "radius",
+                "半径测量：在同一个圆/弧上点三个点",
+                Cmd::Tool(Tool::MeasureRadius),
+                true,
+                Some(self.annot.tool == Tool::MeasureRadius),
+            ),
+            TKind::btn(
+                "coord",
+                "点坐标标注：点一下，标它相对页面左下角的坐标",
+                Cmd::Tool(Tool::MeasureCoord),
+                true,
+                Some(self.annot.tool == Tool::MeasureCoord),
             ),
         ]);
 
