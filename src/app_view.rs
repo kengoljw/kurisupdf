@@ -864,7 +864,7 @@ impl PdfApp {
                 (self.page_screen_rect(page, avail), self.page_textures.get(&page))
             {
                 if tex.width_px == self.page_width_px(page) {
-                    let id = tex.tex.id();
+                    if let Some(id) = tex.single_tex_id() {
                     let size = page_rect.size().max(egui::vec2(1.0, 1.0));
                     if let Some(mesh) =
                         geometry::fill_mesh_uv(poly, fc, style.fill_even_odd, id, |p| {
@@ -876,6 +876,7 @@ impl PdfApp {
                     {
                         painter.add(egui::Shape::mesh(mesh));
                         return;
+                    }
                     }
                 }
             }
@@ -1996,13 +1997,79 @@ impl PdfApp {
     }
 
     /// 把页面纹理按当前旋转画到 `view_rect` 里（用带 UV 的 Mesh，支持任意角度）。
-    pub(crate) fn paint_page_texture(
+
+    /// 把整页纹理（可能由多条横条组成）铺满页面矩形。
+    pub(crate) fn paint_page_tex(
         &self,
         painter: &egui::Painter,
         view_rect: egui::Rect,
-        tex_id: egui::TextureId,
+        pt: &crate::doc_state::PageTex,
     ) {
-        self.paint_quad(painter, view_rect, (0.0, 0.0, 1.0, 1.0), tex_id);
+        if pt.strips.is_empty() {
+            return;
+        }
+        let total = (pt.height_px.max(1)) as f32;
+        if pt.strips.len() == 1 && pt.strips[0].y == 0 && pt.strips[0].h >= pt.height_px {
+            self.paint_quad(painter, view_rect, (0.0, 0.0, 1.0, 1.0), pt.strips[0].tex.id());
+            return;
+        }
+        for s in &pt.strips {
+            let v0 = (s.y as f32 / total).clamp(0.0, 1.0);
+            let v1 = ((s.y + s.h) as f32 / total).clamp(0.0, 1.0);
+            if v1 <= v0 {
+                continue;
+            }
+            self.paint_quad(painter, view_rect, (0.0, v0, 1.0, v1), s.tex.id());
+        }
+    }
+
+    /// 从整页纹理里取一块 uv（放大镜兜底用），支持多条横条拼接。
+    pub(crate) fn paint_page_uv_in_rect(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        pt: &crate::doc_state::PageTex,
+        uv: (f32, f32, f32, f32),
+    ) {
+        if pt.strips.is_empty() || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let (u0, v0, u1, v1) = uv;
+        if let Some(id) = pt.single_tex_id() {
+            painter.image(
+                id,
+                rect,
+                egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
+                egui::Color32::WHITE,
+            );
+            return;
+        }
+        let total = pt.height_px.max(1) as f32;
+        let span_v = (v1 - v0).max(1e-6);
+        for s in &pt.strips {
+            let sv0 = s.y as f32 / total;
+            let sv1 = (s.y + s.h) as f32 / total;
+            let iv0 = v0.max(sv0);
+            let iv1 = v1.min(sv1);
+            if iv1 <= iv0 {
+                continue;
+            }
+            let top = rect.top() + (iv0 - v0) / span_v * rect.height();
+            let bottom = rect.top() + (iv1 - v0) / span_v * rect.height();
+            let sub = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), top),
+                egui::pos2(rect.right(), bottom),
+            );
+            let span_s = (sv1 - sv0).max(1e-6);
+            let lv0 = (iv0 - sv0) / span_s;
+            let lv1 = (iv1 - sv0) / span_s;
+            painter.image(
+                s.tex.id(),
+                sub,
+                egui::Rect::from_min_max(egui::pos2(u0, lv0), egui::pos2(u1, lv1)),
+                egui::Color32::WHITE,
+            );
+        }
     }
 
     /// 把页面矩形里的一块（uv 范围）画出来。整页图用 (0,0,1,1)，区域图用它自己那块。
@@ -2132,7 +2199,7 @@ impl PdfApp {
             self.region_tex.get(&page),
         ) {
             (Some(pt), region) => {
-                self.paint_page_texture(painter, rect, pt.tex.id());
+                self.paint_page_tex(painter, rect, pt);
                 if let Some(rt) = region {
                     self.paint_region(painter, page, rect, rt);
                 }
@@ -2210,7 +2277,7 @@ impl PdfApp {
 
             match (self.page_textures.get(&page), self.region_tex.get(&page)) {
                 (Some(pt), region) => {
-                    self.paint_page_texture(painter, rect, pt.tex.id());
+                    self.paint_page_tex(painter, rect, pt);
                     if let Some(rt) = region {
                         self.paint_region(painter, page, rect, rt);
                     }

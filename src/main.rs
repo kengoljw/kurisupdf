@@ -1676,6 +1676,8 @@ struct PdfApp {
     symbols: kurisupdf::symbols::SymbolLibrary,
     /// 已渲染页面纹理缓存
     page_textures: HashMap<usize, PageTex>,
+    /// 流式分条渲染的暂存区（收齐整页后挪进 page_textures）
+    streaming_page: HashMap<usize, PageTex>,
     /// 深度放大时的**区域图**：只画视口那一块，1:1 屏幕像素（见 pdfffi）
     region_tex: HashMap<usize, RegionTex>,
     /// 区域图缓存：深度放大时来回平移不用重渲（按像素总量设上限）
@@ -2023,6 +2025,7 @@ impl PdfApp {
                 lib
             },
             page_textures: HashMap::new(),
+            streaming_page: HashMap::new(),
             region_tex: HashMap::new(),
             region_cache: kurisupdf::regioncache::RegionCache::new(
                 // 和整页纹理缓存同一个量级：低内存机 16MP，大内存 40MP
@@ -2557,6 +2560,7 @@ impl PdfApp {
             offset: self.offset,
             scroll_y: self.scroll_y,
             page_textures: std::mem::take(&mut self.page_textures),
+            streaming_page: std::mem::take(&mut self.streaming_page),
             requested: std::mem::take(&mut self.requested),
             sidebar: std::mem::replace(&mut self.sidebar, sidebar::Sidebar::new()),
             continuous_mode: self.continuous_mode,
@@ -2594,6 +2598,7 @@ impl PdfApp {
         self.offset = d.offset;
         self.scroll_y = d.scroll_y;
         self.page_textures = d.page_textures;
+        self.streaming_page = d.streaming_page;
         self.requested = d.requested;
         self.sidebar = d.sidebar;
         self.continuous_mode = d.continuous_mode;
@@ -2644,6 +2649,7 @@ impl PdfApp {
             offset: egui::Vec2::ZERO,
             scroll_y: 0.0,
             page_textures: HashMap::new(),
+            streaming_page: HashMap::new(),
             requested: HashMap::new(),
             sidebar: sidebar::Sidebar::new(),
             continuous_mode: false,
@@ -2898,6 +2904,7 @@ impl PdfApp {
                 self.offset = egui::Vec2::ZERO;
                 self.scroll_y = 0.0;
                 self.page_textures.clear();
+                self.streaming_page.clear();
         self.region_tex.clear();
         self.region_requested.clear();
         self.region_cache.clear();
@@ -3033,6 +3040,7 @@ impl PdfApp {
         }
         self.page_index = keep_index.min(count.saturating_sub(1));
         self.page_textures.clear();
+        self.streaming_page.clear();
         self.region_tex.clear();
         self.region_requested.clear();
         self.region_cache.clear();
@@ -3678,6 +3686,7 @@ impl PdfApp {
         }
         self.gray_base = on;
         self.page_textures.clear();
+        self.streaming_page.clear();
         self.region_tex.clear();
         self.requested.clear();
         self.region_requested.clear();
@@ -4529,10 +4538,26 @@ impl PdfApp {
             if result.gen != self.doc_gen {
                 continue;
             }
+            // 流式分条渲染的中间结果：一条横条，上传到暂存区
+            if let Some(prog) = result.progress {
+                if let Some(strip) = result.image {
+                    self.apply_page_strip(
+                        ctx,
+                        result.page,
+                        result.width_px,
+                        prog.y,
+                        prog.total_h,
+                        strip,
+                    );
+                }
+                continue;
+            }
             // 被顶掉的结果**不要**动在途标记：标记属于"后发的那一批"，
             // 清掉它主线程就会以为没人要了，于是每帧重发一次 → 又顶掉 → 永远渲不完。
             // （这就是"这份图纸一直转圈、只有『渲染中…』"的死循环）
             if result.cancelled {
+                // 这一页流式渲染到一半被顶掉了：丢掉暂存的横条纹理，不留半页
+                self.streaming_page.remove(&result.page);
                 if region_log() {
                     eprintln!("RES 页{} 宽{} 被顶掉（不动在途标记）", result.page + 1, result.width_px);
                 }
@@ -4544,6 +4569,7 @@ impl PdfApp {
             let is_preview = result.width_px < expected;
             if result.width_px > expected {
                 self.requested.remove(&result.page);
+                self.streaming_page.remove(&result.page);
                 continue;
             }
             // 只补 CPU 像素（吸附/吸管），纹理不动
@@ -4568,9 +4594,10 @@ impl PdfApp {
                         image,
                         egui::TextureOptions::LINEAR,
                     );
+                    let h_px = self.page_height_px(result.page).round() as i32;
                     self.page_textures.insert(
                         result.page,
-                        PageTex { width_px: result.width_px, tex, color: Some(color) },
+                        PageTex::single(tex, result.width_px, h_px, Some(color)),
                     );
                     continue;
                 }
@@ -4584,7 +4611,8 @@ impl PdfApp {
 
             // 真失败（不是被顶掉）才清在途标记，并记下时间做退避：
             // 不限制的话，一次渲不完就会每帧重发一次，把整页渲染永远顶掉。
-            if result.image.is_none() {
+            if result.image.is_none() && !result.streamed {
+                self.streaming_page.remove(&result.page);
                 // 界面上要看得见：光清在途标记再重试，用户只看到一块空白，
                 // 会以为程序卡住了（T450 那次崩溃就有一半时间落在这种"什么都没说"里）
                 self.render_failed.insert(result.page);
@@ -4600,7 +4628,45 @@ impl PdfApp {
             }
             self.requested.remove(&result.page);
 
-            if let Some(image) = result.image {
+            if result.streamed {
+                // 流式整页收齐：把暂存的横条纹理挪成正式页面纹理
+                let done = self.streaming_page.remove(&result.page);
+                let ready = done.and_then(|mut st| {
+                    if st.width_px != result.width_px || !strips_cover(&st.strips, st.height_px) {
+                        return None;
+                    }
+                    // CPU 像素只留给当前页；不是当前页或没收全就丢掉
+                    if result.page != self.page_index {
+                        st.color = None;
+                    } else if let Some(c) = &st.color {
+                        let full = c.width() == st.width_px as usize
+                            && c.height() == st.height_px as usize;
+                        if !full {
+                            st.color = None;
+                        }
+                    }
+                    Some(st)
+                });
+                if let Some(st) = ready {
+                    self.render_failed.remove(&result.page);
+                    if let Some(c) = &st.color {
+                        self.sidebar.provide_thumb(ctx, result.page, c);
+                    }
+                    self.page_textures.insert(result.page, st);
+                    self.after_page_texture_ready(
+                        ctx,
+                        result.page,
+                        result.width_px,
+                        is_preview,
+                        expected,
+                    );
+                } else {
+                    // 理论上不该发生（横条没收全就报成功）：当失败处理，允许重试
+                    self.render_failed.insert(result.page);
+                    self.render_retry_at
+                        .insert((result.page, result.width_px), std::time::Instant::now());
+                }
+            } else if let Some(image) = result.image {
                 // 成功了：把"这一页渲不出来"的标记撤掉
                 self.render_failed.remove(&result.page);
                 // 这一页已经有整页图了：侧栏缩略图直接缩它，别再排一次 PDFium 渲染
@@ -4617,85 +4683,167 @@ impl PdfApp {
                     tex_img,
                     egui::TextureOptions::LINEAR,
                 );
+                let h_px = self.page_height_px(result.page).round() as i32;
+                self.streaming_page.remove(&result.page);
                 self.page_textures.insert(
                     result.page,
-                    PageTex {
-                        width_px: result.width_px,
-                        tex,
-                        color,
-                    },
+                    PageTex::single(tex, result.width_px, h_px, color),
                 );
-                if result.page == self.page_index {
-                    // 整页图落下来了，CPU 像素也跟着有了
-                    self.color_refill = None;
-                    // 预加载下一页：用户看完这页多半会往下翻。提前渲好之后翻过去就是
-                    // 现成的（密集图纸一页要 5 秒，不预加载就得当场等）。
-                    // 不插 requested 的话下一帧又会重复请求，所以先记上；
-                    // 用户翻页时 request_single 看到 requested 里已有这一页，不会重发，
-                    // 正在渲的预加载会直接把图交上来。
-                    let next = result.page + 1;
-                    if next < self.page_count
-                        && !self.page_textures.contains_key(&next)
-                        && !self.requested.contains_key(&next)
-                    {
-                        let target = self.page_width_px(next);
-                        self.requested.insert(next, target);
-                        self.renderer.request_batch(vec![render::RenderReq {
-                            page: next,
-                            width_px: target,
-                            gen: self.doc_gen,
-                            region: None,
-                        }]);
-                    }
-                }
-                self.evict_page_textures();
-                // 这一页真的画出来了：补读它的 PDF 自带标注（懒加载）
-                self.scan_pdf_annots(result.page);
-                // 首页出来了，再让侧边栏开始画缩略图。
-                // 当前页和下一页不排缩略图：它们的整页图马上就出来（或者用户马上要翻过去），
-                // 直接从整页图缩（provide_thumb）比再跑一遍 PDFium 快得多。
-                // 这一份文档的第 2 页有 48 万个绘图对象，单是渲一张缩略图就要 4 秒，
-                // 排在翻页前面就是"翻到第 2 页要等十几秒"的主因之一。
-                let mut pending: Vec<usize> = self.requested.keys().copied().collect();
-                pending.push(self.page_index);
-                if self.page_index + 1 < self.page_count {
-                    pending.push(self.page_index + 1);
-                }
-                self.sidebar.set_pending_pages(pending);
-                self.sidebar.begin_thumbs();
-                // 不预热下一页：预热就是一次 FPDF_LoadPage（密集图纸 1~3 秒）并且要抢
-                // PDFium 锁。实测它经常排在缩略图后面等 7 秒，用户这时翻页就被它堵住；
-                // 而翻页渲染本来就要 LoadPage，早付晚付成本一样。去掉后翻页反而更快。
-                if std::env::var("KURISU_TIMING").is_ok() && result.page == 0 {
-                    eprintln!(
-                        "TIMING 首页出图 {}ms（宽度 {}，{}）",
-                        self.opened_at.map(|t| t.elapsed().as_millis()).unwrap_or(0),
-                        result.width_px,
-                        if is_preview { "预览" } else { "全清" }
-                    );
-                }
-                // 预览图先顶上，然后立刻补全清
-                if is_preview
-                    && !self.deep_zoom(result.page)
-                    && (result.width_px as f32) < expected as f32 * REUSE_RATIO
-                {
-                    self.requested.insert(result.page, expected);
-                    self.renderer.request_batch(vec![render::RenderReq {
-                        page: result.page,
-                        width_px: expected,
-                        gen: self.doc_gen,
-                        region: None,
-                    }]);
+                self.after_page_texture_ready(
+                    ctx,
+                    result.page,
+                    result.width_px,
+                    is_preview,
+                    expected,
+                );
+            }
+        }
+    }
+
+    /// 收到一条流式横条：上传成独立纹理，放进暂存区；当前页顺手攒一份 CPU 像素。
+    fn apply_page_strip(
+        &mut self,
+        ctx: &egui::Context,
+        page: usize,
+        width_px: i32,
+        y: i32,
+        total_h: i32,
+        mut img: egui::ColorImage,
+    ) {
+        if y < 0 || total_h <= 0 || width_px <= 0 {
+            return;
+        }
+        let h = img.resolution()[1] as i32;
+        if img.resolution()[0] != width_px as usize || y + h > total_h {
+            return;
+        }
+        // 宽度不是现在要的（缩放/翻页已经过了）：丢掉这条
+        let wanted = self.requested.get(&page).copied() == Some(width_px)
+            || self.page_textures.get(&page).map(|t| t.width_px) == Some(width_px);
+        if !wanted {
+            return;
+        }
+        // 暂存区尺寸变了说明是新的一轮：清掉旧条目从头攒
+        let stale = self
+            .streaming_page
+            .get(&page)
+            .map(|t| t.width_px != width_px || t.height_px != total_h)
+            .unwrap_or(false);
+        if stale {
+            self.streaming_page.remove(&page);
+        }
+        // 当前页：先把这条原图拷进整页 CPU 像素（吸附/吸管用）
+        let need_color = page == self.page_index;
+        let entry = self.streaming_page.entry(page).or_insert_with(|| PageTex {
+            width_px,
+            height_px: total_h,
+            strips: Vec::new(),
+            color: None,
+        });
+        if need_color {
+            let fresh = entry
+                .color
+                .as_ref()
+                .map(|c| c.width() != width_px as usize || c.height() != total_h as usize)
+                .unwrap_or(true);
+            if fresh {
+                entry.color = Some(std::sync::Arc::new(egui::ColorImage::filled(
+                    [width_px as usize, total_h as usize],
+                    egui::Color32::WHITE,
+                )));
+            }
+            if let Some(arc) = entry.color.as_mut() {
+                let full = std::sync::Arc::make_mut(arc);
+                let sw = width_px as usize;
+                let dst_base = y as usize * sw;
+                let n = img.pixels().len();
+                if dst_base + n <= full.pixels().len() {
+                    full.pixels_mut()[dst_base..dst_base + n].copy_from_slice(img.pixels());
                 }
             }
         }
+        if self.gray_base {
+            gray_in_place(&mut img);
+        }
+        let tex = ctx.load_texture(
+            format!("page-{}-strip-{}", page, y),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        // 同一 y 重复到达（重试）：替换掉旧的
+        entry.strips.retain(|s| s.y != y);
+        entry.strips.push(crate::doc_state::StripTex { tex, y, h });
+        entry.strips.sort_by_key(|s| s.y);
+    }
+
+    /// 整页纹理就绪后的收尾：预加载下一页、淘汰旧页、扫描自带标注、通知侧栏。
+    fn after_page_texture_ready(
+        &mut self,
+        ctx: &egui::Context,
+        page: usize,
+        width_px: i32,
+        is_preview: bool,
+        expected: i32,
+    ) {
+        if page == self.page_index {
+            // 整页图落下来了，CPU 像素也跟着有了
+            self.color_refill = None;
+            // 预加载下一页：用户看完这页多半会往下翻。提前渲好之后翻过去就是
+            // 现成的（密集图纸一页要 5 秒，不预加载就得当场等）。
+            let next = page + 1;
+            if next < self.page_count
+                && !self.page_textures.contains_key(&next)
+                && !self.requested.contains_key(&next)
+            {
+                let target = self.page_width_px(next);
+                self.requested.insert(next, target);
+                self.renderer.request_batch(vec![render::RenderReq {
+                    page: next,
+                    width_px: target,
+                    gen: self.doc_gen,
+                    region: None,
+                }]);
+            }
+        }
+        self.evict_page_textures();
+        // 这一页真的画出来了：补读它的 PDF 自带标注（懒加载）
+        self.scan_pdf_annots(page);
+        // 首页出来了，再让侧边栏开始画缩略图（当前页/下一页直接从整页图缩）
+        let mut pending: Vec<usize> = self.requested.keys().copied().collect();
+        pending.push(self.page_index);
+        if self.page_index + 1 < self.page_count {
+            pending.push(self.page_index + 1);
+        }
+        self.sidebar.set_pending_pages(pending);
+        self.sidebar.begin_thumbs();
+        if std::env::var("KURISU_TIMING").is_ok() && page == 0 {
+            eprintln!(
+                "TIMING 首页出图 {}ms（宽度 {}，{}）",
+                self.opened_at.map(|t| t.elapsed().as_millis()).unwrap_or(0),
+                width_px,
+                if is_preview { "预览" } else { "全清" }
+            );
+        }
+        // 预览图先顶上，然后立刻补全清
+        if is_preview
+            && !self.deep_zoom(page)
+            && (width_px as f32) < expected as f32 * REUSE_RATIO
+        {
+            self.requested.insert(page, expected);
+            self.renderer.request_batch(vec![render::RenderReq {
+                page,
+                width_px: expected,
+                gen: self.doc_gen,
+                region: None,
+            }]);
+        }
+        let _ = ctx;
     }
 
     /// 页面位图总和超预算时，删掉离当前页最远、又不在屏幕上的那些。
     fn evict_page_textures(&mut self) {
         let pixels = |t: &PageTex| -> f32 {
-            let [w, h] = t.tex.resolution();
-            (w * h) as f32
+            (t.width_px.max(1) as f32) * (t.height_px.max(1) as f32)
         };
         let budget = cache_pixel_budget();
         let mut total: f32 = self.page_textures.values().map(pixels).sum();
@@ -4899,6 +5047,7 @@ impl PdfApp {
     fn toggle_continuous(&mut self) {
         self.continuous_mode = !self.continuous_mode;
         self.page_textures.clear();
+        self.streaming_page.clear();
         self.region_tex.clear();
         self.region_requested.clear();
         self.region_cache.clear();
@@ -5189,12 +5338,7 @@ impl PdfApp {
                 let Some(tex) = self.page_textures.get(&page) else {
                     return;
                 };
-                painter.image(
-                    tex.tex.id(),
-                    rect,
-                    egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
-                    egui::Color32::WHITE,
-                );
+                self.paint_page_uv_in_rect(&painter, rect, tex, (u0, v0, u1, v1));
             }
         }
         // 边框 + 十字（十字的位置 = 最终落点）
@@ -8006,6 +8150,21 @@ pub(crate) fn paint_arrow_head(
     painter.line_segment([p2, to], stroke);
 }
 
+
+/// 横条是否首尾相接盖满整页高度（流式收齐校验）。
+fn strips_cover(strips: &[crate::doc_state::StripTex], height: i32) -> bool {
+    let mut y = 0i32;
+    for s in strips {
+        if s.y > y {
+            return false;
+        }
+        if s.y + s.h > y {
+            y = s.y + s.h;
+        }
+    }
+    y >= height
+}
+
 #[cfg(test)]
 mod dash_tests {
     use kurisupdf::geometry;
@@ -8268,6 +8427,7 @@ mod dash_tests {
             region_renderer: render::RegionRenderer::new(),
             symbols: kurisupdf::symbols::SymbolLibrary::builtin(),
             page_textures: HashMap::new(),
+            streaming_page: HashMap::new(),
             region_tex: HashMap::new(),
             region_cache: kurisupdf::regioncache::RegionCache::new(
                 // 和整页纹理缓存同一个量级：低内存机 16MP，大内存 40MP
@@ -8493,6 +8653,39 @@ mod dash_tests {
         assert_eq!(app.annot.items.len(), 1, "松开后应生成一个标注");
         assert!(matches!(app.annot.items[0].shape, Shape::Rect { .. }));
         assert_eq!(app.annot.selected, Some(app.annot.items[0].id));
+    }
+
+    /// 11.3：流式横条按 y 攒进暂存区，收齐后能覆盖整页。
+    #[test]
+    fn streaming_strips_assemble_into_staging_page() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.page_dims = vec![(595.0, 842.0)];
+        app.dims_known = vec![true];
+        app.page_count = 1;
+        app.page_index = 0;
+        app.scale = 1.0;
+        let w = app.page_width_px(0);
+        let total_h = (w as f32 * 842.0 / 595.0).round() as i32;
+        app.requested.insert(0, w);
+        let mut y = 0;
+        while y < total_h {
+            let h = (total_h - y).min(80);
+            let strip = egui::ColorImage::filled([w as usize, h as usize], egui::Color32::WHITE);
+            app.apply_page_strip(&ctx, 0, w, y, total_h, strip);
+            y += h;
+        }
+        let st = app.streaming_page.get(&0).expect("应攒出暂存页");
+        assert!(st.strips.len() > 1, "长页应被分成多条");
+        assert!(strips_cover(&st.strips, total_h), "横条应盖满整页");
+        assert!(
+            st.color.as_ref().is_some_and(|c| c.width() == w as usize && c.height() == total_h as usize),
+            "当前页应攒出整页 CPU 像素（吸附/吸管用）"
+        );
+        // 有缺口时必须判覆盖失败
+        let mut broken = st.strips.clone();
+        broken.remove(1);
+        assert!(!strips_cover(&broken, total_h), "缺一条不能算收齐");
     }
 
     /// 12.4：图章面板选好章后，点画布落下 /Stamp 图章并保持待盖章。
@@ -9993,11 +10186,7 @@ mod dash_tests {
         let tex = ctx.load_texture("p", img, egui::TextureOptions::LINEAR);
         app.page_textures.insert(
             0,
-            PageTex {
-                width_px: 400,
-                tex,
-                color: None,
-            },
+            PageTex::single(tex, 400, 566, None),
         );
         app.zoom_at(9.0, Some(egui::pos2(400.0, 300.0)), egui::pos2(220.0, 125.0));
         assert!(app.scale > 8.0, "应该放大到 900% 附近：{}", app.scale);
@@ -10117,11 +10306,7 @@ mod dash_tests {
         let tex = ctx.load_texture("p1", img, egui::TextureOptions::LINEAR);
         app.page_textures.insert(
             1,
-            PageTex {
-                width_px: 400,
-                tex,
-                color: None, // 省掉了 CPU 位图
-            },
+            PageTex::single(tex, 400, 566, None), // 省掉了 CPU 位图
         );
         app.page_index = 1;
         // 吸附发现没有 CPU 像素 → 记在 Cell 里
@@ -10153,11 +10338,7 @@ mod dash_tests {
             let tex = ctx.load_texture(format!("p{page}"), img.clone(), egui::TextureOptions::LINEAR);
             app.page_textures.insert(
                 page,
-                PageTex {
-                    width_px: 1000,
-                    tex,
-                    color: None,
-                },
+                PageTex::single(tex, 1000, 1000, None),
             );
         }
         let before: f32 = app.page_textures.len() as f32;
@@ -10165,10 +10346,7 @@ mod dash_tests {
         let total: f32 = app
             .page_textures
             .values()
-            .map(|t| {
-                let [w, h] = t.tex.resolution();
-                (w * h) as f32
-            })
+            .map(|t| (t.width_px.max(1) * t.height_px.max(1)) as f32)
             .sum();
         assert!(total <= cache_pixel_budget() * 1.01, "没腾出内存：{total}");
         assert!(
@@ -10234,11 +10412,12 @@ mod dash_tests {
         let tex = ctx.load_texture("page", img.clone(), egui::TextureOptions::LINEAR);
         app.page_textures.insert(
             0,
-            PageTex {
-                width_px: app.page_width_px(0),
+            PageTex::single(
                 tex,
-                color: Some(std::sync::Arc::new(img)),
-            },
+                app.page_width_px(0),
+                6,
+                Some(std::sync::Arc::new(img)),
+            ),
         );
         let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -10284,11 +10463,7 @@ mod dash_tests {
         let tex = ctx.load_texture("t", img.clone(), egui::TextureOptions::LINEAR);
         app.page_textures.insert(
             0,
-            PageTex {
-                width_px: 595,
-                tex,
-                color: Some(std::sync::Arc::new(img)),
-            },
+            PageTex::single(tex, 595, 842, Some(std::sync::Arc::new(img))),
         );
         app.set_scale(2.0);
         assert!(

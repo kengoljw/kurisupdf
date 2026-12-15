@@ -1110,3 +1110,19 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
   `HKCU\Software\Classes\KURISUpdf.pdf` 的默认值/图标/打开命令，并把 `.pdf` 默认值指过去；
   操作前备份原 `.pdf` 默认值到临时文件，取消关联时恢复或删除。命令构造拆成纯函数可单测。
 - 自动化模式（截图/压测）不参与单实例；`KURISU_NO_SINGLE=1` 可关闭。
+
+
+---
+
+## 54. 整页渲染流式分条上传（11.3）
+
+- `PdfFfi::render_page_strips_streamed(page, width, abort, on_strip)`：每条横条渲完就回调；
+  旧 `render_page_strips` 保留为"回调收集再拼整幅"的测试/兼容包装。
+- 通道复用：`RenderResult` 增加 `progress: Option<RenderProgress>` 与 `streamed: bool`。
+  中间横条走同一条 mpsc 通道（保证与最终结果的先后顺序），`Renderer::poll` 看到
+  `progress.is_some()` 不扣 `busy`；最终完成结果 `streamed=true, image=None`。
+- 主线程把横条上传成独立纹理存在 `streaming_page` 暂存区，`strips_cover` 校验盖满整页后
+  才替换 `page_textures`；被顶掉时丢弃暂存区，旧图仍显示。
+- 磁盘缓存：`pagecache::StripWriter` 边渲边写 `.tmp`（严格校验 y 连续），写完才改名并后台
+  裁目录；失败或中途放弃自动删 `.tmp`。
+- 当前页仍攒一份整页 CPU 像素（吸附/吸管需要），其余页只留分条纹理。

@@ -269,6 +269,36 @@ impl PdfFfi {
         width_px: i32,
         abort: &dyn Fn() -> bool,
     ) -> Option<egui::ColorImage> {
+        let mut strips: Vec<(usize, egui::ColorImage)> = Vec::new();
+        let (w, h) = self.render_page_strips_streamed(
+            page,
+            width_px,
+            abort,
+            &mut |y, _h, _total_h, img| {
+                strips.push((y as usize, img.clone()));
+                true
+            },
+        )?;
+        let mut pixels = vec![egui::Color32::WHITE; (w as usize) * (h as usize)];
+        for (y, img) in strips {
+            let base = y * (w as usize);
+            let len = img.pixels().len();
+            if base + len <= pixels.len() {
+                pixels[base..base + len].copy_from_slice(img.pixels());
+            }
+        }
+        Some(egui::ColorImage::new([w as usize, h as usize], pixels))
+    }
+
+    /// 流式分条：每条渲完立刻交给 `on_strip(y, h, total_h, img)`，不在 CPU 上攒整幅。
+    /// 返回 `Some((宽, 高))`；`on_strip` 返回 `false` 或 `abort()` 为真时提前放弃（返回 None）。
+    pub fn render_page_strips_streamed(
+        &self,
+        page: usize,
+        width_px: i32,
+        abort: &dyn Fn() -> bool,
+        on_strip: &mut dyn FnMut(i32, i32, i32, &egui::ColorImage) -> bool,
+    ) -> Option<(i32, i32)> {
         // page_size 给的是**显示尺寸**（pdfium 的 FPDF_GetPageWidth 已经算上 /Rotate），
         // 所以下面的条带也都在显示坐标系里切，render_region 负责把旋转叠进矩阵。
         let (pw, ph, _rot) = self.page_size(page)?;
@@ -277,15 +307,11 @@ impl PdfFfi {
         }
         let width_px = width_px.max(1);
         let height_px = ((width_px as f32) * ph / pw).round().max(1.0) as i32;
-        let mut pixels = vec![egui::Color32::WHITE; (width_px as usize) * (height_px as usize)];
 
         // 每条带 0.6MP。**别切太碎**：每次 render_region 都会把页面内容走一遍，
         // 6 条就是 6 倍开销（实测 980 宽的 A2 页：1 条 2.7s，6 条 4.4s）。
         // "首次放大慢"改用缩放防抖解决（见 `request_single`），不靠切碎条带。
-        // 实测：这类 48 万对象的页，整页一条 2.73s，切两条各 0.89/1.65s，
-        // 合计反而更快（pdfium 会按裁剪带提前丢掉看不见的对象），所以不按对象数改条数。
-        // 低配/慢机（2~4 线程、8GB 内存）降到 0.35MP：单次占锁更短，
-        // 打开文件/区域图不用等一整条那种“几秒不放锁”。
+        // 低配/慢机（2~4 线程、8GB 内存）降到 0.35MP：单次占锁更短。
         let strip_px: i32 = if crate::mem::slow_machine() { 350_000 } else { 600_000 };
         let strip = ((strip_px / width_px) as i32).max(64);
         let mut y = 0i32;
@@ -311,14 +337,12 @@ impl PdfFfi {
             if img.resolution() != [width_px as usize, h as usize] {
                 return None;
             }
-            let base = (y as usize) * (width_px as usize);
-            pixels[base..base + img.pixels().len()].copy_from_slice(img.pixels());
+            if !on_strip(y, h, height_px, &img) {
+                return None;
+            }
             y += h;
         }
-        Some(egui::ColorImage::new(
-            [width_px as usize, height_px as usize],
-            pixels,
-        ))
+        Some((width_px, height_px))
     }
 
     pub fn page_count(&self) -> i32 {

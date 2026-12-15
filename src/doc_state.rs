@@ -14,15 +14,58 @@ use pdfium_render::prelude::PdfDocument;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// 页面的一条横条纹理（整页渲染流式上传 / 11.3）。
+#[derive(Clone)]
+pub(crate) struct StripTex {
+    pub(crate) tex: egui::TextureHandle,
+    /// 这一条在整页纹理像素坐标里的 y 起点和高度
+    pub(crate) y: i32,
+    pub(crate) h: i32,
+}
+
 /// 已渲染页面的纹理及其对应的渲染宽度。
+///
+/// 页面按横条存纹理：从磁盘缓存/兜底路径来的整页图就是一条（覆盖整页）；
+/// 流式分条渲染时每条渲完立刻上传一条，CPU 上不再攒整幅大图。
 pub(crate) struct PageTex {
     pub(crate) width_px: i32,
-    pub(crate) tex: egui::TextureHandle,
+    pub(crate) height_px: i32,
+    pub(crate) strips: Vec<StripTex>,
     /// 页面原始像素（吸管取色 + **全分辨率**像素吸附；不做降采样）
     ///
     /// 只给**当前页**留一份：这是位图的第二份拷贝，几十页都留着会翻倍吃内存，
     /// 而吸附/吸管只在当前页用。缺了会按需补渲一次（见 `color_refill`）。
     pub(crate) color: Option<std::sync::Arc<egui::ColorImage>>,
+}
+
+impl PageTex {
+    /// 整页一张纹理（一条横条覆盖整页）。
+    pub(crate) fn single(
+        tex: egui::TextureHandle,
+        width_px: i32,
+        height_px: i32,
+        color: Option<std::sync::Arc<egui::ColorImage>>,
+    ) -> Self {
+        Self {
+            width_px,
+            height_px,
+            strips: vec![StripTex {
+                tex,
+                y: 0,
+                h: height_px.max(1),
+            }],
+            color,
+        }
+    }
+
+    /// 整页纹理是否还是单张（正片叠底要按单个纹理 id 采样）。
+    pub(crate) fn single_tex_id(&self) -> Option<egui::TextureId> {
+        if self.strips.len() == 1 && self.strips[0].y == 0 && self.strips[0].h >= self.height_px {
+            Some(self.strips[0].tex.id())
+        } else {
+            None
+        }
+    }
 }
 
 /// 深度放大时的一块区域图：只覆盖页面的一部分，按屏幕像素 1:1 渲染。
@@ -79,6 +122,8 @@ pub(crate) struct DocState {
     pub(crate) offset: egui::Vec2,
     pub(crate) scroll_y: f32,
     pub(crate) page_textures: HashMap<usize, PageTex>,
+    /// 流式分条渲染的暂存区（收齐整页后才挪进 `page_textures`）
+    pub(crate) streaming_page: HashMap<usize, PageTex>,
     pub(crate) requested: HashMap<usize, i32>,
     pub(crate) sidebar: sidebar::Sidebar,
     pub(crate) continuous_mode: bool,

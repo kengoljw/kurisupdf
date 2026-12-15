@@ -233,6 +233,7 @@ impl PdfApp {
         drop(_guard);
         self.page_index = self.page_index.min(self.page_count.saturating_sub(1));
         self.page_textures.clear();
+        self.streaming_page.clear();
         self.region_tex.clear();
         self.region_requested.clear();
         // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会

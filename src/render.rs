@@ -46,6 +46,12 @@ enum RenderCmd {
     Warm(usize),
 }
 
+/// 整页流式渲染的一条横条已经渲好（11.3）：`y` 是它在整页纹理里的像素起点。
+pub struct RenderProgress {
+    pub y: i32,
+    pub total_h: i32,
+}
+
 /// 一次渲染的结果。
 pub struct RenderResult {
     pub page: usize,
@@ -57,6 +63,10 @@ pub struct RenderResult {
     pub cancelled: bool,
     /// 渲染成功时的位图；失败时为 `None`（主线程据此清除在途标记，允许重试）。
     pub image: Option<egui::ColorImage>,
+    /// 整页是流式分条送来的：横条已经通过 `progress` 陆续发过，最终这条只是"完成了"。
+    pub streamed: bool,
+    /// `Some` 表示这条其实是流式中间结果（一条横条，`image` 是横条位图），不是最终结果。
+    pub progress: Option<RenderProgress>,
 }
 
 pub struct Renderer {
@@ -126,7 +136,8 @@ impl Renderer {
     /// 取出已完成的结果（非阻塞）。
     pub fn poll(&self) -> Option<RenderResult> {
         let r = self.result_rx.try_recv().ok();
-        if r.is_some() {
+        // 流式中间条不是"一个请求完成"，不能减在途计数
+        if r.as_ref().is_some_and(|x| x.progress.is_none()) {
             let _ = self
                 .busy
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
@@ -179,6 +190,8 @@ fn cancel_reqs(tx: &mpsc::Sender<RenderResult>, reqs: Vec<RenderReq>) {
             region: r.region,
             image: None,
             cancelled: true,
+            streamed: false,
+            progress: None,
         });
     }
 }
@@ -318,6 +331,8 @@ fn render_loop(
                     region: None,
                     image: None,
                     cancelled: false,
+                    streamed: false,
+                    progress: None,
                 });
                 continue;
             }
@@ -340,6 +355,8 @@ fn render_loop(
                             region: req.region,
                             image: Some(img),
                             cancelled: false,
+                            streamed: false,
+                            progress: None,
                         })
                         .is_err()
                     {
@@ -349,9 +366,10 @@ fn render_loop(
                 }
             }
             // 区域渲染走独立线程（RegionRenderer），这里只渲整页
+            let mut streamed_ok = false;
             let image = match req.region {
                 None => {
-                    // 优先分块渲染（锁占用短）；拿不到第二份文档或页面带旋转时退回整页
+                    // 优先分块流式渲染（锁占用短、CPU 不攒整幅）；拿不到第二份文档时退回整页
                     if ffi.is_none() && !ffi_failed {
                         match src.as_ref().and_then(|s| {
                             PdfFfi::open(&s.dll, &s.pdf, s.password.as_deref())
@@ -364,20 +382,72 @@ fn render_loop(
                         // 有更新的一批请求 = 这一页已经没人要了
                         req_gen.load(Ordering::Relaxed) != my_gen
                     };
-                    let chunked = ffi.as_ref().and_then(|f| {
-                        let t = std::time::Instant::now();
-                        let img = f.render_page_strips(req.page, req.width_px, &abort);
+                    let t_chunk = std::time::Instant::now();
+                    let mut streamed: Option<(i32, i32)> = None;
+                    let mut writer: Option<crate::pagecache::StripWriter> = None;
+                    if let Some(f) = ffi.as_ref() {
+                        let mut send_failed = false;
+                        let cache_cb = cache_path.clone();
+                        let mut cb = |y: i32, _h: i32, total_h: i32, img: &egui::ColorImage| -> bool {
+                            if req_gen.load(Ordering::Relaxed) != my_gen {
+                                return false;
+                            }
+                            // 边渲边落盘：不攒整幅，写完最后一条才改名生效
+                            if let Some(p) = cache_cb.as_ref() {
+                                if writer.is_none() {
+                                    writer = crate::pagecache::StripWriter::begin(
+                                        p.clone(),
+                                        req.width_px as usize,
+                                        total_h as usize,
+                                    );
+                                }
+                                if let Some(w) = writer.as_mut() {
+                                    let _ = w.append(y, img);
+                                }
+                            }
+                            // 一条渲完立刻传回主线程上传纹理（同一条通道，顺序有保证）
+                            if tx
+                                .send(RenderResult {
+                                    page: req.page,
+                                    width_px: req.width_px,
+                                    gen: req.gen,
+                                    region: None,
+                                    image: Some(img.clone()),
+                                    cancelled: false,
+                                    streamed: false,
+                                    progress: Some(RenderProgress { y, total_h }),
+                                })
+                                .is_err()
+                            {
+                                send_failed = true;
+                                return false;
+                            }
+                            true
+                        };
+                        streamed = f.render_page_strips_streamed(
+                            req.page,
+                            req.width_px,
+                            &abort,
+                            &mut cb,
+                        );
+                        if send_failed {
+                            return;
+                        }
+                        if streamed.is_some() {
+                            if let Some(w) = writer.take() {
+                                w.finish();
+                            }
+                        }
                         if std::env::var("KURISU_TIMING").is_ok() {
                             eprintln!(
                                 "TIMING 分块整页 页{} 宽{} 用时{}ms -> {}",
                                 req.page + 1,
                                 req.width_px,
-                                t.elapsed().as_millis(),
-                                if img.is_some() { "OK" } else { "失败/被打断" }
+                                t_chunk.elapsed().as_millis(),
+                                if streamed.is_some() { "流式 OK" } else { "失败/被打断" }
                             );
                         }
-                        img
-                    });
+                    }
                     if std::env::var("KURISU_TIMING").is_ok() && ffi.is_none() {
                         eprintln!(
                             "TIMING 分块渲染没有可用句柄（ffi={} failed={}），走 pdfium-render 整页",
@@ -385,16 +455,16 @@ fn render_loop(
                             ffi_failed
                         );
                     }
-                    match chunked {
-                        Some(img) => Some(img),
+                    match streamed {
+                        Some(_) => {
+                            streamed_ok = true;
+                            None
+                        }
                         None => {
                             // 分块渲染被新批次顶掉了（abort）→ 别再整页渲一遍
                             // （render_one 不会中途放弃，会把白烧锁）；整页失败/带
                             // /Rotate 的页面才走 render_one 兜底。
                             if req_gen.load(Ordering::Relaxed) != my_gen {
-                                // 被新批次顶掉了：按"取消"回报，**不能**当失败。
-                                // 当成失败的话，主线程会去清在途标记、立刻重发，
-                                // 又把正在渲染的那一次顶掉 —— 大图纸上永远渲不完。
                                 superseeded = true;
                                 None
                             } else {
@@ -406,7 +476,7 @@ fn render_loop(
                 Some(_) => None,
             };
 
-            // 刚渲好的整页图落盘（被顶掉的不算）
+            // 刚渲好的整页图落盘（被顶掉的不算）；流式路径已经边渲边写好了
             if let (Some(img), Some(p)) = (image.as_ref(), cache_path.as_ref()) {
                 if !superseeded {
                     crate::pagecache::store(p.clone(), img);
@@ -421,6 +491,8 @@ fn render_loop(
                     region: req.region,
                     image,
                     cancelled: superseeded,
+                    streamed: streamed_ok,
+                    progress: None,
                 })
                 .is_err()
             {
@@ -582,6 +654,8 @@ fn region_loop(rx: mpsc::Receiver<RegionCmd>, tx: mpsc::Sender<RenderResult>) {
                     region: req.region,
                     image,
                     cancelled: false,
+                    streamed: false,
+                    progress: None,
                 })
                 .is_err()
             {

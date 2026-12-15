@@ -140,3 +140,135 @@ fn prune(dir: &Path) {
         }
     }
 }
+/// 流式写入：边渲边把横条写进 `.tmp`，全部写完再原子改名（11.3）。
+/// 中途失败/放弃时 `Drop` 会删掉 `.tmp`，磁盘缓存里不会留半张图。
+pub struct StripWriter {
+    tmp: PathBuf,
+    final_path: PathBuf,
+    file: Option<std::io::BufWriter<std::fs::File>>,
+    width: usize,
+    height: usize,
+    next_y: usize,
+    failed: bool,
+    done: bool,
+}
+
+impl StripWriter {
+    pub fn begin(path: PathBuf, width: usize, height: usize) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let dir = path.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let tmp = path.with_extension("kpc.tmp");
+        let file = std::fs::File::create(&tmp).ok()?;
+        let mut w = std::io::BufWriter::new(file);
+        use std::io::Write;
+        w.write_all(MAGIC).ok()?;
+        w.write_all(&(width as u32).to_le_bytes()).ok()?;
+        w.write_all(&(height as u32).to_le_bytes()).ok()?;
+        Some(Self {
+            tmp,
+            final_path: path,
+            file: Some(w),
+            width,
+            height,
+            next_y: 0,
+            failed: false,
+            done: false,
+        })
+    }
+
+    /// 追加一条横条（必须从当前 y 连续往下），像素是 RGBA8。
+    pub fn append(&mut self, y: i32, img: &ColorImage) -> bool {
+        if self.failed || self.done {
+            return false;
+        }
+        let w = img.resolution()[0];
+        let h = img.resolution()[1];
+        if w != self.width || y < 0 || y as usize != self.next_y || self.next_y + h > self.height
+        {
+            self.failed = true;
+            return false;
+        }
+        let mut buf = Vec::with_capacity(w * h * 4);
+        for p in img.pixels() {
+            buf.extend_from_slice(&p.to_array());
+        }
+        use std::io::Write;
+        let ok = self
+            .file
+            .as_mut()
+            .map(|f| f.write_all(&buf).is_ok())
+            .unwrap_or(false);
+        if !ok {
+            self.failed = true;
+            return false;
+        }
+        self.next_y += h;
+        true
+    }
+
+    /// 全部写完后落盘：刷盘 → 改名 → 后台裁目录。
+    pub fn finish(mut self) {
+        if self.failed || self.next_y != self.height {
+            return;
+        }
+        use std::io::Write;
+        let ok = match self.file.take() {
+            Some(mut f) => f.flush().is_ok(),
+            None => false,
+        };
+        if !ok {
+            return;
+        }
+        if std::fs::rename(&self.tmp, &self.final_path).is_ok() {
+            self.done = true;
+            if let Some(dir) = self.final_path.parent() {
+                let dir = dir.to_path_buf();
+                std::thread::Builder::new()
+                    .name("pagecache-prune".into())
+                    .spawn(move || prune(&dir))
+                    .ok();
+            }
+        }
+    }
+}
+
+impl Drop for StripWriter {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.done {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod strip_writer_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_writer_roundtrips_and_rejects_gaps() {
+        let dir = std::env::temp_dir().join(format!("kurisu_pc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("t.kpc");
+        let mut w = StripWriter::begin(path.clone(), 4, 6).unwrap();
+        let a = ColorImage::filled([4, 2], eframe::egui::Color32::WHITE);
+        let b = ColorImage::filled([4, 4], eframe::egui::Color32::from_rgb(1, 2, 3));
+        assert!(w.append(0, &a));
+        // 跳行要拒绝并让整个 writer 失效（不会写出错位图）
+        let bad = ColorImage::filled([4, 2], eframe::egui::Color32::BLACK);
+        assert!(!w.append(4, &bad));
+        drop(w);
+        assert!(!path.exists(), "失败中途不能留下缓存文件");
+
+        let mut w = StripWriter::begin(path.clone(), 4, 6).unwrap();
+        assert!(w.append(0, &a));
+        assert!(w.append(2, &b));
+        w.finish();
+        let loaded = load(&path).expect("写完应能读回");
+        assert_eq!(loaded.resolution(), [4, 6]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
