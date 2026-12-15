@@ -478,6 +478,53 @@
         }
     }
 
+    /// 12.6 交互修正：矩形/椭圆/线段/箭头改为两点点击（草稿跟随鼠标，第二次单击定终点）。
+    #[test]
+    fn two_click_shapes_start_then_confirm_on_second_click() {
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let p0 = egui::pos2(220.0, 220.0);
+        let p1 = egui::pos2(380.0, 320.0);
+        for tool in [Tool::Rect, Tool::Ellipse, Tool::Line, Tool::Arrow] {
+            let mut app = test_app();
+            app.annot.tool = tool;
+            // 第一下：按下 + 原地松开 → 只定起点，不生成标注
+            assert!(app.handle_annotation_input(avail, Some(p0), true, false, true, false));
+            assert!(app.annot.draft.is_some(), "{tool:?} 按下后应有草稿");
+            app.handle_annotation_input(avail, Some(p0), false, false, false, true);
+            assert!(app.annot.draft.is_some(), "{tool:?} 单击松开后应保留草稿等第二下");
+            assert!(app.annot.items.is_empty(), "{tool:?} 第一下不应直接成图");
+            // 鼠标移动（没按键）→ 草稿第二点实时跟随
+            app.handle_annotation_input(avail, Some(p1), false, false, false, false);
+            let span = match &app.annot.draft.as_ref().unwrap().shape {
+                Shape::Rect { a, b }
+                | Shape::Ellipse { a, b }
+                | Shape::Line { a, b, .. }
+                | Shape::Arrow { a, b, .. } => a.dist(b),
+                other => panic!("草稿形状不对：{other:?}"),
+            };
+            assert!(span > 50.0, "{tool:?} 移动后草稿应跟随指针，span={span}");
+            // 第二下（同一点）不算确定，草稿仍然留着
+            app.handle_annotation_input(avail, Some(p0), true, false, true, false);
+            app.handle_annotation_input(avail, Some(p0), false, false, false, true);
+            assert!(app.annot.draft.is_some(), "{tool:?} 同一点第二下应忽略");
+            // 真正第二次单击 → 生成标注并切回选择工具
+            assert!(app.handle_annotation_input(avail, Some(p1), true, false, true, false));
+            app.handle_annotation_input(avail, Some(p1), false, false, false, true);
+            assert_eq!(app.annot.items.len(), 1, "{tool:?} 第二次点击应生成一个标注");
+            assert!(app.annot.draft.is_none(), "{tool:?} 完成后草稿应清掉");
+            assert_eq!(app.annot.tool, Tool::Select, "{tool:?} 完成后应切回选择");
+            let ok = matches!(
+                (&app.annot.items[0].shape, tool),
+                (Shape::Rect { .. }, Tool::Rect)
+                    | (Shape::Ellipse { .. }, Tool::Ellipse)
+                    | (Shape::Line { .. }, Tool::Line)
+                    | (Shape::Arrow { .. }, Tool::Arrow)
+            );
+            assert!(ok, "{tool:?} 生成的形状类型应匹配：{:?}", app.annot.items[0].shape);
+            assert_eq!(app.annot.selected, Some(app.annot.items[0].id));
+        }
+    }
+
     /// 端到端回归：矩形工具「按下 → 拖动 → 松开」必须真的生成一个标注。
     /// （上一版因为指针门控写错，所有标注操作都被吞掉了。）
     #[test]

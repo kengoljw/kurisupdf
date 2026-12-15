@@ -15,6 +15,19 @@ use kurisupdf::annotations::Pt;
 
 use crate::PdfApp;
 
+/// 两点式图形工具：矩形/椭圆/线段/箭头（单击定起点，第二次单击确定终点）。
+fn is_two_click_shape(tool: Tool) -> bool {
+    matches!(tool, Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow)
+}
+
+fn two_point_span(shape: &Shape) -> f32 {
+    match shape {
+        Shape::Rect { a, b } | Shape::Ellipse { a, b } => a.dist(b),
+        Shape::Line { a, b, .. } | Shape::Arrow { a, b, .. } => a.dist(b),
+        _ => 0.0,
+    }
+}
+
 impl PdfApp {
     // ===== 标注交互 =====
 
@@ -504,7 +517,46 @@ impl PdfApp {
                     }
                     return true;
                 }
-                tool if tool.is_drag() => {
+                Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow => {
+                    let tool = self.annot.tool;
+                    // 已经有同页的两点草稿：这一下是第二次单击 = 确定终点
+                    let same_draft = matches!(
+                        &self.annot.draft,
+                        Some(d) if d.page == page
+                            && matches!(
+                                d.shape,
+                                Shape::Rect { .. }
+                                    | Shape::Ellipse { .. }
+                                    | Shape::Line { .. }
+                                    | Shape::Arrow { .. }
+                            )
+                    );
+                    if same_draft {
+                        let ok = if let Some(draft) = self.annot.draft.as_mut() {
+                            match &mut draft.shape {
+                                Shape::Rect { b, .. }
+                                | Shape::Ellipse { b, .. }
+                                | Shape::Line { b, .. }
+                                | Shape::Arrow { b, .. } => *b = pt,
+                                _ => {}
+                            }
+                            two_point_span(&draft.shape) > 2.0 / self.scale.max(0.05)
+                        } else {
+                            false
+                        };
+                        if ok {
+                            self.finish_draft();
+                            self.drag = None;
+                            self.annot.tool = Tool::Select;
+                            self.status = format!("已添加{}", tool.label());
+                        } else {
+                            self.status = format!(
+                                "{}：起点和终点太近，请点远一点（Esc 取消）",
+                                tool.label()
+                            );
+                        }
+                        return true;
+                    }
                     let shape = match tool {
                         Tool::Rect => Shape::Rect { a: pt, b: pt },
                         Tool::Ellipse => Shape::Ellipse { a: pt, b: pt },
@@ -518,17 +570,20 @@ impl PdfApp {
                             b: pt,
                             bulge: 0.0,
                         },
-
                         _ => return false,
                     };
+                    self.annot.selected = None;
+                    self.annot.sub = SubSel::None;
                     self.annot.draft = Some(annotations::Draft {
                         page,
                         shape,
                         style: self.annot.style.clone(),
                     });
+                    // 保留拖曳手感：按下后拖动超过 4px 松开仍可直接成图；纯单击则等第二下
                     self.drag = Some(DragState {
                         kind: DragKind::Drawing,
                     });
+                    self.status = format!("{}：单击确定终点（Esc 取消）", tool.label());
                     return true;
                 }
                 Tool::Dimension => {
@@ -629,6 +684,21 @@ impl PdfApp {
             }
         }
 
+        // 两点图形：第一下单击后草稿停在原点，鼠标移动实时更新第二点（预览跟随）
+        if !pressed && !down && !released && self.drag.is_none() && is_two_click_shape(self.annot.tool) {
+            if let Some(draft) = &mut self.annot.draft {
+                if draft.page == page {
+                    match &mut draft.shape {
+                        Shape::Rect { b, .. }
+                        | Shape::Ellipse { b, .. }
+                        | Shape::Line { b, .. }
+                        | Shape::Arrow { b, .. } => *b = pt,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         if down {
             if let Some(drag) = &self.drag {
                 if matches!(drag.kind, DragKind::Drawing) {
@@ -698,6 +768,41 @@ impl PdfApp {
                         }
                     }
                 }
+            }
+            // 两点图形：拖动够远（>4 屏幕像素）就直接成图；只是单击则保留草稿，
+            // 进入“移动鼠标预览，第二次单击确定终点”的状态。
+            if matches!(
+                self.drag.as_ref().map(|d| &d.kind),
+                Some(DragKind::Drawing)
+            ) && is_two_click_shape(self.annot.tool)
+            {
+                let tool = self.annot.tool;
+                let moved_px = self
+                    .annot
+                    .draft
+                    .as_ref()
+                    .map(|d| two_point_span(&d.shape) * self.scale)
+                    .unwrap_or(0.0);
+                if moved_px > 4.0 {
+                    self.finish_draft();
+                    self.drag = None;
+                    self.annot.tool = Tool::Select;
+                    self.status = format!("已添加{}", tool.label());
+                } else {
+                    self.drag = None;
+                    self.status = format!(
+                        "{}：已定起点，移动鼠标后单击确定终点（Esc 取消）",
+                        tool.label()
+                    );
+                }
+                return true;
+            }
+            // 第二次点得太近（被忽略）的松开：草稿继续留着等下一次点击
+            if is_two_click_shape(self.annot.tool)
+                && self.annot.draft.is_some()
+                && self.drag.is_none()
+            {
+                return true;
             }
             self.finish_draft();
             self.drag = None;

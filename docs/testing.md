@@ -58,7 +58,7 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 `view_reload_defers_instead_of_blocking_the_ui_thread`、
 `loupe_paints_from_region_texture_without_page_texture`。
 
-## 测试清单（302 个）
+## 测试清单（303 个）
 
 ### lib（175 个）
 
@@ -83,12 +83,13 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `icons::audit` | 1 | 所有工具栏图标名真实存在 |
 | `render::tests` | 1 | 被顶掉的请求批量回传"取消"结果（每个请求一条、`cancelled=true`、`image=None`）——保证 `busy` 计数平衡、主线程清掉在途标记 |
 
-### bin（127 个）
+### bin（128 个）
 
 | 分组 | 覆盖 |
 |---|---|
 | 虚线/点线 (9) | 段数预算、零长段、极端参数快速返回、**旧算法死循环回归**、百万像素单段、整页点线图元上限、参数夹紧 |
 | 填充 (4) | 直通颜色（不二次预乘）、乘白色恒等、UV 映射到页面纹理、顶点色相乘 |
+| 两点工具 (1) | 矩形/椭圆/线段/箭头：第一下只留草稿、鼠标移动预览跟随、同一点第二下忽略、第二次单击确定并切回选择 |
 | 交互 (7) | 画矩形真的生成标注、改样式落到标注、拖动跟手不跳、手型不画图、光标映射、面板不压图形/不越界/给拾色器留空 |
 | 指针门控 (2) | 画布不被误判为浮层、弹层确实在画布之上 |
 | 光标 (2) | 平台输出请求了正确图标/自定义位图、位图尺寸与热点合法、按下松开位图不同 |

@@ -77,6 +77,9 @@ impl PdfApp {
             self.pending_pick = None;
             self.calib_first = None;
             self.show_help = false;
+            // 取消两点/多点草稿（含等待第二次点击的矩形/椭圆/线/箭头）
+            self.annot.draft = None;
+            self.drag = None;
             self.annot.clear_selection();
             self.pick_list = None;
             self.pick_press = None;
