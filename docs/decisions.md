@@ -1168,4 +1168,6 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
   等渲染请求与结果收集方法到 `src/app_render.rs`（约 860 行）。
 - 只做可见性与导入调整（被外部/根模块调用的方法改 `pub(crate)`；`region_log`、
   `cache_pixel_budget` 等根级辅助函数对外可见），逻辑一行未改；`cargo test` 296 个全过。
-- 后续批次继续搬属性面板、主事件循环等，每批独立提交。
+- 第二批：把属性悬浮窗 `props_window` / `props_body`（约 750 行）搬到 `src/app_props.rs`，
+  只调整导入与可见性；`main.rs` 降到约 9.9k 行。
+- 后续批次继续搬主事件循环 `ui_impl`、结构体定义与测试，每批独立提交。
