@@ -15,18 +15,23 @@ use crate::PdfApp;
 
 impl PdfApp {
     pub(crate) fn handle_keys(&mut self, ctx: &egui::Context) {
-        // Ctrl+C：有文字选中就复制文字，否则复制选中的标注
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C)) {
+        use crate::shortcuts::Action;
+        // 正在"按下新快捷键"的捕获界面：键盘输入交给那个窗口自己处理
+        if self.key_capture.is_some() {
+            return;
+        }
+        // 复制：有文字选中就复制文字，否则复制选中的标注
+        if self.shortcuts.matches(ctx, Action::Copy) {
             if !self.copy_text_selection() {
                 self.copy_annots();
             }
         }
-        // Ctrl+V：粘贴标注
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+        // 粘贴标注
+        if self.shortcuts.matches(ctx, Action::Paste) {
             self.paste_annots();
         }
-        // Ctrl+A：全选我的标注
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+        // 全选我的标注
+        if self.shortcuts.matches(ctx, Action::SelectAll) {
             self.annot.selected = None;
             self.annot.multi = self
                 .annot
@@ -38,8 +43,8 @@ impl PdfApp {
             let n = self.annot.multi.len();
             self.toast(format!("已选中 {n} 个标注"));
         }
-        // Ctrl+O / Ctrl+Shift+S：打开 / 另存为
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
+        // 打开 / 另存为 / 保存 / 关闭标签
+        if self.shortcuts.matches(ctx, Action::Open) {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("PDF 文档", &["pdf"])
                 .pick_file()
@@ -47,27 +52,23 @@ impl PdfApp {
                 self.open_in_tab(&path, ctx);
             }
         }
-        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S)) {
+        if self.shortcuts.matches(ctx, Action::SaveAs) {
             self.save_as_with_annots();
         }
-        // Ctrl+W：关闭当前标签页
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::W)) {
-            if !self.tabs.is_empty() {
-                self.close_tab(self.active_tab);
-            }
+        if self.shortcuts.matches(ctx, Action::CloseTab) && !self.tabs.is_empty() {
+            self.close_tab(self.active_tab);
         }
-        // Ctrl+Tab / Ctrl+Shift+Tab：切换标签页
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Tab)) {
-            if self.tabs.len() > 1 {
-                let n = self.tabs.len();
-                let shift = ctx.input(|i| i.modifiers.shift);
-                let next = if shift {
-                    (self.active_tab + n - 1) % n
-                } else {
-                    (self.active_tab + 1) % n
-                };
-                self.switch_tab(next);
-            }
+        // 切换标签页
+        let next_tab = self.shortcuts.matches(ctx, Action::NextTab);
+        let prev_tab = self.shortcuts.matches(ctx, Action::PrevTab);
+        if (next_tab || prev_tab) && self.tabs.len() > 1 {
+            let n = self.tabs.len();
+            let next = if prev_tab {
+                (self.active_tab + n - 1) % n
+            } else {
+                (self.active_tab + 1) % n
+            };
+            self.switch_tab(next);
         }
         // Esc：清除文字选中 / 取消未完成的两点操作
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -80,16 +81,16 @@ impl PdfApp {
             self.pick_list = None;
             self.pick_press = None;
         }
-        // F1：帮助浮层
-        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+        // 帮助浮层
+        if self.shortcuts.matches(ctx, Action::Help) {
             self.show_help = !self.show_help;
         }
-        // Ctrl+S：立即保存
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)) {
+        // 保存
+        if self.shortcuts.matches(ctx, Action::Save) {
             self.save_all();
         }
-        // Ctrl+D：原地复制一份选中标注
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::D)) {
+        // 原地复制一份选中标注
+        if self.shortcuts.matches(ctx, Action::Duplicate) {
             self.duplicate_selected();
         }
         // Ctrl+] / Ctrl+[：上移 / 下移一层；按住 Shift 直接顶到最上 / 最下
@@ -102,26 +103,24 @@ impl PdfApp {
             self.move_layer(if deep { LayerMove::Back } else { LayerMove::Backward });
         }
 
-        // Ctrl+Z / Ctrl+Y：撤销 / 重做（输入框里让给文本框自己处理）
+        // 撤销 / 重做（输入框里让给文本框自己处理）
         let typing = self.text_editor.is_some() || ctx.memory(|m| m.focused().is_some());
-        if !typing && ctx.input(|i| i.modifiers.command) {
-            if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-                let shift = ctx.input(|i| i.modifiers.shift);
-                let ok = if shift {
-                    self.annot.redo()
-                } else {
-                    self.annot.undo()
-                };
+        if !typing {
+            if self.shortcuts.matches(ctx, Action::Undo) {
+                let ok = self.annot.undo();
                 if ok {
                     self.textsel.clear();
                     self.drag = None;
-                    self.toast(if shift { "已重做" } else { "已撤销" });
+                    self.toast("已撤销");
                 }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Y)) && self.annot.redo() {
-                self.textsel.clear();
-                self.drag = None;
-                self.toast("已重做");
+            if self.shortcuts.matches(ctx, Action::Redo) {
+                let ok = self.annot.redo();
+                if ok {
+                    self.textsel.clear();
+                    self.drag = None;
+                    self.toast("已重做");
+                }
             }
         }
 
@@ -134,7 +133,7 @@ impl PdfApp {
             return;
         }
 
-        // G / H / F：三种浏览模式
+        // 三种浏览模式（G / H / F 默认，可在自定义快捷键里改）
         self.apply_mode_keys(ctx);
 
         // Delete 删除当前选中顶点
@@ -146,6 +145,7 @@ impl PdfApp {
 
         let (left, right, up, down, page_up, page_down, home, end, plus, minus, zero) = ctx
             .input(|i| {
+                let plain = !i.modifiers.command && !i.modifiers.alt;
                 (
                     i.key_pressed(egui::Key::ArrowLeft),
                     i.key_pressed(egui::Key::ArrowRight),
@@ -155,9 +155,9 @@ impl PdfApp {
                     i.key_pressed(egui::Key::PageDown),
                     i.key_pressed(egui::Key::Home),
                     i.key_pressed(egui::Key::End),
-                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-                    i.key_pressed(egui::Key::Minus),
-                    i.key_pressed(egui::Key::Num0),
+                    plain && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+                    plain && i.key_pressed(egui::Key::Minus),
+                    plain && i.key_pressed(egui::Key::Num0),
                 )
             });
 
@@ -233,6 +233,7 @@ impl PdfApp {
             }
         }
 
+        // 普通 +/-/0（不带 Ctrl 时仍按老习惯缩放）
         if plus {
             self.zoom_at(1.2, None, egui::Pos2::ZERO);
         }
@@ -242,27 +243,38 @@ impl PdfApp {
         if zero {
             self.set_scale(1.0);
         }
-        // Ctrl+1：适应宽度；Ctrl+2：适合整页（F 让给"文字模式"了）
-        if ctx.input(|i| i.modifiers.command) {
-            let (one, two) = ctx
-                .input(|i| (i.key_pressed(egui::Key::Num1), i.key_pressed(egui::Key::Num2)));
-            if one {
-                let avail = self.last_viewport.width().max(200.0);
-                self.fit_width(avail);
-            }
-            if two {
-                let a = self.last_viewport;
-                self.fit_page((a.width() - 40.0).max(100.0), (a.height() - 40.0).max(100.0));
-            }
+        // 可自定义的缩放 / 视图快捷键
+        if self.shortcuts.matches(ctx, Action::ZoomIn) {
+            self.zoom_at(1.2, None, egui::Pos2::ZERO);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::R)) && !ctx.input(|i| i.modifiers.command) {
+        if self.shortcuts.matches(ctx, Action::ZoomOut) {
+            self.zoom_at(1.0 / 1.2, None, egui::Pos2::ZERO);
+        }
+        if self.shortcuts.matches(ctx, Action::ActualSize) {
+            self.set_scale(1.0);
+        }
+        if self.shortcuts.matches(ctx, Action::FitWidth) {
+            let avail = self.last_viewport.width().max(200.0);
+            self.fit_width(avail);
+        }
+        if self.shortcuts.matches(ctx, Action::FitPage) {
+            let a = self.last_viewport;
+            self.fit_page((a.width() - 40.0).max(100.0), (a.height() - 40.0).max(100.0));
+        }
+        if self.shortcuts.matches(ctx, Action::RotateView) {
             self.rotate_view();
         }
-        // Ctrl+Shift+Y：建筑图库
-        if ctx.input(|i| {
-            i.key_pressed(egui::Key::Y) && i.modifiers.command && i.modifiers.shift
-        }) {
+        if self.shortcuts.matches(ctx, Action::Continuous) {
+            self.toggle_continuous();
+        }
+        if self.shortcuts.matches(ctx, Action::ToggleSidebar) {
+            self.show_sidebar = !self.show_sidebar;
+        }
+        if self.shortcuts.matches(ctx, Action::ToggleSymbols) {
             self.show_symbols = !self.show_symbols;
+            if !self.show_symbols {
+                self.pending_symbol = None;
+            }
         }
         // Esc：取消"待放置的符号"/图章
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -782,6 +794,13 @@ impl PdfApp {
                 );
                 item(
                     ui,
+                    "keyboard",
+                    "自定义快捷键…",
+                    Cmd::KeymapEditor,
+                    true,
+                );
+                item(
+                    ui,
                     "theme_dark",
                     "切换深浅主题",
                     Cmd::Theme,
@@ -904,6 +923,12 @@ impl PdfApp {
             Cmd::AnnotListCsv => self.export_annot_list_csv(),
             Cmd::MarkText(kind) => self.mark_text_selection(kind),
             Cmd::Shortcuts => self.show_shortcuts = true,
+            Cmd::KeymapEditor => {
+                self.show_keymap = !self.show_keymap;
+                if !self.show_keymap {
+                    self.key_capture = None;
+                }
+            }
             Cmd::Theme => {
                 self.theme_dark = !self.theme_dark;
                 self.toast(if self.theme_dark { "深色主题" } else { "浅色主题" });

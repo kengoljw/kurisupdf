@@ -2,8 +2,9 @@
 //!
 //! 从 `main.rs` 搬出来的第五阶段。它们都是"弹一个窗口、读状态、改一个状态"。
 
+use crate::shortcuts;
 use crate::{
-    mode_shortcut, num_cursor, shape_kind_label, trim_num, PageDialogMode, PwdMode, ScaleMode,
+    num_cursor, shape_kind_label, trim_num, PageDialogMode, PwdMode, ScaleMode,
     KEYMAP, STANDARD_SCALES,
 };
 use eframe::egui;
@@ -574,21 +575,117 @@ impl PdfApp {
     /// 「快捷键与全部功能」：把 KEYMAP 整张表按分组列出来，可搜索。
     /// G / H / F 切换三种浏览模式（带了 Ctrl / Alt 就不管，留给别的快捷键）。
     pub(crate) fn apply_mode_keys(&mut self, ctx: &egui::Context) {
-        let (mods_free, pressed) = ctx.input(|i| {
-            (
-                !i.modifiers.command && !i.modifiers.alt,
-                [egui::Key::G, egui::Key::H, egui::Key::F]
-                    .into_iter()
-                    .find(|k| i.key_pressed(*k)),
-            )
-        });
-        if !mods_free {
+        use shortcuts::Action;
+        for (action, tool) in [
+            (Action::ModeSelect, Tool::Select),
+            (Action::ModeHand, Tool::Hand),
+            (Action::ModeText, Tool::TextSelect),
+        ] {
+            if self.shortcuts.matches(ctx, action) {
+                if self.annot.tool != tool {
+                    self.set_tool(tool);
+                }
+                break;
+            }
+        }
+    }
+
+    /// 「自定义快捷键」窗口：列表 + 改键捕获 + 恢复默认（存 exe 旁 conf）。
+    pub(crate) fn keymap_window(&mut self, ctx: &egui::Context) {
+        if !self.show_keymap {
             return;
         }
-        if let Some(tool) = pressed.and_then(mode_shortcut) {
-            if self.annot.tool != tool {
-                self.set_tool(tool);
+        // 正在等待按新键：拿到本帧的按键就写入配置
+        if let Some(action) = self.key_capture {
+            if let Some((key, mods)) = shortcuts::ShortcutMap::capture_key(ctx) {
+                let no_mods = !mods.shift && !mods.alt && !(mods.command || mods.ctrl);
+                if key == egui::Key::Escape && no_mods {
+                    self.key_capture = None;
+                } else if key == egui::Key::Backspace && no_mods {
+                    self.shortcuts.set(action, Vec::new());
+                    self.save_shortcuts_and_toast();
+                    self.key_capture = None;
+                } else {
+                    let combo = shortcuts::combo_from_capture(key, mods);
+                    self.shortcuts.set(action, vec![combo]);
+                    self.save_shortcuts_and_toast();
+                    self.key_capture = None;
+                }
             }
+            ctx.request_repaint();
+        }
+        let mut open = true;
+        let mut capture_action: Option<shortcuts::Action> = None;
+        let mut reset = false;
+        egui::Window::new("自定义快捷键")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(egui::pos2(430.0, 120.0))
+            .default_width(430.0)
+            .default_height(520.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "点「改…」后按下新组合键；Esc 取消，Backspace 清除绑定。相同组合会自动从别的动作移除。",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("全部恢复默认").clicked() {
+                        reset = true;
+                    }
+                    if self.key_capture.is_some() {
+                        ui.label(egui::RichText::new("等待按键…（按 Esc 取消）").strong());
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("keymap_editor_grid")
+                            .num_columns(3)
+                            .spacing([10.0, 4.0])
+                            .show(ui, |ui| {
+                                for action in shortcuts::Action::ALL {
+                                    let capturing = self.key_capture == Some(action);
+                                    ui.label(action.label());
+                                    let txt = if capturing {
+                                        "按新键…".to_owned()
+                                    } else {
+                                        self.shortcuts.display(action)
+                                    };
+                                    ui.label(egui::RichText::new(txt).monospace());
+                                    if ui.small_button("改…").clicked() {
+                                        capture_action = Some(action);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+        if let Some(a) = capture_action {
+            self.key_capture = Some(a);
+            ctx.request_repaint();
+        }
+        if reset {
+            self.shortcuts.reset_defaults();
+            self.save_shortcuts_and_toast();
+            self.key_capture = None;
+            self.toast("快捷键已恢复默认");
+        }
+        self.show_keymap = open;
+        if !open {
+            self.key_capture = None;
+        }
+    }
+
+    fn save_shortcuts_and_toast(&mut self) {
+        if let Err(e) = self.shortcuts.save(crate::shortcuts_path().as_deref()) {
+            self.toast(format!("快捷键保存失败：{e}"));
+        } else {
+            self.toast("快捷键已保存");
         }
     }
 
@@ -1239,6 +1336,19 @@ impl PdfApp {
                             .small()
                             .weak(),
                     );
+                }
+
+                // ---- 快捷键 ----
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(egui::RichText::new("快捷键").small().weak());
+                if ui
+                    .button("自定义快捷键…")
+                    .on_hover_text("改成自己顺手的组合键；配置存在 exe 旁，绿色版不写注册表")
+                    .clicked()
+                {
+                    self.show_keymap = true;
+                    self.show_settings = false;
                 }
 
                 // ---- 诊断：出问题时用户不该自己去 %TEMP% 里翻文件 ----

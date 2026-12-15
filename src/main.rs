@@ -23,6 +23,7 @@ mod theme;
 mod titlebar;
 mod winbar;
 mod search;
+mod shortcuts;
 mod session;
 mod sidebar;
 mod textsel;
@@ -881,6 +882,12 @@ fn defaults_path() -> Option<PathBuf> {
     Some(exe.parent()?.join("annot_defaults.conf"))
 }
 
+/// 自定义快捷键配置文件（与 exe 同目录，绿色版不写 APPDATA）。
+pub(crate) fn shortcuts_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("kurisupdf_keys.conf"))
+}
+
 /// 造一张 240×200 的"图章"图（白底 + 黑框 + 红圈），截图演示用。
 fn demo_stamp_png() -> Result<Vec<u8>, String> {
     let (w, h) = (240u32, 200u32);
@@ -1210,6 +1217,7 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("设置（比例尺 / 单位 / 界面缩放）", "—"),
             ("切换深浅主题", "—"),
             ("标注列表", "—"),
+            ("自定义快捷键…", "—"),
         ],
     ),
 ];
@@ -1352,6 +1360,7 @@ pub(crate) fn needs_close_confirm(doc_open: bool, annotations_pending: bool, pdf
 }
 
 /// 三种浏览模式的快捷键：G = 标注（选择/画图）、H = 手型、F = 文字（选字）。
+#[allow(dead_code)]
 fn mode_shortcut(key: egui::Key) -> Option<Tool> {
     match key {
         egui::Key::G => Some(Tool::Select),
@@ -1470,6 +1479,8 @@ pub(crate) enum Cmd {
     Shortcuts,
     /// 两版图纸对比（A/B 两份 PDF）
     CompareVersions,
+    /// 自定义快捷键窗口
+    KeymapEditor,
     /// 可选的文件关联（写 HKCU）
     AssociatePdf,
     UnassociatePdf,
@@ -1873,6 +1884,11 @@ struct PdfApp {
     inbox_poll_at: Option<std::time::Instant>,
     /// 两版图纸对比窗口状态
     compare: Option<compare::CompareState>,
+    /// 自定义快捷键（默认 + 配置文件覆盖）
+    shortcuts: shortcuts::ShortcutMap,
+    /// 自定义快捷键窗口是否打开 / 正在等待按新键的动作
+    show_keymap: bool,
+    key_capture: Option<shortcuts::Action>,
     /// 加密 PDF 的密码输入框
     pwd_dialog: Option<PwdDialog>,
     /// 提取 / 拆分页面对话框
@@ -2150,6 +2166,9 @@ impl PdfApp {
             export_rx: None,
             inbox_poll_at: None,
             compare: None,
+            shortcuts: shortcuts::ShortcutMap::load(shortcuts_path().as_deref()),
+            show_keymap: false,
+            key_capture: None,
             bench: std::env::var("KURISU_BENCH")
                 .map(|v| v == "1")
                 .unwrap_or(false)
@@ -7591,6 +7610,7 @@ impl PdfApp {
         self.symbols_window(&ctx);
         self.stamps_window(&ctx);
         self.compare_window(&ctx);
+        self.keymap_window(&ctx);
         self.capture_symbol_window(&ctx);
         self.settings_window(&ctx);
         self.shortcuts_window(&ctx);
@@ -8545,6 +8565,9 @@ mod dash_tests {
             export_rx: None,
             inbox_poll_at: None,
             compare: None,
+            shortcuts: shortcuts::ShortcutMap::new(),
+            show_keymap: false,
+            key_capture: None,
             status: String::new(),
         }
     }
@@ -8767,6 +8790,46 @@ mod dash_tests {
             Some(Shape::Coord { .. })
         ));
         assert_eq!(app.annot.tool, Tool::Select);
+    }
+
+    /// 12.8：自定义快捷键映射生效（改完 ModeHand 后旧键不再切模式，新键生效）。
+    #[test]
+    fn customized_shortcut_overrides_mode_key() {
+        use egui::{Key, Modifiers};
+        let mut app = test_app();
+        let combo = crate::shortcuts::parse_combo("Ctrl+J").unwrap();
+        app.shortcuts
+            .set(crate::shortcuts::Action::ModeHand, vec![combo]);
+        let press = |key: Key, mods: Modifiers, app: &mut PdfApp| {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            ));
+            if mods != Modifiers::NONE {
+                input.events.push(egui::Event::ModifiersChanged(mods));
+            }
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            });
+            let mut out = ctx.run_ui(input, |ui| app.apply_mode_keys(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        app.annot.tool = Tool::Rect;
+        press(Key::H, Modifiers::NONE, &mut app);
+        assert_eq!(app.annot.tool, Tool::Rect, "旧键 H 已被移走");
+        press(Key::J, ctrl, &mut app);
+        assert_eq!(app.annot.tool, Tool::Hand, "新键 Ctrl+J 应切到手型");
     }
 
     /// 回归（用户报的「吸附端点失效」）：画图形时，吸附到已有顶点后按下，

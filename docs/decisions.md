@@ -1140,3 +1140,19 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
   其余按 B 的灰度淡化；返回变化像素数供提示。页数/尺寸不同给出明确提示。
 - 线程渲染前用 `pdfguard::background_allowed` 让路（最多等 6 秒），打开文档与渲染页面
   分别拿锁，渲完即放；结果通过 mpsc 回主线程上传纹理，请求带 id 丢弃过期结果。
+
+
+---
+
+## 56. 自定义快捷键（12.8）
+
+- 新增 `src/shortcuts.rs`（bin 模块）：`Action` 枚举（25 个常用动作，含默认组合键）、
+  `Combo { ctrl, shift, alt, key }` 解析/显示/匹配、`ShortcutMap` 存每个动作的
+  `Vec<Combo>`（默认重做带 Ctrl+Y / Ctrl+Shift+Z 两个）。
+- `ShortcutMap::set` 写入新组合时会把其它动作里的相同组合移除，避免冲突；
+  `load` 读 exe 同目录 `kurisupdf_keys.conf`（`id = combo / combo`，空表示不绑定），
+  坏行忽略；`save` 先写 `.tmp` 再改名。绿色版本不写注册表/APPDATA。
+- 设置面板/设置菜单打开「自定义快捷键」窗口：点「改…」后进入捕获，按 Esc 取消、
+  Backspace 清除，捕获期间 `handle_keys` 直接返回避免误触。
+- `handle_keys` 与 `apply_mode_keys` 改为查 `ShortcutMap::matches`；默认映射与原快捷键一致，
+  普通 +/-/0 仍保留不带 Ctrl 的习惯行为，Ctrl 组合交给可配置映射。
