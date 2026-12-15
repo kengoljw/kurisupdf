@@ -2,6 +2,7 @@
 
     use kurisupdf::geometry;
     use super::*;
+    use kurisupdf::annotations::LineStyle;
     use eframe::egui;
 
     fn tiny_dash_long_line() -> Vec<egui::Pos2> {

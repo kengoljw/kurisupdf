@@ -1183,4 +1183,8 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
   （约 1000 行）搬到 `app_open.rs`。`main.rs` 降到约 3.06k 行；
 - 第十一批：`PdfApp::new`（启动装配）、`poll_inbox`（单实例交接轮询）、`bench_seed`（压测/演示种子）
   搬到 `app_init.rs`（约 600 行）。`main.rs` 降到约 2.48k 行；
-- 后续继续搬 `PdfApp` 字段定义、`console`、启动 `main()` 与纯辅助函数/类型定义。
+- 第十二批：`console` 模块搬到 `src/console.rs`；手型光标与几何/面板/绘制纯辅助函数搬到
+  `src/app_geom.rs`，由根部 `pub(crate) use app_geom::*;` 重导出，调用点路径不变。
+- 拆分收口：`main.rs` 约 1.56k 行，只剩入口 `main()`/`run_selftest`、`PdfApp` 字段定义、
+  枚举/常量与少量启动辅助；渲染/事件/属性/文件/会话/画布/启动装配均在独立子模块。
+  每批独立提交、296 个测试始终全过（行为零变化）。

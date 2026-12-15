@@ -127,7 +127,7 @@
 | 11.4 | **页布局缓存** ✅：`page_tops` 按（文档 / 页尺寸修订 / 旋转 / 缩放）缓存，绘制每帧不再重新分配整张页顶表；连续模式的可见页只在滚动/缩放/请求变化时算 | S | 绘制帧不再反复构造页顶 Vec；滚动时 CPU 帧耗时下降 | `main.rs::page_tops` + `dims_rev` |
 | 11.5 | **文字搜索页缓存** ✅：每页抽一次"字符 + 包围盒"存成文本层，之后搜索是纯内存匹配；抽取在后台线程做，界面不再卡 | M | 50 页图纸全文搜索从"每次数秒"降到首次数秒、后续 <100 ms | `textsel`/搜索 + `pdfffi` |
 | 11.6 | **启动基线** ✅：G5 上实测三段耗时并写进 `docs/performance.md`；结论是启动路径不值得再动（首页出图 20–23 ms），慢只在密集图纸首次打开 | S | 冷启动进可交互 < 300 ms（小文件） | `console`/`main.rs` |
-| 11.7 | **`main.rs` 拆分** 🟡：第十一批把 `PdfApp::new` 启动装配、交接目录轮询、压测种子搬到 `app_init.rs`；`main.rs` 降到约 2.48k 行，剩 `PdfApp` 字段定义、`console`、启动 `main()` 与纯辅助函数/类型定义 | L | 每批独立提交、`cargo test` 全过 | 见 [spec.md](spec.md) §5 |
+| 11.7 | **`main.rs` 拆分** ✅：分批拆出 `app_init`/`app_open`/`app_render`/`app_props`/`app_ui`/`app_canvas`/`app_session`/`app_geom`/`console`/`dash_tests` 等模块；`main.rs` 从 11.5k 降到约 1.56k 行，只保留入口 `main()`、`PdfApp` 字段定义、枚举/常量与纯声明（每批独立提交、`cargo test` 全过） | L | 行为零变化：296 测试全过 | 见 [spec.md](spec.md) §5 | 见 [spec.md](spec.md) §5 |
 
 ### P2 · 功能缺口（按审图场景的价值排序）
 

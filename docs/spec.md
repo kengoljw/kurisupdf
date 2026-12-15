@@ -60,7 +60,7 @@
 
 ## 5. 当前最需要规范化的三处
 
-1. **`main.rs`（~2.5k 行；启动/渲染/属性/主循环/画布/会话/打开与标签/文件与导出/测试已分别搬出，继续拆）**：建议拆成
+1. **`main.rs`（~1.56k 行；只留入口/字段定义/类型常量，逻辑已拆入 `app_*.rs` / `console.rs` / `dash_tests.rs`）**：建议拆成
    `app/state.rs`（`PdfApp` 字段 + `DocState`）、`app/view.rs`（画布/侧栏/工具栏绘制）、
    `app/input.rs`（事件分发 + `KEYMAP`）、`app/features/*`（各特性接线）。
    分阶段做：先搬状态结构体（纯移动），再搬绘制，最后拆事件。每步 `cargo test` 兜底。
