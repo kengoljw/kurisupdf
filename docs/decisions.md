@@ -1156,3 +1156,16 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
   Backspace 清除，捕获期间 `handle_keys` 直接返回避免误触。
 - `handle_keys` 与 `apply_mode_keys` 改为查 `ShortcutMap::matches`；默认映射与原快捷键一致，
   普通 +/-/0 仍保留不带 Ctrl 的习惯行为，Ctrl 组合交给可配置映射。
+
+
+---
+
+## 57. main.rs 拆分：渲染管线搬到 app_render.rs（11.7 第一批）
+
+- 从 `main.rs` 原样搬出 `retry_page_render` / `request_single` / `request_continuous` /
+  `poll_region_results` / `apply_region_cache_hit` / `request_loupe` / `poll_loupe_results` /
+  `collect_render` / `apply_page_strip` / `after_page_texture_ready` / `evict_page_textures`
+  等渲染请求与结果收集方法到 `src/app_render.rs`（约 860 行）。
+- 只做可见性与导入调整（被外部/根模块调用的方法改 `pub(crate)`；`region_log`、
+  `cache_pixel_budget` 等根级辅助函数对外可见），逻辑一行未改；`cargo test` 296 个全过。
+- 后续批次继续搬属性面板、主事件循环等，每批独立提交。
