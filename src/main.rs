@@ -12,6 +12,7 @@ mod app_files;
 mod app_input;
 mod app_view;
 mod clipboard;
+mod compare;
 mod demo;
 mod diag;
 mod doc_state;
@@ -1129,6 +1130,7 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("新建空白标签", "—"),
             ("合并多个 PDF", "—"),
             ("批量导出图片 / 批量写回标注 / 批量加密", "—"),
+            ("两版图纸对比（A/B 叠加 / 分屏 / 差异）", "—"),
         ],
     ),
     (
@@ -1466,6 +1468,8 @@ pub(crate) enum Cmd {
     MarkText(annotations::TextMarkKind),
     /// 打开「快捷键与全部功能」面板
     Shortcuts,
+    /// 两版图纸对比（A/B 两份 PDF）
+    CompareVersions,
     /// 可选的文件关联（写 HKCU）
     AssociatePdf,
     UnassociatePdf,
@@ -1867,6 +1871,8 @@ struct PdfApp {
     export_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// 上次检查单实例交接目录的时刻
     inbox_poll_at: Option<std::time::Instant>,
+    /// 两版图纸对比窗口状态
+    compare: Option<compare::CompareState>,
     /// 加密 PDF 的密码输入框
     pwd_dialog: Option<PwdDialog>,
     /// 提取 / 拆分页面对话框
@@ -2143,6 +2149,7 @@ impl PdfApp {
             close_save_rx: None,
             export_rx: None,
             inbox_poll_at: None,
+            compare: None,
             bench: std::env::var("KURISU_BENCH")
                 .map(|v| v == "1")
                 .unwrap_or(false)
@@ -7583,6 +7590,7 @@ impl PdfApp {
         self.calib_window(&ctx);
         self.symbols_window(&ctx);
         self.stamps_window(&ctx);
+        self.compare_window(&ctx);
         self.capture_symbol_window(&ctx);
         self.settings_window(&ctx);
         self.shortcuts_window(&ctx);
@@ -8536,6 +8544,7 @@ mod dash_tests {
             close_save_rx: None,
             export_rx: None,
             inbox_poll_at: None,
+            compare: None,
             status: String::new(),
         }
     }
