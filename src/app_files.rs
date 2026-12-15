@@ -5,9 +5,10 @@
 
 use crate::doc_state::WorkingDoc;
 use crate::{
-    permute_index, temp_stamp, PageChange,
+    annotations, console, defaults_path, fmt_value, normalize_angle, permute_index, pt2_to_units,
+    pt_to_units, shape_kind_label, temp_stamp, textsel, PageChange,
 };
-use kurisupdf::annotations::{BlendMode, Pt, Shape};
+use kurisupdf::annotations::{BlendMode, LayerMove, Pt, Shape, Tool};
 use kurisupdf::pdfguard;
 use pdfium_render::prelude::PdfRenderConfig;
 use std::sync::Arc;
@@ -1123,6 +1124,415 @@ impl PdfApp {
                 let _ = tx.send(res);
             })
             .ok();
+    }
+
+
+    pub(crate) fn export_csv(&mut self) {
+        let csv = kurisupdf::annotations::measure_csv(
+            &self.annot.items,
+            &self.annot.scale,
+            self.annot.measure_unit,
+            self.annot.style.decimals,
+        );
+        if csv.lines().count() <= 1 {
+            self.toast("没有可导出的测量结果（先画测长/测面/角度/半径/坐标）");
+            return;
+        }
+        let name = self
+            .doc_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| format!("{}-测量.csv", s.to_string_lossy()))
+            .unwrap_or_else(|| "测量.csv".to_string());
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&name)
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, csv) {
+            Ok(_) => self.toast(format!("已导出：{}", path.display())),
+            Err(e) => self.toast(format!("导出失败：{e}")),
+        }
+    }
+
+    /// 导出标注清单 CSV（整改单）：序号 / 图上编号 / 页 / 类型 / 坐标 / 测量值 / 说明。
+    pub(crate) fn export_annot_list_csv(&mut self) {
+        let csv = kurisupdf::annotations::annot_list_csv(
+            &self.annot.items,
+            &self.annot.scale,
+            self.annot.measure_unit,
+            self.annot.style.decimals,
+            &self.annot.seq,
+        );
+        if csv.lines().count() <= 1 {
+            self.toast("还没有可导出的标注");
+            return;
+        }
+        let name = self
+            .doc_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| format!("{}-标注清单.csv", s.to_string_lossy()))
+            .unwrap_or_else(|| "标注清单.csv".to_string());
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&name)
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, csv) {
+            Ok(_) => self.toast(format!("已导出：{}", path.display())),
+            Err(e) => self.toast(format!("导出失败：{e}")),
+        }
+    }
+
+    /// 导出诊断报告（设置面板里那个按钮）。
+    pub(crate) fn export_diagnostic(&mut self, pixels_per_point: f32) {
+        let report = console::diagnostic_report(pixels_per_point);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&format!("kurisupdf-诊断-{stamp}.txt"))
+            .add_filter("文本", &["txt"])
+            .save_file()
+        {
+            match std::fs::write(&path, report) {
+                Ok(_) => self.toast(format!("诊断报告已导出：{}", path.display())),
+                Err(e) => self.toast(format!("导出失败：{e}")),
+            }
+        }
+    }
+
+    /// 右侧标注列表：显示/锁定/跳转。
+    pub(crate) fn annot_list_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_annot_list || self.doc.is_none() {
+            return;
+        }
+        egui::Panel::right("annot_list")
+            .resizable(true)
+            .default_size(240.0)
+            .size_range(180.0..=380.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("标注");
+                    ui.label(
+                        egui::RichText::new(format!("{} 个", self.annot.items.len()))
+                            .small()
+                            .weak(),
+                    );
+                });
+                // 图层顺序：列表和图层一样排序（上面 = 压在上面），按钮就放在"置顶"那侧
+                let mut layer: Option<LayerMove> = None;
+                ui.horizontal(|ui| {
+                    let can = self.annot.selected.is_some();
+                    for (dir, text, tip) in [
+                        (LayerMove::Front, "置顶", "把选中的提到最上层"),
+                        (LayerMove::Forward, "上移", "选中项往上叠一层  Ctrl+]"),
+                        (LayerMove::Backward, "下移", "选中项往下叠一层  Ctrl+["),
+                        (LayerMove::Back, "置底", "把选中的压到最下层"),
+                    ] {
+                        if ui
+                            .add_enabled(can, egui::Button::new(text).small())
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            layer = Some(dir);
+                        }
+                    }
+                });
+                ui.separator();
+
+                let mut jump: Option<(usize, u64)> = None;
+                let mut set_visible: Option<(u64, bool)> = None;
+                let mut set_locked: Option<(u64, bool)> = None;
+                let scale = self.annot.scale.clone();
+                let unit = self.annot.measure_unit;
+                let decimals = self.annot.style.decimals;
+                let selected = self.annot.selected;
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // 从最上层往下列：和“图层”面板一致，第一条就是最上面的
+                    for a in self.annot.items.iter().rev() {
+                        ui.horizontal(|ui| {
+                            let mut vis = a.visible;
+                            if ui
+                                .add(egui::Checkbox::without_text(&mut vis))
+                                .on_hover_text("显示 / 隐藏")
+                                .changed()
+                            {
+                                set_visible = Some((a.id, vis));
+                            }
+                            let mut lk = a.locked;
+                            if ui
+                                .add(egui::Checkbox::without_text(&mut lk))
+                                .on_hover_text("锁定后不可选中/编辑")
+                                .changed()
+                            {
+                                set_locked = Some((a.id, lk));
+                            }
+                            let kind = shape_kind_label(&a.shape);
+                            let mut extra = String::new();
+                            if let Some(v) = kurisupdf::annotations::shape_length_pt(&a.shape) {
+                                if let Some(area) =
+                                    kurisupdf::annotations::shape_area_pt2(&a.shape)
+                                {
+                                    if matches!(
+                                        a.shape,
+                                        Shape::MeasureArea { .. } | Shape::Polygon { .. }
+                                    ) {
+                                        extra = format!(
+                                            " {}²",
+                                            fmt_value(
+                                                pt2_to_units(scale.mm_per_pt, unit, area),
+                                                decimals,
+                                                unit
+                                            )
+                                        );
+                                    } else {
+                                        extra = format!(
+                                            " {}",
+                                            fmt_value(
+                                                pt_to_units(scale.mm_per_pt, unit, v),
+                                                decimals,
+                                                unit
+                                            )
+                                        );
+                                    }
+                                }
+                            }
+                            let label = format!("P{} {kind}{extra}", a.page + 1);
+                            if ui
+                                .selectable_label(selected == Some(a.id), label)
+                                .clicked()
+                            {
+                                jump = Some((a.page, a.id));
+                            }
+                        });
+                    }
+                });
+
+                if let Some((page, id)) = jump {
+                    let style = self.annot.get(id).map(|a| a.style.clone());
+                    self.annot.selected = Some(id);
+                    if let Some(st) = style {
+                        self.annot.style = st;
+                    }
+                    if self.page_index != page {
+                        self.goto_page(page);
+                    }
+                }
+                if let Some((id, v)) = set_visible {
+                    if let Some(a) = self.annot.items.iter_mut().find(|a| a.id == id) {
+                        a.visible = v;
+                    }
+                    self.mark_annotations_dirty();
+                }
+                if let Some((id, l)) = set_locked {
+                    if let Some(a) = self.annot.items.iter_mut().find(|a| a.id == id) {
+                        a.locked = l;
+                    }
+                    self.mark_annotations_dirty();
+                }
+                if let Some(dir) = layer {
+                    self.move_layer(dir);
+                }
+            });
+    }
+
+    /// 把标注写回 PDF（另存为新文件，绝不覆盖源文件）。
+    pub(crate) fn write_back_pdf(&mut self) {
+        let Some(src) = self.doc_path.clone() else {
+            self.toast("先打开一个 PDF");
+            return;
+        };
+        if self.annot.items.iter().all(|a| a.from_pdf) {
+            self.toast("还没有自己的标注，没什么可写回的");
+            return;
+        }
+        let default_name = format!(
+            "{}-annotated.pdf",
+            src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+        );
+        let Some(dst) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        // 不允许覆盖源文件（写坏了原件找不回来）
+        if dst == src {
+            self.toast("请不要覆盖原始 PDF，另存一个新文件名");
+            return;
+        }
+        match kurisupdf::pdfwrite::write_annotations(
+                &src,
+                &dst,
+                &self.annot.items,
+                &self.annot.hidden_pdf,
+                self.password.as_deref(),
+                &self.symbols,
+                &self.annot.seq,
+            ) {
+            Ok(r) => self.toast(format!(
+                "已写回 {} 个标注{} → {}",
+                r.written,
+                if r.skipped > 0 {
+                    format!("（{} 个形状不支持，已跳过）", r.skipped)
+                } else {
+                    String::new()
+                },
+                dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+            )),
+            Err(e) => self.toast(format!("写回失败：{e}")),
+        }
+    }
+
+    /// 开始一次可撤销的改动：压栈 + 标记待保存。
+    /// 给当前选中的文字加高亮 / 删除线（用"选字模式"拖选出来的范围）。
+    pub(crate) fn mark_text_selection(&mut self, kind: annotations::TextMarkKind) {
+        let Some((a, b)) = self.textsel.range() else {
+            self.toast("先用「选字」模式拖选一段文字");
+            return;
+        };
+        let page = self.textsel.page;
+        let chars = self.page_chars(page);
+        let rows = textsel::line_rects(&chars, a, b);
+        if rows.is_empty() {
+            self.toast("这段文字取不到位置，换个范围试试");
+            return;
+        }
+        let rects: Vec<(Pt, Pt)> = rows
+            .iter()
+            .map(|(l, b, r, t)| (Pt::new(*l, *b), Pt::new(*r, *t)))
+            .collect();
+        let mut style = self.annot.default_style.clone();
+        style.stroke = match kind {
+            annotations::TextMarkKind::Highlight => [255, 224, 0],
+            annotations::TextMarkKind::Strikeout => [230, 40, 40],
+        };
+        style.fill = None;
+        style.opacity = 255;
+        self.begin_edit();
+        let id = self
+            .annot
+            .add(page, annotations::Shape::text_mark(kind, rects), style);
+        self.annot.selected = Some(id);
+        self.annot.tool = Tool::Select;
+        self.toast(format!(
+            "已加{}（{} 行）",
+            kind.label(),
+            self.annot
+                .get(id)
+                .map(|a| a.shape.mark_rects().len())
+                .unwrap_or(0)
+        ));
+    }
+
+    /// 把选中的标注（或全部选中项）设成同一个旋转角。
+    pub(crate) fn rotate_selected(&mut self, rad: f32) {
+        let ids = self.annot.selected_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.begin_edit();
+        for id in ids {
+            if let Some(a) = self.annot.get_mut(id) {
+                a.rot = normalize_angle(rad);
+            }
+        }
+    }
+
+    pub(crate) fn begin_edit(&mut self) {
+        self.annot.push_undo();
+        self.mark_annotations_dirty();
+    }
+
+    /// 标注内容变了：标记待自动保存。
+    pub(crate) fn mark_annotations_dirty(&mut self) {
+        if self.save_path.is_some() {
+            self.save_dirty = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 立即保存项目文件（标注 + 比例尺），返回结果。
+    pub(crate) fn save_project_now(&mut self) {
+        if let Some(path) = &self.save_path {
+            let text = self.annot.to_project_json();
+            match std::fs::write(path, text) {
+                Ok(_) => {
+                    self.save_dirty = None;
+                }
+                Err(e) => {
+                    self.status = format!("保存项目失败：{e}");
+                }
+            }
+        } else if let Some(doc) = &self.doc {
+            // 没有记录路径时用当前文档名（open_pdf 时已设置 save_path）
+            eprintln!("保存项目失败：没有项目文件路径");
+            let _ = doc;
+        }
+    }
+
+    /// 自动保存：用结构哈希判断有没有改动（这样拖动顶点、改样式也能捕获）
+    pub(crate) fn autosave_tick(&mut self) {
+        let Some(path) = self.save_path.clone() else { return };
+        let h = self.annot.user_hash();
+        if h == self.saved_hash {
+            self.save_dirty = None;
+            return;
+        }
+        match self.save_dirty {
+            None => {
+                self.save_dirty = Some(std::time::Instant::now());
+                return;
+            }
+            Some(t) if t.elapsed() < std::time::Duration::from_millis(1500) => return,
+            _ => {}
+        }
+        let text = self.annot.to_project_json();
+        match std::fs::write(&path, text) {
+            Ok(_) => {
+                self.saved_hash = h;
+                self.save_dirty = None;
+            }
+            Err(e) => {
+                self.toast(format!("自动保存失败：{e}"));
+                self.save_dirty = None;
+            }
+        }
+    }
+
+    /// 旧的自动保存实现（保留名字避免重复定义时误删）
+    #[allow(dead_code)]
+    pub(crate) fn autosave_tick_legacy(&mut self) {
+        if let (Some(d), Some(p)) = (self.save_dirty.take(), self.save_path.clone()) {
+            if d.elapsed() > std::time::Duration::from_millis(1500) {
+                let text = self.annot.to_project_json();
+                if std::fs::write(&p, text).is_ok() {
+                    self.status = "已自动保存".to_owned();
+                }
+            } else {
+                self.save_dirty = Some(d);
+            }
+        }
+    }
+
+    /// 把当前样式保存为新建标注的默认样式（写入 exe 同目录）。
+    pub(crate) fn save_style_as_default(&mut self) {
+        self.annot.default_style = self.annot.style.clone();
+        match defaults_path() {
+            Some(path) => match std::fs::write(&path, self.annot.style.to_conf()) {
+                Ok(_) => self.toast(format!("已存为默认样式：{}", path.display())),
+                Err(e) => self.toast(format!("已存为默认样式（写文件失败：{e}）")),
+            },
+            None => self.toast("已存为默认样式（仅本次运行有效）"),
+        }
     }
 
 }

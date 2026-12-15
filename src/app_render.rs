@@ -4,10 +4,12 @@
 //! 这些方法只操作 `PdfApp` 的渲染相关字段；行为与搬出前一致（有既有测试兜底）。
 
 use crate::{
-    cache_pixel_budget, gray_in_place, layout, region_cache_enabled, region_log, strips_cover,
-    LoupeTex, PageTex, PdfApp, RegionTex, PAGE_GAP, REUSE_RATIO,
+    cache_pixel_budget, gray_in_place, layout, locate_pdfium, max_render_pixels,
+    region_cache_enabled, region_log, strips_cover, unrot_in_page, LoupeTex, PageTex, PdfApp,
+    RegionTex, FAST_PREVIEW_W, MAX_REGION_PIXELS, MAX_RENDER_W, PAGE_GAP, REUSE_RATIO,
 };
 use eframe::egui;
+use kurisupdf::annotations::{BlendMode, Shape};
 use kurisupdf::pdfguard;
 use kurisupdf::pdfffi::Region;
 use kurisupdf::render;
@@ -854,6 +856,520 @@ impl PdfApp {
                 total -= pixels(&t);
             }
         }
+    }
+
+
+    pub(crate) fn first_render_width(&self, need: i32) -> i32 {
+        // 还没跑过一帧（刚 open，视口尺寸未知）：直接按需要的宽度画，
+        // 猜错宽度会先出一张糊图、再多跑一次渲染
+        if self.last_viewport.width() < 64.0 {
+            return need;
+        }
+        let viewport_px = (self.last_viewport.width().max(320.0)) as i32;
+        if need <= (viewport_px as f32 * 1.15) as i32 {
+            need
+        } else {
+            need.min(viewport_px.max(FAST_PREVIEW_W))
+        }
+    }
+
+    /// 某页**渲染纹理**的像素宽度（未旋转；渲染请求与纹理校验都用它）。
+    pub(crate) fn page_width_px(&self, page: usize) -> i32 {
+        let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
+        let want = w_pts * self.scale;
+        // 三条上限：绝对宽度、总像素（宽 × 高，按页面长宽比推算）、**屏幕的两倍**。
+        // 超过就按上限渲、显示时拉伸；放大到需要更清的时候由区域图接手。
+        //
+        // 为什么还要加"屏幕两倍"这条：一个 1200 宽的窗口去渲 4764 像素宽的整页
+        // （16M 像素），要好几秒，而多出来的分辨率**屏幕上根本显示不出来**——
+        // 用户感觉到的"首次放大很慢"就是它。整页图只要够铺满窗口、放大时不至于糊，
+        // 剩下的清晰度交给区域图。
+        let aspect = if w_pts > 0.0 { h_pts / w_pts } else { 1.0 };
+        let by_pixels = if aspect > 0.0 {
+            (max_render_pixels() / aspect).sqrt()
+        } else {
+            MAX_RENDER_W as f32
+        };
+        let by_screen = (self.last_viewport.width().max(320.0) * 2.0).max(1600.0);
+        want.min(MAX_RENDER_W as f32)
+            .min(by_pixels)
+            .min(by_screen)
+            .max(1.0)
+            .round() as i32
+    }
+
+    /// 旋转后的页面尺寸（PDF 点）。90/270 时宽高互换，布局算法不用改。
+    pub(crate) fn view_dims(&self, page: usize) -> (f32, f32) {
+        let (w, h) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
+        if self.rotation % 180 == 90 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// 旋转后在当前缩放下占的像素尺寸。
+    pub(crate) fn view_size_px(&self, page: usize) -> egui::Vec2 {
+        let (w, h) = self.view_dims(page);
+        egui::vec2(w * self.scale, h * self.scale)
+    }
+
+    /// 某页在屏幕上占的矩形（与绘制页面时用的完全一致）。
+    pub(crate) fn page_screen_rect(&self, page: usize, avail: egui::Rect) -> Option<egui::Rect> {
+        if page >= self.page_dims.len() {
+            return None;
+        }
+        let size = self.view_size_px(page);
+        let (w, h) = (size.x, size.y);
+        let origin = if self.continuous_mode {
+            let tops = self.page_tops();
+            let top = *tops.get(page)?;
+            egui::pos2(
+                avail.center().x - w * 0.5 + self.offset.x,
+                avail.top() - self.scroll_y + top,
+            )
+        } else {
+            if page != self.page_index {
+                return None;
+            }
+            avail.min + self.offset
+        };
+        Some(egui::Rect::from_min_size(origin, egui::vec2(w, h)))
+    }
+
+    /// 某页**渲染纹理**的像素高度（未旋转）。
+    pub(crate) fn page_height_px(&self, page: usize) -> f32 {
+        let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
+        if w_pts <= 0.0 {
+            return h_pts * self.scale;
+        }
+        // **从 page_width_px 推**：两者共用同一套上限，长宽比永远和页面一致
+        self.page_width_px(page) as f32 * h_pts / w_pts
+    }
+
+    /// 连续模式下每页顶部相对文档顶部的 y 偏移（像素）。
+    ///
+    /// 缓存按（文档代次、页尺寸修订、视图旋转、缩放）失效：绘制每帧都要查它，
+    /// 页多时反复分配/装满 Vec 是纯浪费（11.4）。
+    pub(crate) fn page_tops(&self) -> std::rc::Rc<Vec<f32>> {
+        let key = (self.doc_gen, self.dims_rev, self.rotation, self.scale.to_bits());
+        if let Some((k, v)) = &*self.page_tops_cache.borrow() {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        // 布局用"旋转后"的页面尺寸，这样 90° 旋转时页面高度自动变成原宽度
+        let dims: Vec<(f32, f32)> = (0..self.page_dims.len())
+            .map(|p| self.view_dims(p))
+            .collect();
+        let tops = std::rc::Rc::new(layout::page_tops(&dims, self.scale, PAGE_GAP));
+        *self.page_tops_cache.borrow_mut() = Some((key, tops.clone()));
+        tops
+    }
+
+    /// 连续模式文档总高度（像素）。
+    pub(crate) fn doc_height(&self) -> f32 {
+        layout::doc_height(&self.page_dims, self.scale, PAGE_GAP)
+    }
+
+    pub(crate) fn set_scale(&mut self, scale: f32) {
+        let new = scale.clamp(0.05, 32.0);
+        if (new - self.scale).abs() < f32::EPSILON {
+            return;
+        }
+        self.scale = new;
+        self.zoom_at = Some(std::time::Instant::now());
+        // 换了个缩放级别 = 换了一块要渲染的区域：之前"太慢"的判断不该跨级别沿用。
+        // 硬失败（打不开第二份文档 / 页面带 /Rotate）才继续不试。
+        self.retry_region_after_slow();
+        // 旧纹理**不丢**：新图还没出来之前，先把旧的拉伸顶上，
+        // 比"清空 → 一片白 → 等新图"好得多（以前这里会闪白屏）
+        self.requested.clear();
+        self.request_render();
+    }
+
+    pub(crate) fn goto_page(&mut self, index: usize) {
+        // 换页了，指针旁边的候选列表就没意义了
+        self.pick_list = None;
+        self.pick_press = None;
+        let index = index.min(self.page_count.saturating_sub(1));
+        self.ensure_page_dims(index);
+        self.page_index = index;
+        self.offset = egui::Vec2::ZERO;
+        self.retry_region_after_slow();
+        if self.continuous_mode {
+            // 滚动到该页顶部
+            let tops = self.page_tops();
+            self.scroll_y = tops.get(index).copied().unwrap_or(0.0);
+        } else {
+            self.request_render();
+        }
+    }
+
+    pub(crate) fn fit_width(&mut self, avail_width: f32) {
+        let page = self.page_index.min(self.page_dims.len().saturating_sub(1));
+        // 注意用"旋转后"的宽度，否则转 90° 后适应宽度会算错
+        let w_pts = self.view_dims(page).0;
+        if w_pts > 0.0 {
+            self.set_scale(avail_width / w_pts);
+        }
+    }
+
+    /// 整页塞进视口。
+    pub(crate) fn fit_page(&mut self, avail_width: f32, avail_height: f32) {
+        let page = self.page_index.min(self.page_dims.len().saturating_sub(1));
+        let (w_pts, h_pts) = self.view_dims(page);
+        if w_pts <= 0.0 || h_pts <= 0.0 {
+            return;
+        }
+        let s = (avail_width / w_pts).min(avail_height / h_pts);
+        self.set_scale(s.max(0.05));
+    }
+
+    /// 页面高度塞进视口。
+    pub(crate) fn fit_height(&mut self, avail_height: f32) {
+        let page = self.page_index.min(self.page_dims.len().saturating_sub(1));
+        let h_pts = self.view_dims(page).1;
+        if h_pts > 0.0 {
+            self.set_scale(avail_height / h_pts);
+        }
+    }
+
+    /// 顺时针旋转 90°，并把滚动位置夹回范围内。
+    pub(crate) fn rotate_view(&mut self) {
+        // 0 → 90 → 180 → 270 → 0（u8 上不能用 % 360）
+        self.rotation = match self.rotation {
+            0 => 90,
+            90 => 180,
+            180 => 270,
+            _ => 0,
+        };
+        self.request_render();
+        if self.continuous_mode {
+            let h = self.last_viewport.height();
+            self.clamp_scroll(h);
+        }
+        self.toast(format!("视图旋转 {}°", self.rotation));
+    }
+
+    pub(crate) fn zoom_at(&mut self, factor: f32, anchor: Option<egui::Pos2>, panel_min: egui::Pos2) {
+        let old = self.scale;
+        let new = (old * factor).clamp(0.05, 32.0);
+        if (new - old).abs() < f32::EPSILON {
+            return;
+        }
+
+        if self.continuous_mode {
+            // 保持鼠标下方的文档位置不动
+            if let Some(pos) = anchor {
+                let doc_y = self.scroll_y + (pos.y - panel_min.y);
+                self.scroll_y = doc_y * (new / old) - (pos.y - panel_min.y);
+            }
+        } else if let Some(pos) = anchor {
+            let rel = pos - panel_min.to_vec2();
+            let page_pt = (rel - self.offset) / old;
+            self.offset = rel - page_pt * new;
+        }
+
+        self.scale = new;
+        if region_log() {
+            eprintln!("CLR requested (set_scale -> {new:.3})");
+        }
+        // **不清纹理**：旧位图先拉伸顶着，区域图等新的到了再换。
+        // （以前每滚一格都清空，结果"缩放到 900% 之后很久都没有清晰结果"）
+        self.requested.clear();
+        self.request_render();
+    }
+
+    /// 按当前模式发起渲染请求。
+    pub(crate) fn request_render(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        if self.continuous_mode {
+            self.request_continuous();
+        } else {
+            self.request_single();
+        }
+    }
+
+    /// 单页模式：只渲染当前页。
+    /// 收到一条区域渲染结果之后记一笔。
+    ///
+    /// 只要有一条结果回到主线程（哪怕是被下一帧顶掉的那条），就说明这条管道是活的：
+    /// 清掉"卡住"计数，并把等待阈值按实测往返放宽 —— 大图纸一次要一两秒很正常，
+    /// 固定 3 秒会误判。抽成方法是为了能单测。
+    pub(crate) fn region_result_arrived(&mut self, is_current: bool, has_image: bool, round_trip_ms: u128) {
+        self.region_stall = 0;
+        if is_current && has_image && round_trip_ms > 0 {
+            self.region_rtt_ms = round_trip_ms as u32;
+            self.region_wait_s = (3.0f32)
+                .max(4.0 * round_trip_ms as f32 / 1000.0)
+                .min(30.0);
+        }
+        self.region_sent_at = if self.region_requested.is_empty() {
+            None
+        } else {
+            Some(std::time::Instant::now())
+        };
+    }
+
+    /// 等区域图等超时了：重新发一次；连续几次都没有任何结果才算走不通。
+    ///
+    /// 抽成方法是为了能单测（`collect_render` 要 egui 上下文）。
+    pub(crate) fn region_wait_timeout(&mut self) {
+        self.region_stall += 1;
+        self.region_requested.clear();
+        self.region_sent_at = None;
+        if region_log() {
+            eprintln!(
+                "REGION 超过 {:.1}s 没有结果（第 {} 次），重新发一次",
+                self.region_wait_s, self.region_stall
+            );
+        }
+        // 连着几次都一条结果都没有，才认定这条路真的卡死
+        if self.region_stall >= 3 {
+            self.region_unavailable = true;
+            if region_log() {
+                eprintln!("REGION 连续无结果，本次退回整页渲染（换缩放/翻页会重试）");
+            }
+        }
+        self.requested.clear();
+        self.request_render();
+    }
+
+    /// 允许"上次因为慢而放弃"的区域渲染再试一次。
+    ///
+    /// 硬失败（区域渲染明确返回失败）不在此列：那种重试也是白试。
+    pub(crate) fn retry_region_after_slow(&mut self) {
+        if self.region_unavailable && !self.region_hard_fail {
+            self.region_unavailable = false;
+            self.region_stall = 0;
+            self.region_sent_at = None;
+        }
+    }
+
+    /// 区域渲染需要的信息（dll 路径 + PDF 路径 + 密码）。
+    pub(crate) fn region_src(&self) -> Option<render::RegionSrc> {
+        Some(render::RegionSrc {
+            dll: locate_pdfium()?,
+            pdf: self.doc_path.clone()?,
+            password: self.password.clone(),
+        })
+    }
+
+    /// 是否"整页渲染已经被像素上限压过"（= 深度放大，整页图必然是糊的）
+    pub(crate) fn deep_zoom(&self, page: usize) -> bool {
+        // 排障开关：KURISU_NO_REGION=1 时完全不走区域渲染（怀疑它有问题时用）
+        if self.region_unavailable || std::env::var("KURISU_NO_REGION").is_ok() {
+            // 区域渲染用不了（打不开/一直没结果）：当作普通放大，让整页图顶到上限
+            return false;
+        }
+        let Some((w_pts, _)) = self.page_dims.get(page).copied() else {
+            return false;
+        };
+        w_pts * self.scale > self.page_width_px(page) as f32 * 1.02
+    }
+
+    /// 视口里能看到的页面区域（点，左上原点、未旋转页面坐标），外加一圈余量。
+    ///
+    /// 只要整页渲染被像素上限压过（深度放大），就靠这块区域图来保证清晰。
+    pub(crate) fn visible_page_region(&self, page: usize, avail: egui::Rect) -> Option<(Region, i32)> {
+        let (w_pts, h_pts) = self.page_dims.get(page).copied()?;
+        if w_pts <= 0.0 || h_pts <= 0.0 {
+            return None;
+        }
+        let view = self.page_screen_rect(page, avail)?;
+        if !view.is_positive() || !avail.is_positive() {
+            return None;
+        }
+        let mut vis = view.intersect(avail);
+        if !vis.is_positive() {
+            return None;
+        }
+        // 留 45% 余量：小幅平移、拖动标注时都不用重新渲。
+        // 区域渲染现在很便宜（实测一张 A2 图纸 900×640 只要 ~20ms，
+        // 因为页面句柄缓存住了，不再每次 FPDF_LoadPage），多渲一圈完全不亏。
+        let grow = egui::vec2(vis.width() * 0.45, vis.height() * 0.45);
+        vis = vis.expand2(grow).intersect(view);
+
+        // 屏幕矩形 -> 未旋转页面坐标（0..1）-> 点
+        let mut lo = egui::pos2(f32::MAX, f32::MAX);
+        let mut hi = egui::pos2(f32::MIN, f32::MIN);
+        for c in [
+            vis.left_top(),
+            vis.right_top(),
+            vis.right_bottom(),
+            vis.left_bottom(),
+        ] {
+            let local = unrot_in_page(view.size(), self.rotation, (c - view.min).to_pos2());
+            let u = (local.x / view.width()).clamp(0.0, 1.0);
+            let v = (local.y / view.height()).clamp(0.0, 1.0);
+            lo.x = lo.x.min(u);
+            lo.y = lo.y.min(v);
+            hi.x = hi.x.max(u);
+            hi.y = hi.y.max(v);
+        }
+        let region = Region {
+            x: lo.x * w_pts,
+            y: lo.y * h_pts,
+            w: (hi.x - lo.x) * w_pts,
+            h: (hi.y - lo.y) * h_pts,
+        }
+        .clamp_to(w_pts, h_pts)?;
+
+        // 输出宽度 = 这块区域在屏幕上的**物理**像素宽（1 纹理像素对 1 物理像素；
+        // 高 DPI 屏上 ppp 是 1.25/1.5/2，不乘就会软），再按总像素上限收一下。
+        let ppp = self.ppp.max(1.0);
+        let screen_w = region.w * view.width() / w_pts * ppp;
+        let screen_h = region.h * view.height() / h_pts * ppp;
+        let mut out_w = screen_w.round().max(16.0);
+        let budget = (MAX_REGION_PIXELS / (screen_h.max(1.0) / screen_w.max(1.0))).sqrt();
+        out_w = out_w.min(budget).min(8192.0);
+        Some((region, out_w as i32))
+    }
+
+    /// 深度放大时生成一块区域图的请求；不深度放大（或已经够用）就返回 `None`。
+    ///
+    /// **必须和整页请求放进同一个批次**：渲染线程只保留最新一批，
+    /// 分两次发的话后发的那批会把区域请求顶掉。
+    pub(crate) fn region_request_if_needed(
+        &mut self,
+        page: usize,
+        avail: egui::Rect,
+    ) -> Option<render::RenderReq> {
+        let Some((w_pts, _)) = self.page_dims.get(page).copied() else {
+            return None;
+        };
+        let want = w_pts * self.scale;
+        let capped = self.page_width_px(page) as f32;
+        // 整页没被上限压过 -> 整页图本身就是清晰的，不需要区域图
+        if want <= capped * 1.02 {
+            self.region_requested.remove(&page);
+            return None;
+        }
+        let (region, out_w) = self.visible_page_region(page, avail)?;
+        let (w_pts_page, h_pts_page) = self.page_dims.get(page).copied()?;
+        // 这一档缩放需要"每 PDF 点多少纹理像素"
+        let need_per_pt = out_w as f32 / region.w.max(1e-6);
+        // 请求**对齐到网格**再渲：这样小幅平移还能命中同一块缓存。
+        // 对齐只会往外扩，不会露边；再按页边界夹住。
+        let snapped =
+            kurisupdf::regioncache::snap_region(region, need_per_pt, w_pts_page, h_pts_page);
+        let want_w = (snapped.w * need_per_pt).round().clamp(16.0, 8192.0);
+        // 单块像素上限：高而窄的区域别把预算烧光
+        let cap = (MAX_REGION_PIXELS / (snapped.h.max(1.0) / snapped.w.max(1.0))).sqrt();
+        let snapped_w = want_w.min(cap).max(16.0) as i32;
+        let snapped_per_pt = snapped_w as f32 / snapped.w.max(1e-6);
+
+        // ① 屏幕上已经贴着这块（而且够清）→ 什么都不用做。
+        //    这条必须排在缓存查询前面：否则每帧都会"命中缓存"再贴一遍同一张图。
+        if let Some(rt) = self.region_tex.get(&page) {
+            let have_per_pt = rt.width_px as f32 / rt.region.w.max(1e-6);
+            if rt.region.covers(&snapped, 2.0) && have_per_pt >= snapped_per_pt * 0.95 {
+                return None;
+            }
+        }
+
+        // ② 缓存命中：记下来，等有 `ctx` 的地方（collect_render）贴上去即可，
+        //    一次 PDFium 都不用调。这里没有 ctx，不能直接传纹理。
+        if region_cache_enabled()
+            && self
+                .region_cache
+                .find(page, snapped, snapped_per_pt)
+                .is_some()
+        {
+            self.region_cache_hit = Some((page, snapped));
+            self.region_requested.remove(&page);
+            return None;
+        }
+
+        // ③ 都没命中：按对齐后的区域请求
+        let (region, out_w) = (snapped, snapped_w);
+        self.region_requested.insert(page, (region, out_w));
+        if region_log() {
+            eprintln!(
+                "REGION 请求 页{} 区域 {:.0},{:.0} {:.0}×{:.0} → {}px（每点 {:.2}px）",
+                page + 1,
+                region.x,
+                region.y,
+                region.w,
+                region.h,
+                out_w,
+                snapped_per_pt
+            );
+        }
+        self.region_sent_at = Some(std::time::Instant::now());
+        self.region_renderer.request(vec![render::RenderReq {
+            page,
+            width_px: out_w,
+            gen: self.doc_gen,
+            region: Some(region),
+        }]);
+        None
+    }
+
+    /// 按需把插入的图片读成纹理（同一张图只读一次）。
+    pub(crate) fn sync_image_textures(&mut self, ctx: &egui::Context) {
+        let Some(pdf) = self.doc_path.clone() else {
+            return;
+        };
+        let needed: Vec<(String, bool)> = self
+            .annot
+            .items
+            .iter()
+            .filter_map(|a| match &a.shape {
+                Shape::Image { asset, .. } => {
+                    Some((asset.clone(), a.style.blend == BlendMode::Multiply))
+                }
+                _ => None,
+            })
+            .collect();
+        for (asset, mult) in needed {
+            if self.img_tex.contains_key(&(asset.clone(), mult)) {
+                continue;
+            }
+            let Some((w, h, rgba)) = kurisupdf::assets::load_rgba(&pdf, &asset) else {
+                continue; // 文件丢了：画的时候会显示"图片丢失"
+            };
+            let pixels = if mult {
+                kurisupdf::assets::multiply_rgba(w, h, &rgba)
+            } else {
+                rgba
+            };
+            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &pixels);
+            let tex = ctx.load_texture(
+                format!("img-{asset}-{mult}"),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.img_tex.insert((asset, mult), tex);
+        }
+    }
+
+    /// 取一张插入图片的纹理（没有 = 还没读出来，或文件丢了）。
+    pub(crate) fn image_texture(&self, asset: &str, blend: BlendMode) -> Option<&egui::TextureHandle> {
+        self.img_tex
+            .get(&(String::from(asset), blend == BlendMode::Multiply))
+    }
+
+    /// 切底图灰显：已经贴上去的纹理要重做一遍。
+    /// 整页图有磁盘缓存，重做只是重新去色 + 上传，不会再调 PDFium；
+    /// 区域图要重渲一次（0.1~0.3s），所以别做成跟随鼠标变化的开关。
+    pub(crate) fn set_gray_base(&mut self, on: bool) {
+        if self.gray_base == on {
+            return;
+        }
+        self.gray_base = on;
+        self.page_textures.clear();
+        self.streaming_page.clear();
+        self.region_tex.clear();
+        self.requested.clear();
+        self.region_requested.clear();
+        // 缓存里的图是原图，清掉纹理就行；下次贴的时候按新的显示方式重新上传
+        self.region_cache.drop_textures();
+        self.sidebar.set_gray(on);
+        self.toast(if on { "底图灰显：开" } else { "底图灰显：关" });
     }
 
 }
