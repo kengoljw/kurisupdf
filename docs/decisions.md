@@ -1170,4 +1170,7 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
   `cache_pixel_budget` 等根级辅助函数对外可见），逻辑一行未改；`cargo test` 296 个全过。
 - 第二批：把属性悬浮窗 `props_window` / `props_body`（约 750 行）搬到 `src/app_props.rs`，
   只调整导入与可见性；`main.rs` 降到约 9.9k 行。
-- 后续批次继续搬主事件循环 `ui_impl`、结构体定义与测试，每批独立提交。
+- 第三批：`ui_impl`（约 630 行）搬到 `src/app_ui.rs`；
+- 第四批：把 `main.rs` 末尾的交互/渲染回归测试 `mod dash_tests`（约 3300 行）整体搬到
+  `src/dash_tests.rs`，`main.rs` 只留 `#[cfg(test)] mod dash_tests;`；`main.rs` 降到约 6000 行。
+- 后续批次继续搬 `PdfApp` 字段定义/启动与辅助函数，每批独立提交。

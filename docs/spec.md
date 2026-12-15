@@ -60,7 +60,7 @@
 
 ## 5. 当前最需要规范化的三处
 
-1. **`main.rs`（~9.9k 行；渲染管线已搬到 `app_render.rs`、属性面板已搬到 `app_props.rs`，继续拆）**：建议拆成
+1. **`main.rs`（~6k 行；渲染管线/属性面板/主事件循环/测试已分别搬到 `app_render.rs`、`app_props.rs`、`app_ui.rs`、`dash_tests.rs`，继续拆）**：建议拆成
    `app/state.rs`（`PdfApp` 字段 + `DocState`）、`app/view.rs`（画布/侧栏/工具栏绘制）、
    `app/input.rs`（事件分发 + `KEYMAP`）、`app/features/*`（各特性接线）。
    分阶段做：先搬状态结构体（纯移动），再搬绘制，最后拆事件。每步 `cargo test` 兜底。
