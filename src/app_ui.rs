@@ -1,14 +1,16 @@
 //! 主界面事件循环 `ui_impl`（从 `main.rs` 搬出的 11.7 第三批）。
 
 use crate::{
-    demo, demo_stamp_png, diag, icons, theme, winbar, Cmd, MenuKind, PickList,
-    ANNOT_DEMO_SEEDED, CALIB_DEMO_SEEDED, CAPTURE_DEMO_SEEDED, IMAGE_DEMO_SEEDED,
-    PAN_DEMO_FRAMES, PICK_DEMO_SEEDED, POLY_DEMO_SEEDED, REPLACE_DEMO_SEEDED,
-    SCALE_DEMO_SEEDED, SEARCH_DEMO, SYMBOL_DEMO_SEEDED, ZOOM_DEMO_SEEDED, PdfApp,
+    app_icon_bytes, clipboard, demo, demo_stamp_png, diag, empty_click_opens, icons, mode_cursor,
+    over_floating, textsel, theme, titlebar, winbar, Cmd, MenuKind, PickList, ANNOT_DEMO_SEEDED,
+    APP_ICON_SIZES, CALIB_DEMO_SEEDED, CAPTURE_DEMO_SEEDED, IMAGE_DEMO_SEEDED, PAN_DEMO_FRAMES,
+    PICK_DEMO_SEEDED, POLY_DEMO_SEEDED, REPLACE_DEMO_SEEDED, SCALE_DEMO_SEEDED, SEARCH_DEMO,
+    SNAP_SAVED, SYMBOL_DEMO_SEEDED, ZOOM_DEMO_SEEDED, PdfApp,
 };
 use eframe::egui;
 use kurisupdf::annotations::{Pt, Shape, Style, SubSel, Tool};
 use kurisupdf::pdfguard;
+use pdfium_render::prelude::Pdfium;
 use std::path::PathBuf;
 
 impl PdfApp {
@@ -630,4 +632,420 @@ impl PdfApp {
             }
         }
     }
+
+    pub(crate) fn page_chars(&mut self, page: usize) -> std::sync::Arc<Vec<textsel::CharBox>> {
+        if let Some(c) = self.chars_cache.get(&page) {
+            return c.clone();
+        }
+        let chars = match &self.doc {
+            Some(doc) => textsel::load_chars(doc, page),
+            None => Vec::new(),
+        };
+        let arc = std::sync::Arc::new(chars);
+        self.chars_cache.insert(page, arc.clone());
+        arc
+    }
+
+    /// 文字选中工具的鼠标处理。
+    pub(crate) fn handle_text_select(
+        &mut self,
+        avail: egui::Rect,
+        mouse: Option<egui::Pos2>,
+        pressed: bool,
+        down: bool,
+        released: bool,
+    ) -> bool {
+        let Some(pos) = mouse else {
+            return false;
+        };
+        if !avail.contains(pos) {
+            return false;
+        }
+        let Some(page) = self.page_at_screen(pos, avail) else {
+            return false;
+        };
+        let Some(pt) = self.screen_to_pdf(page, pos, avail) else {
+            return false;
+        };
+        // 4 屏幕像素对应的 PDF 点
+        let pad = 4.0 / self.scale.max(0.05);
+
+        if pressed {
+            let chars = self.page_chars(page);
+            if let Some(i) = textsel::TextSel::index_at(&chars, pt.x, pt.y, pad) {
+                self.textsel.page = page;
+                self.textsel.anchor = Some(i);
+                self.textsel.focus = Some(i);
+            } else {
+                self.textsel.clear();
+            }
+            return true;
+        }
+        if down && self.textsel.anchor.is_some() && self.textsel.page == page {
+            let chars = self.page_chars(page);
+            if let Some(i) = textsel::TextSel::index_at(&chars, pt.x, pt.y, pad) {
+                self.textsel.focus = Some(i);
+            }
+            return true;
+        }
+        if released && self.textsel.is_active() {
+            // 选完立刻进剪贴板——这个工具的主要用途就是复制
+            self.copy_text_selection();
+            return true;
+        }
+        false
+    }
+
+    /// 显示一条短暂的状态提示（底部浮出，约 1.8 秒后淡出）。
+    pub(crate) fn toast(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_time = Some(std::time::Instant::now());
+    }
+
+    /// 把当前文字选中复制到系统剪贴板，返回是否复制了内容。
+    pub(crate) fn copy_text_selection(&mut self) -> bool {
+        let page = self.textsel.page;
+        let text = self
+            .chars_cache
+            .get(&page)
+            .map(|c| self.textsel.text(c))
+            .unwrap_or_default();
+        if text.is_empty() {
+            return false;
+        }
+        let n = text.chars().count();
+        // egui 的 copy_text 依赖 eframe 的 clipboard feature（会带入 Linux 依赖），
+        // 这里直接用 Win32 剪贴板
+        if clipboard::set_text(&text) {
+            self.toast(format!("已复制 {n} 个字"));
+            true
+        } else {
+            self.toast("复制失败：剪贴板被占用");
+            false
+        }
+    }
+
+    /// 底部状态提示（复制成功等），约 1.8 秒后淡出。
+    pub(crate) fn draw_toast(&self, painter: &egui::Painter, avail: egui::Rect, ctx: &egui::Context) {
+        let Some(t0) = self.status_time else { return };
+        let age = t0.elapsed().as_secs_f32();
+        if age > 1.8 || self.status.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let alpha = if age > 1.4 {
+            (((1.8 - age) / 0.4).clamp(0.0, 1.0) * 215.0) as u8
+        } else {
+            215
+        };
+        let galley = painter.layout_no_wrap(
+            self.status.clone(),
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_rgb(245, 245, 245),
+        );
+        let pad = egui::vec2(12.0, 7.0);
+        let size = galley.size() + pad * 2.0;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(avail.center().x - size.x * 0.5, avail.bottom() - size.y - 20.0),
+            size,
+        );
+        painter.rect_filled(rect, 8.0, egui::Color32::from_black_alpha(alpha));
+        painter.galley(rect.min + pad, galley, egui::Color32::WHITE);
+    }
+
+    /// 画文字选中高亮。
+    pub(crate) fn draw_text_selection(&self, painter: &egui::Painter, avail: egui::Rect) {
+        if !self.textsel.is_active() {
+            return;
+        }
+        let page = self.textsel.page;
+        let Some(chars) = self.chars_cache.get(&page) else {
+            return;
+        };
+        textsel::paint_selection(painter, chars, &self.textsel, |x, y| {
+            self.pdf_to_screen(page, Pt::new(x, y), avail)
+        });
+    }
+
+    /// 按当前工具设置鼠标光标（放在帧末统一设置，避免被后续控件覆盖）。
+    pub(crate) fn apply_cursor(&self, ctx: &egui::Context) {
+        let Some(pos) = self.pointer_pos else { return };
+        if !self.last_viewport.contains(pos) {
+            return;
+        }
+        if over_floating(&[self.props_rect, self.editor_rect, self.menu_rect], Some(pos)) {
+            return;
+        }
+        // 指针在拾色器/下拉弹层等上层 egui 区域上时，交给它们自己决定光标
+        if ctx
+            .layer_id_at(pos)
+            .map(|l| l != egui::LayerId::background())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        // 手型：用内嵌位图（张开手掌 / 拖动时握拳）
+        if self.annot.tool == Tool::Hand {
+            let img = self
+                .cursors
+                .pick(ctx.pixels_per_point(), self.pointer_down);
+            ctx.set_cursor_image(Some(img));
+            ctx.set_cursor_icon(egui::CursorIcon::Default);
+            return;
+        }
+        // 其它模式：清掉自定义光标，回到系统光标
+        ctx.set_cursor_image(None);
+        ctx.set_cursor_icon(mode_cursor(self.annot.tool, self.pointer_down));
+    }
+
+    /// 调试用：把当前窗口画面存成 PNG（KURISU_SNAPSHOT=<path>）。
+    pub(crate) fn snap_after_frame(&mut self, _frame: &mut eframe::Frame, ctx: &egui::Context) {
+        static SNAP_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let Some(path) = SNAP_PATH
+            .get_or_init(|| std::env::var("KURISU_SNAPSHOT").ok())
+            .clone()
+        else {
+            return;
+        };
+        // 图已经落盘：这一帧就退出（以前要再等 20 帧，白占着窗口）
+        if SNAP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("SNAPSHOT: 完成，退出");
+            std::process::exit(0);
+        }
+        self.snap_frames += 1;
+        if self.snap_frames == 15 && std::env::var("KURISU_CHECK_TITLEBAR").is_ok() {
+            if let Some((l, t, r, b)) = winbar::window_rect() {
+                println!(
+                    "TITLEBAR 窗口矩形=({l},{t},{r},{b}) 想要={:?} 左上取样={:?} 标题栏取样={:?} 右边缘={:?}",
+                    theme::panel_rgb(self.theme_dark),
+                    winbar::sample_pixel(l + 3, t + 3),
+                    winbar::sample_pixel(l + 60, t + 15),
+                    winbar::sample_pixel(r - 3, t + 200),
+                );
+            }
+        }
+        let at: u32 = std::env::var("KURISU_SNAPSHOT_FRAME")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(20);
+        if self.snap_frames < at {
+            ctx.request_repaint();
+        } else if self.snap_frames == at {
+            {
+                eprintln!("SNAPSHOT: 请求截图 frame={at}");
+                let p2 = path.clone();
+                ctx.request_screenshot(move |image| {
+                    let [w, h] = image.resolution();
+                    let mut rgba = Vec::with_capacity(w * h * 4);
+                    for px in image.pixels() {
+                        rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+                    }
+                    match image::save_buffer(
+                        &p2,
+                        &rgba,
+                        w as u32,
+                        h as u32,
+                        image::ColorType::Rgba8,
+                    ) {
+                        Ok(_) => eprintln!("SNAPSHOT: 已保存 {p2} ({w}x{h})"),
+                        Err(e) => eprintln!("SNAPSHOT: 保存失败 {e}"),
+                    }
+                    SNAP_SAVED.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                ctx.request_repaint();
+            }
+        } else if self.snap_frames <= at + 20 {
+            ctx.request_repaint();
+            if self.snap_frames == at + 20 {
+                eprintln!("SNAPSHOT: 等待超时，关闭");
+            }
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// 运行时绑定 pdfium.dll（首次运行引导用）。
+    pub(crate) fn try_bind_pdfium(&mut self, path: &std::path::Path) {
+        match Pdfium::bind_to_library(path) {
+            Ok(b) => {
+                self.pdfium = Some(Box::leak(Box::new(Pdfium::new(b))) as &'static Pdfium);
+                self.status = format!("已加载 PDFium：{}", path.display());
+                self.toast("PDFium 已就绪，可以打开 PDF 了");
+            }
+            Err(e) => {
+                self.status = format!("加载失败：{e}");
+                self.toast(format!("加载 PDFium 失败：{e}"));
+            }
+        }
+    }
+
+    /// 找不到 pdfium.dll 时的引导窗。
+    pub(crate) fn empty_state(
+        &mut self,
+        painter: &egui::Painter,
+        avail: egui::Rect,
+        response: &egui::Response,
+        ctx: &egui::Context,
+    ) {
+        // 鼠标进来就变成"可点"的手型
+        if response.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let c = avail.center();
+        let text = if self.theme_dark {
+            egui::Color32::from_gray(215)
+        } else {
+            egui::Color32::from_gray(70)
+        };
+        let dim = if self.theme_dark {
+            egui::Color32::from_gray(140)
+        } else {
+            egui::Color32::from_gray(120)
+        };
+
+        // 应用图标（A 徽记）
+        // 64 是预渲染档位里真正有的一张：按 1:1 画出来，不做任何缩放
+        let badge = 64.0;
+        let badge_rect = egui::Rect::from_center_size(
+            egui::pos2(c.x, c.y - 58.0),
+            egui::vec2(badge, badge),
+        );
+        if let Some(tex) = self.app_icon_tex(ctx, badge) {
+            painter.image(
+                tex.id(),
+                badge_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+
+        painter.text(
+            egui::pos2(c.x, c.y + 8.0),
+            egui::Align2::CENTER_CENTER,
+            "点击任意位置打开 PDF",
+            egui::FontId::proportional(20.0),
+            text,
+        );
+        painter.text(
+            egui::pos2(c.x, c.y + 34.0),
+            egui::Align2::CENTER_CENTER,
+            "也可以 Ctrl+O，或者把 PDF 拖进窗口",
+            egui::FontId::proportional(13.0),
+            dim,
+        );
+        // 状态行（PDFium 没就绪时显示原因）
+        if !self.status.starts_with("就绪") {
+            painter.text(
+                egui::pos2(c.x, c.y + 58.0),
+                egui::Align2::CENTER_CENTER,
+                &self.status,
+                egui::FontId::proportional(12.0),
+                dim,
+            );
+        }
+
+        // 整块画布都能点（用 allocate_rect 的那个 response，避免和画布抢事件）
+        if empty_click_opens(self.doc.is_some(), response.clicked()) {
+            self.open_requested = true;
+            // 空闲时不会自己重绘下一帧，这里必须主动叫一帧，
+            // 否则点了之后对话框要等到下一次鼠标移动才弹出来
+            ctx.request_repaint();
+        }
+    }
+
+    /// 取一张够用的图标纹理（`px` 是逻辑尺寸，内部换算成屏幕像素）。
+    /// 每个尺寸都是单独超采样渲染的，所以 16px 也是清晰的。
+    ///
+    /// 挑「不小于需要的那一档」而不是「最接近的」：宁可把 64 缩到 56，
+    /// 也不要把 48 放大到 56 —— 放大一定糊，那正是空状态徽记看着粗糙的原因。
+    pub(crate) fn app_icon_tex(&mut self, ctx: &egui::Context, px: f32) -> Option<egui::TextureHandle> {
+        let want = (px * ctx.pixels_per_point()).round().max(8.0) as u32;
+        let bucket = APP_ICON_SIZES
+            .iter()
+            .copied()
+            .find(|s| *s >= want)
+            .unwrap_or(*APP_ICON_SIZES.last()?);
+        if let Some(t) = self.app_icon_tex.get(&bucket) {
+            return Some(t.clone());
+        }
+        let bytes = app_icon_bytes(bucket);
+        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (w, h_px) = img.dimensions();
+        let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h_px as usize], img.as_raw());
+        let tex = ctx.load_texture(
+            format!("app-icon-{bucket}"),
+            ci,
+            egui::TextureOptions::LINEAR,
+        );
+        self.app_icon_tex.insert(bucket, tex.clone());
+        Some(tex)
+    }
+
+    pub(crate) fn handle_search_keys(&mut self, ctx: &egui::Context) {
+        if !self.search.has_results() {
+            return;
+        }
+        let (enter, shift) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
+        if enter {
+            let target = if let Some(hit) = self.search.next_hit(!shift) {
+                Some((hit.page, hit.rect))
+            } else {
+                None
+            };
+            if let Some((page, rect)) = target {
+                self.page_index = page;
+                if self.continuous_mode {
+                    // 滚动到命中的位置
+                    let tops = self.page_tops();
+                    let page_top = tops.get(page).copied().unwrap_or(0.0);
+                    let hit_y = (self.page_dims[page].1 - rect.max.y) * self.scale;
+                    self.scroll_y = (page_top + hit_y - self.last_viewport.height() * 0.4).max(0.0);
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
 }
+
+impl Drop for PdfApp {
+    fn drop(&mut self) {
+        // 退出时清掉临时镜像（工作副本的显示副本，不是用户文件）
+        if let Some(w) = self.working.take() {
+            let _ = std::fs::remove_file(&w.temp);
+        }
+        for t in self.tabs.drain(..) {
+            if let Some(st) = t.state {
+                if let Some(w) = st.working {
+                    let _ = std::fs::remove_file(&w.temp);
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for PdfApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        diag::stage("退出：销毁 GL 资源/窗口");
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // 窗口标题以这里为准（winit 某些路径会用 app_name 覆盖 viewport 标题）
+        if !self.title_sent {
+            self.title_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title("KURISUpdf".to_owned()));
+        }
+        if !self.frame_ready {
+            self.frame_ready = true;
+            titlebar::enable_custom_frame();
+        }
+
+        self.ui_impl(ui);
+        if !self.close_allowed && self.close_save_rx.is_none() {
+            diag::stage("界面主循环");
+        }
+        self.snap_after_frame(_frame, &ctx);
+    }
+}
+
