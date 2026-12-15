@@ -1095,3 +1095,18 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
 - 写回：`/Subtype /Stamp` + Form XObject 外观流（双线框 + 居中文字），`/Contents` 存章字；
   图片章仍走已有 `Shape::Image` 的 `/Stamp` + Image XObject 路径。
 - 和其余标注共用命中/拖动/缩放/旋转/撤销/侧车，不触碰 PDFium 锁。
+
+
+---
+
+## 53. 单实例交接与可选文件关联（12.7）
+
+- 单实例用命名互斥体 `Local\KURISUpdf_SingleInstance`：`CreateMutexW` 后看
+  `GetLastError()==ERROR_ALREADY_EXISTS` 判断是否已有实例；句柄随进程保留。
+- 第二个实例把文件绝对路径原子写入 `%TEMP%\kurisupdf-inbox\<时间戳>-<pid>.open`
+  （先写 `.tmp` 再改名），随即退出；已开窗口由后台线程每 500ms 查目录，
+  仅在有文件时 `request_repaint()`，不常驻刷新。第一个实例启动时清空交接目录。
+- 文件关联只在设置菜单主动点击时执行：用 `reg.exe` 写
+  `HKCU\Software\Classes\KURISUpdf.pdf` 的默认值/图标/打开命令，并把 `.pdf` 默认值指过去；
+  操作前备份原 `.pdf` 默认值到临时文件，取消关联时恢复或删除。命令构造拆成纯函数可单测。
+- 自动化模式（截图/压测）不参与单实例；`KURISU_NO_SINGLE=1` 可关闭。

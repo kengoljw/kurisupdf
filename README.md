@@ -16,7 +16,7 @@
 
 kurisupdf 是一个增强型的 PDF 阅读器。它能快捷地在 PDF 上按任意比例尺标注出长度或面积；把你关心的内容圈出来、写上字，写完还能整份交回 PDF，对方拿 Acrobat、Foxit 或者手机预览都看得见。
 
-工程图纸是它最常处理的场景：A0 总图、施工图、装配图丢进窗口，滚轮推到底放大到 1200%，尺寸线上的字还是清楚的。程序只有一个 exe 和几包依赖：不写注册表、不进 `%APPDATA%`、不装 VC++ 运行库，解压到 U 盘里换台机器照样开。
+工程图纸是它最常处理的场景：A0 总图、施工图、装配图丢进窗口，滚轮推到底放大到 1200%，尺寸线上的字还是清楚的。程序只有一个 exe 和几包依赖：默认不写注册表、不进 `%APPDATA%`、不装 VC++ 运行库，解压到 U 盘里换台机器照样开（主动点设置里的「关联 .pdf」才会写当前用户的文件关联）。
 
 <p align="center">
   <a href="docs/img/plan.png"><img src="docs/img/plan.png" width="900" alt="在主界面里给一张平面图做审图批注"></a>
@@ -79,7 +79,7 @@ kurisupdf 不联网。打开、渲染、测量、批注、写回都在你的机�
 
 - [构建](docs/build.md) · [架构](docs/architecture.md) · [交互与快捷键](docs/interaction.md) · [测量与吸附](docs/measure.md) · [标注模型](docs/annotation-model.md)
 - 为什么这么做、踩过哪些坑：[关键决策记录](docs/decisions.md)（33 条）和[缺陷审视](docs/review.md)
-- 测试怎么跑：[测试说明](docs/testing.md)。284 个测试，含离屏渲染整界面做像素回归
+- 测试怎么跑：[测试说明](docs/testing.md)。287 个测试，含离屏渲染整界面做像素回归
 - 上面的示意图怎么重出：`python assets/make_demo_plan.py` 画底图，程序加 `KURISU_DEMO=legend|plan|symbols` 铺标注
 - 发现问题请[提 issue](https://github.com/kengoljw/kurisupdf/issues/new)
 

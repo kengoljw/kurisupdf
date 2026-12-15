@@ -6,6 +6,7 @@ pub mod geometry;
 pub mod graypdf;
 pub mod icons;
 pub mod icons_data;
+pub mod instance;
 pub mod layout;
 pub mod mem;
 pub mod pagecache;

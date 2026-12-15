@@ -236,6 +236,23 @@ fn app_icon() -> Option<egui::IconData> {
     })
 }
 
+/// 后台监听交接目录：只在有文件时唤醒 UI，空闲时 500ms 一次目录检查（不刷界面）。
+fn start_inbox_watcher(ctx: egui::Context) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("inbox-watch".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if kurisupdf::instance::inbox_has_files() {
+                ctx.request_repaint();
+            }
+        })
+        .ok();
+}
+
 fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--selftest") {
         // release 是 GUI 子系统，可能没有控制台可写；先挂到父控制台（有的话）
@@ -270,6 +287,25 @@ fn main() -> eframe::Result {
         console::attach_parent();
         print!("{}", console::diagnostic_report(1.0));
         std::process::exit(0);
+    }
+    // 单实例（12.7）：第二次启动（双击另一个 PDF）把文件交给已开窗口后直接退出。
+    // 自动化模式（截图/压测）各跑各的，不参与；KURISU_NO_SINGLE=1 可关掉。
+    let automated_run = std::env::var("KURISU_SNAPSHOT").is_ok()
+        || std::env::var("KURISU_BENCH").is_ok();
+    if !automated_run && std::env::var("KURISU_NO_SINGLE").is_err() {
+        if !kurisupdf::instance::acquire_single_instance() {
+            let files: Vec<String> = args
+                .iter()
+                .skip(1)
+                .filter(|a| !a.starts_with("--"))
+                .cloned()
+                .collect();
+            for f in &files {
+                let _ = kurisupdf::instance::handoff(std::path::Path::new(f));
+            }
+            std::process::exit(0);
+        }
+        kurisupdf::instance::clear_inbox();
     }
     console::install_panic_log();
     console::install_crash_log();
@@ -341,6 +377,8 @@ fn main() -> eframe::Result {
             if files.is_empty() && std::env::var("KURISU_NO_RESTORE").is_err() {
                 app.restore_session(&cc.egui_ctx);
             }
+            // 监听交接目录：第二个实例丢进来的 PDF 自动开新标签
+            start_inbox_watcher(cc.egui_ctx.clone());
             Ok(Box::new(app))
         }),
     )
@@ -1428,6 +1466,9 @@ pub(crate) enum Cmd {
     MarkText(annotations::TextMarkKind),
     /// 打开「快捷键与全部功能」面板
     Shortcuts,
+    /// 可选的文件关联（写 HKCU）
+    AssociatePdf,
+    UnassociatePdf,
     CloseTab,
     NextTab,
     PrevTab,
@@ -1822,6 +1863,8 @@ struct PdfApp {
     >,
     /// 后台导出 PNG 的结果（导出大图纸时不能把 UI 卡住）
     export_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// 上次检查单实例交接目录的时刻
+    inbox_poll_at: Option<std::time::Instant>,
     /// 加密 PDF 的密码输入框
     pwd_dialog: Option<PwdDialog>,
     /// 提取 / 拆分页面对话框
@@ -2096,6 +2139,7 @@ impl PdfApp {
             pending_replace_base: None,
             close_save_rx: None,
             export_rx: None,
+            inbox_poll_at: None,
             bench: std::env::var("KURISU_BENCH")
                 .map(|v| v == "1")
                 .unwrap_or(false)
@@ -2105,6 +2149,22 @@ impl PdfApp {
                     sum_ms: 0.0,
                     max_ms: 0.0,
                 }),
+        }
+    }
+
+    /// 取走第二个实例交来的文件并打开（最多 250ms 查一次目录）。
+    fn poll_inbox(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        if let Some(t) = self.inbox_poll_at {
+            if now.duration_since(t).as_millis() < 250 {
+                return;
+            }
+        }
+        self.inbox_poll_at = Some(now);
+        for path in kurisupdf::instance::take_inbox() {
+            if path.exists() {
+                self.open_in_tab(&path, ctx);
+            }
         }
     }
 
@@ -7367,6 +7427,7 @@ impl PdfApp {
         if std::mem::take(&mut self.open_requested) {
             self.run_cmd(Cmd::Open, &ctx);
         }
+        self.poll_inbox(&ctx);
         self.title_bar(ui, &ctx);
         self.toolbar(ui, &ctx);
         self.tab_strip(ui, &ctx);
@@ -8314,6 +8375,7 @@ mod dash_tests {
             pending_replace_base: None,
             close_save_rx: None,
             export_rx: None,
+            inbox_poll_at: None,
             status: String::new(),
         }
     }

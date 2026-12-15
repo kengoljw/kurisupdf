@@ -787,6 +787,9 @@ impl PdfApp {
                     true,
                 );
                 item(ui, "help", "帮助  F1", Cmd::Help, true);
+                ui.separator();
+                item(ui, "open", "关联 .pdf 文件（当前用户）", Cmd::AssociatePdf, true);
+                item(ui, "close", "取消 .pdf 关联", Cmd::UnassociatePdf, true);
             }
             MenuKind::Pages => {
                 item(
@@ -910,6 +913,23 @@ impl PdfApp {
             Cmd::Help => {
                 self.show_help = !self.show_help;
             }
+            Cmd::AssociatePdf => {
+                match std::env::current_exe().and_then(|e| {
+                    kurisupdf::instance::associate_pdf(&e)
+                        .map(|_| e)
+                        .map_err(std::io::Error::other)
+                }) {
+                    Ok(exe) => self.toast(format!(
+                        "已关联 .pdf 到 {}（当前用户）",
+                        exe.display()
+                    )),
+                    Err(e) => self.toast(format!("关联失败：{e}")),
+                }
+            }
+            Cmd::UnassociatePdf => match kurisupdf::instance::unassociate_pdf() {
+                Ok(()) => self.toast("已取消 .pdf 关联（尽量恢复原关联）"),
+                Err(e) => self.toast(format!("取消关联失败：{e}")),
+            },
             Cmd::SaveAs => self.save_as_with_annots(),
             Cmd::SaveAsEncrypted => {
                 if let Some(path) = self.doc_path.clone() {
