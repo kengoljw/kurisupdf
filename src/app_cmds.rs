@@ -685,6 +685,12 @@ impl PdfApp {
                     Cmd::Export,
                     has_doc,
                 );
+                ui.separator();
+                item(ui, "pages", "合并多个 PDF…", Cmd::MergePdfs, true);
+                item(ui, "photo", "批量导出图片…（多个 PDF 每页 PNG）", Cmd::BatchExportImages, true);
+                item(ui, "export", "批量写回标注…（按各自侧车）", Cmd::BatchWriteBack, true);
+                item(ui, "lock", "批量加密 PDF…", Cmd::BatchEncrypt, true);
+                ui.separator();
                 let has_user = self.annot.items.iter().any(|a| a.visible && !a.from_pdf);
                 item(
                     ui,
@@ -894,6 +900,7 @@ impl PdfApp {
                         text: String::new(),
                         message: "给另存出来的 PDF 设一个打开密码".to_string(),
                         mode: PwdMode::NewPassword,
+                        batch: None,
                     });
                 } else {
                     self.toast("先打开一个 PDF");
@@ -916,6 +923,39 @@ impl PdfApp {
                 });
             }
             Cmd::ExportImages => self.export_images(),
+            Cmd::MergePdfs => self.merge_pdfs_dialog(),
+            Cmd::BatchExportImages => self.batch_export_images_dialog(),
+            Cmd::BatchWriteBack => self.batch_writeback_dialog(),
+            Cmd::BatchEncrypt => {
+                let Some(files) = rfd::FileDialog::new()
+                    .set_title("选择要批量加密的 PDF")
+                    .add_filter("PDF 文档", &["pdf"])
+                    .pick_files()
+                else {
+                    return;
+                };
+                if files.is_empty() {
+                    return;
+                }
+                let Some(dir) = rfd::FileDialog::new()
+                    .set_title("加密结果存到哪个目录")
+                    .pick_folder()
+                else {
+                    return;
+                };
+                let msg = format!(
+                    "给选中的 {} 个 PDF 批量设打开密码（输出到 {}）",
+                    files.len(),
+                    dir.display()
+                );
+                self.pwd_dialog = Some(PwdDialog {
+                    path: files[0].clone(),
+                    text: String::new(),
+                    message: msg,
+                    mode: PwdMode::NewPassword,
+                    batch: Some((files, dir)),
+                });
+            }
             Cmd::GrayBase => self.gray_base_to_file(ctx),
             Cmd::ReplaceBase => self.replace_base_dialog(ctx),
             Cmd::InsertImage => self.insert_image(ctx),

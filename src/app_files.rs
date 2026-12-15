@@ -829,4 +829,299 @@ impl PdfApp {
         });
     }
 
+    // ===== 批量处理（12.5）：全部丢后台线程，逐页/逐文件拿锁，不卡 UI =====
+
+    /// 合并多个 PDF：选文件 → 另存 → 后台合并。
+    pub(crate) fn merge_pdfs_dialog(&mut self) {
+        let Some(files) = rfd::FileDialog::new()
+            .set_title("选择要合并的 PDF（按选择顺序追加）")
+            .add_filter("PDF 文档", &["pdf"])
+            .pick_files()
+        else {
+            return;
+        };
+        if files.len() < 2 {
+            self.toast("至少选两个 PDF 才能合并");
+            return;
+        }
+        let Some(dst) = rfd::FileDialog::new()
+            .set_title("合并结果另存为")
+            .set_file_name("merged.pdf")
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        if files.iter().any(|f| f == &dst) {
+            self.toast("输出文件不能覆盖输入文件，换一个名字");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_rx = Some(rx);
+        let n = files.len();
+        self.toast(format!("正在合并 {n} 个 PDF…"));
+        std::thread::Builder::new()
+            .name("merge-pdf".into())
+            .spawn(move || {
+                let res: Result<String, String> = (|| {
+                    let mut doc = kurisupdf::pdfedit::merge_files(&files)?;
+                    kurisupdf::pdfedit::save(&mut doc, &dst)?;
+                    Ok(format!("已合并 {n} 个文件 → {}", dst.display()))
+                })();
+                let _ = tx.send(res);
+            })
+            .ok();
+    }
+
+    /// 批量导出图片：多个 PDF 的每一页都渲成 2 倍分辨率 PNG。
+    pub(crate) fn batch_export_images_dialog(&mut self) {
+        let Some(files) = rfd::FileDialog::new()
+            .set_title("选择要批量导出图片的 PDF")
+            .add_filter("PDF 文档", &["pdf"])
+            .pick_files()
+        else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("选择导出目录")
+            .pick_folder()
+        else {
+            return;
+        };
+        let Some(pdfium) = self.pdfium else {
+            self.toast("PDFium 未加载");
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_rx = Some(rx);
+        let total_files = files.len();
+        self.toast(format!("正在批量导出 {total_files} 个文件的图片…"));
+        std::thread::Builder::new()
+            .name("batch-png".into())
+            .spawn(move || {
+                let res: Result<String, String> = (|| {
+                    let mut ok = 0usize;
+                    let mut ok_files = 0usize;
+                    let mut failed: Vec<String> = Vec::new();
+                    for (fi, path) in files.iter().enumerate() {
+                        let stem = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| format!("file{}", fi + 1));
+                        let doc = match {
+                            let _guard = pdfguard::lock();
+                            pdfium.load_pdf_from_file(path, None)
+                        } {
+                            Ok(d) => d,
+                            Err(_) => {
+                                failed.push(format!("{}（打不开）", stem));
+                                continue;
+                            }
+                        };
+                        let n = {
+                            let _guard = pdfguard::lock();
+                            doc.pages().len() as usize
+                        };
+                        let mut file_ok = 0usize;
+                        for i in 0..n {
+                            // 每页单独拿锁：导出期间用户仍然能缩放/翻页
+                            let img = {
+                                let _guard = pdfguard::lock();
+                                match doc.pages().get(i as i32) {
+                                    Ok(page) => {
+                                        let width = (page.width().value * 2.0).round().max(16.0) as i32;
+                                        let cfg = PdfRenderConfig::new().set_target_width(width);
+                                        page.render_with_config(&cfg)
+                                            .ok()
+                                            .and_then(|b| b.as_image().ok())
+                                    }
+                                    Err(_) => None,
+                                }
+                            };
+                            let Some(img) = img else { continue };
+                            let out = dir.join(format!("{}-{}-{:03}.png", fi + 1, stem, i + 1));
+                            if img.save(&out).is_ok() {
+                                ok += 1;
+                                file_ok += 1;
+                            }
+                        }
+                        {
+                            let _guard = pdfguard::lock();
+                            drop(doc);
+                        }
+                        if file_ok > 0 {
+                            ok_files += 1;
+                        } else {
+                            failed.push(format!("{stem}（没有出图）"));
+                        }
+                    }
+                    if ok == 0 {
+                        Err("批量导出失败：没有生成任何图片".to_owned())
+                    } else {
+                        let extra = if failed.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；跳过 {}", failed.join("、"))
+                        };
+                        Ok(format!(
+                            "已导出 {ok} 张 PNG（{ok_files}/{total_files} 个文件）→ {}{extra}",
+                            dir.display()
+                        ))
+                    }
+                })();
+                let _ = tx.send(res);
+            })
+            .ok();
+    }
+
+    /// 批量写回标注：每个 PDF 读它自己的侧车，另存 `<名字>-annotated.pdf`。
+    pub(crate) fn batch_writeback_dialog(&mut self) {
+        let Some(files) = rfd::FileDialog::new()
+            .set_title("选择要批量写回标注的 PDF")
+            .add_filter("PDF 文档", &["pdf"])
+            .pick_files()
+        else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("写好的 PDF 存到哪个目录")
+            .pick_folder()
+        else {
+            return;
+        };
+        let symbols = self.symbols.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_rx = Some(rx);
+        let total = files.len();
+        self.toast(format!("正在批量写回 {total} 个文件的标注…"));
+        std::thread::Builder::new()
+            .name("batch-writeback".into())
+            .spawn(move || {
+                let res: Result<String, String> = (|| {
+                    let mut written_files = 0usize;
+                    let mut written_annots = 0usize;
+                    let mut skipped: Vec<String> = Vec::new();
+                    for path in &files {
+                        let stem = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "file".into());
+                        let proj = path.with_file_name(format!("{stem}.kurisu.json"));
+                        let legacy = path.with_file_name(format!("{stem}.scrib.json"));
+                        let sidecar = if proj.exists() {
+                            proj
+                        } else if legacy.exists() {
+                            legacy
+                        } else {
+                            skipped.push(format!("{stem}（没有标注文件）"));
+                            continue;
+                        };
+                        let Ok(store) = kurisupdf::annotations::AnnotStore::load_project(&sidecar)
+                        else {
+                            skipped.push(format!("{stem}（标注文件读不了）"));
+                            continue;
+                        };
+                        if store.items.iter().all(|a| a.from_pdf || !a.visible) {
+                            skipped.push(format!("{stem}（没有可写回的标注）"));
+                            continue;
+                        }
+                        let dst = dir.join(format!("{stem}-annotated.pdf"));
+                        match kurisupdf::pdfwrite::write_annotations(
+                            path,
+                            &dst,
+                            &store.items,
+                            &store.hidden_pdf,
+                            None,
+                            &symbols,
+                            &store.seq,
+                        ) {
+                            Ok(r) => {
+                                written_files += 1;
+                                written_annots += r.written;
+                            }
+                            Err(e) => skipped.push(format!("{stem}（{e}）")),
+                        }
+                    }
+                    if written_files == 0 {
+                        let why = if skipped.is_empty() {
+                            String::new()
+                        } else {
+                            format!("：{}", skipped.join("、"))
+                        };
+                        Err(format!("批量写回没有产出{why}"))
+                    } else {
+                        let extra = if skipped.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；跳过 {}", skipped.join("、"))
+                        };
+                        Ok(format!(
+                            "已写回 {written_annots} 个标注（{written_files}/{total} 个文件）→ {}{extra}",
+                            dir.display()
+                        ))
+                    }
+                })();
+                let _ = tx.send(res);
+            })
+            .ok();
+    }
+
+    /// 批量加密：后台逐文件另存 `<名字>-encrypted.pdf`。
+    pub(crate) fn batch_encrypt_start(
+        &mut self,
+        files: Vec<std::path::PathBuf>,
+        dir: std::path::PathBuf,
+        password: String,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_rx = Some(rx);
+        let total = files.len();
+        self.toast(format!("正在加密 {total} 个文件…"));
+        std::thread::Builder::new()
+            .name("batch-encrypt".into())
+            .spawn(move || {
+                let res: Result<String, String> = (|| {
+                    let mut ok = 0usize;
+                    let mut skipped: Vec<String> = Vec::new();
+                    for path in &files {
+                        let stem = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "file".into());
+                        let dst = dir.join(format!("{stem}-encrypted.pdf"));
+                        match kurisupdf::pdfedit::load_with_password(path, None) {
+                            Ok(doc) => match kurisupdf::pdfcrypt::save_encrypted(&doc, &dst, &password) {
+                                Ok(()) => ok += 1,
+                                Err(e) => skipped.push(format!("{stem}（{e}）")),
+                            },
+                            Err(_) => skipped.push(format!("{stem}（打不开或本身已加密）")),
+                        }
+                    }
+                    if ok == 0 {
+                        let why = if skipped.is_empty() {
+                            String::new()
+                        } else {
+                            format!("：{}", skipped.join("、"))
+                        };
+                        Err(format!("批量加密没有产出{why}"))
+                    } else {
+                        let extra = if skipped.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；跳过 {}", skipped.join("、"))
+                        };
+                        Ok(format!("已加密 {ok}/{total} 个文件 → {}{extra}", dir.display()))
+                    }
+                })();
+                let _ = tx.send(res);
+            })
+            .ok();
+    }
+
 }

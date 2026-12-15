@@ -438,7 +438,8 @@ impl PdfApp {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("打开").clicked() {
+                        let ok_label = if d.batch.is_some() { "加密" } else { "打开" };
+                        if ui.button(ok_label).clicked() {
                             submit = true;
                         }
                         if ui.button("取消").clicked() {
@@ -448,13 +449,21 @@ impl PdfApp {
                 });
         }
         if submit {
-            let (path, pwd, mode) = {
+            let (path, pwd, mode, batch) = {
                 let d = self.pwd_dialog.as_ref().unwrap();
-                (d.path.clone(), d.text.clone(), d.mode)
+                (d.path.clone(), d.text.clone(), d.mode, d.batch.clone())
             };
             if mode == PwdMode::NewPassword {
                 self.pwd_dialog = None;
-                self.save_as_encrypted(&path, &pwd);
+                if pwd.trim().is_empty() {
+                    self.toast("密码不能为空");
+                    return;
+                }
+                if let Some((files, dir)) = batch {
+                    self.batch_encrypt_start(files, dir, pwd);
+                } else {
+                    self.save_as_encrypted(&path, &pwd);
+                }
                 return;
             }
             self.password = Some(pwd);

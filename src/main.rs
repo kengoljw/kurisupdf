@@ -1089,6 +1089,8 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("写回 PDF（标准注解）", "—"),
             ("关闭当前标签", "Ctrl+W"),
             ("新建空白标签", "—"),
+            ("合并多个 PDF", "—"),
+            ("批量导出图片 / 批量写回标注 / 批量加密", "—"),
         ],
     ),
     (
@@ -1408,6 +1410,11 @@ pub(crate) enum Cmd {
     SaveAs,
     SaveAsEncrypted,
     ExportImages,
+    /// 批量处理：合并 / 批量导出图片 / 批量写回标注 / 批量加密
+    MergePdfs,
+    BatchExportImages,
+    BatchWriteBack,
+    BatchEncrypt,
     ExtractPages,
     SplitPages,
     InsertBlankPage,
@@ -1582,6 +1589,8 @@ pub(crate) struct PwdDialog {
     text: String,
     message: String,
     mode: PwdMode,
+    /// 批量加密：要加密的文件列表 + 输出目录（`Some` 时确定后走批量）
+    batch: Option<(Vec<std::path::PathBuf>, std::path::PathBuf)>,
 }
 
 
@@ -2246,6 +2255,7 @@ impl PdfApp {
                     path: std::path::PathBuf::from(r"C:\图纸\加密图纸.pdf"),
                     text: String::new(),
                     message: "这个 PDF 有密码".to_string(),
+                    batch: None,
                 });
             }
             _ => {}
@@ -2868,6 +2878,7 @@ impl PdfApp {
                         } else {
                             "这个 PDF 有密码".to_string()
                         },
+                        batch: None,
                     });
                     self.status = format!("需要密码：{}", path.display());
                 } else {

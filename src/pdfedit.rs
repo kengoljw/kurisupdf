@@ -328,6 +328,26 @@ pub fn insert_pages_from(
     Ok(n)
 }
 
+
+/// 按给定顺序把多个 PDF 合并成一份（不写盘，调用方 `save`）。
+///
+/// 加密文件目前要求调用方先提供解锁后的文档；这里直接报错，避免悄悄写出解密副本。
+pub fn merge_files(paths: &[std::path::PathBuf]) -> Res<Document> {
+    if paths.is_empty() {
+        return Err("没有要合并的 PDF".into());
+    }
+    let mut doc = load_with_password(&paths[0], None)
+        .map_err(|e| format!("第 1 个文件（{}）：{e}", paths[0].display()))?;
+    for (i, p) in paths.iter().enumerate().skip(1) {
+        let src = load_with_password(p, None)
+            .map_err(|e| format!("第 {} 个文件（{}）：{e}", i + 1, p.display()))?;
+        let at = doc.get_pages().len();
+        insert_pages_from(&mut doc, at, &src, None)
+            .map_err(|e| format!("第 {} 个文件（{}）：{e}", i + 1, p.display()))?;
+    }
+    Ok(doc)
+}
+
 /// 把指定页（**1 基**）抽出来生成一个新文档；`pages` 为空则取全部。
 pub fn extract(src: &Document, pages: &[u32]) -> Res<Document> {
     let src_pages = src.get_pages();
@@ -501,6 +521,26 @@ mod tests {
         });
         doc.trailer.set("Root", Object::Reference(catalog_id));
         doc
+    }
+
+    #[test]
+    fn merge_files_keeps_order_and_counts() {
+        let dir = std::env::temp_dir().join(format!("kurisu_merge_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = dir.join("a.pdf");
+        let b = dir.join("b.pdf");
+        let mut da = tiny_doc(2);
+        let mut db = tiny_doc(3);
+        save(&mut da, &a).unwrap();
+        save(&mut db, &b).unwrap();
+        let merged = merge_files(&[a.clone(), b.clone()]).expect("合并应成功");
+        let ids = page_ids(&merged);
+        assert_eq!(ids.len(), 5, "2 + 3 = 5 页");
+        assert_eq!(page_size(&merged, 0).0, 200.0);
+        assert_eq!(page_size(&merged, 4).0, 202.0);
+        // 空列表要报错，而不是 panic
+        assert!(merge_files(&[]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

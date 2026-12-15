@@ -53,7 +53,7 @@ kurisupdf 是一个增强型的 PDF 阅读器。它能快捷地在 PDF 上按任
   <img src="docs/img/symbols.png" width="760" alt="建筑图库面板与放到图上的门窗符号">
 </p>
 
-文件：多标签同开几份图，页面提取、拆分、插入、删除、换序、旋转，导出每页 PNG，标注写回标准注解，加密 PDF 也能直接打开（复用原密码），自己也能加密导出。
+文件：多标签同开几份图，页面提取、拆分、插入、删除、换序、旋转，导出每页 PNG，标注写回标准注解，加密 PDF 也能直接打开（复用原密码），自己也能加密导出。多份图还能合并，或批量导出图片 / 批量写回标注 / 批量加密（都在文件菜单，后台跑）。
 
 ```text
 第 2 页 / 共 6 页      1250%      1:100      长 12480 mm
@@ -79,7 +79,7 @@ kurisupdf 不联网。打开、渲染、测量、批注、写回都在你的机�
 
 - [构建](docs/build.md) · [架构](docs/architecture.md) · [交互与快捷键](docs/interaction.md) · [测量与吸附](docs/measure.md) · [标注模型](docs/annotation-model.md)
 - 为什么这么做、踩过哪些坑：[关键决策记录](docs/decisions.md)（33 条）和[缺陷审视](docs/review.md)
-- 测试怎么跑：[测试说明](docs/testing.md)。280 个测试，含离屏渲染整界面做像素回归
+- 测试怎么跑：[测试说明](docs/testing.md)。281 个测试，含离屏渲染整界面做像素回归
 - 上面的示意图怎么重出：`python assets/make_demo_plan.py` 画底图，程序加 `KURISU_DEMO=legend|plan|symbols` 铺标注
 - 发现问题请[提 issue](https://github.com/kengoljw/kurisupdf/issues/new)
 
