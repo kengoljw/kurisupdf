@@ -66,6 +66,10 @@ impl PdfApp {
             drag: self.drag.take(),
             password: self.password.take(),
             working: self.working.take(),
+            forms: std::mem::take(&mut self.forms),
+            forms_loaded: self.forms_loaded,
+            forms_dirty: self.forms_dirty,
+            form_selected: self.form_selected.take(),
         }
     }
 
@@ -104,6 +108,10 @@ impl PdfApp {
         self.drag = d.drag;
         self.password = d.password;
         self.working = d.working;
+        self.forms = d.forms;
+        self.forms_loaded = d.forms_loaded;
+        self.forms_dirty = d.forms_dirty;
+        self.form_selected = d.form_selected;
         // 换了文档：旧的在途请求作废，浮动窗位置也重算
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.page_tops_cache.borrow_mut().take();
@@ -155,6 +163,10 @@ impl PdfApp {
             drag: None,
             password: None,
             working: None,
+            forms: Vec::new(),
+            forms_loaded: false,
+            forms_dirty: false,
+            form_selected: None,
         };
         self.put_doc_state(empty);
     }
@@ -208,13 +220,14 @@ impl PdfApp {
     /// 这个标签有没有未保存的 PDF 改动。
     pub(crate) fn tab_dirty(&self, i: usize) -> bool {
         if i == self.active_tab {
-            self.working.as_ref().map(|w| w.dirty).unwrap_or(false)
+            self.working.as_ref().map(|w| w.dirty).unwrap_or(false) || self.forms_dirty
         } else {
             self.tabs
                 .get(i)
                 .and_then(|t| t.state.as_ref())
-                .and_then(|s| s.working.as_ref())
-                .map(|w| w.dirty)
+                .map(|s| {
+                    s.working.as_ref().map(|w| w.dirty).unwrap_or(false) || s.forms_dirty
+                })
                 .unwrap_or(false)
         }
     }
@@ -364,6 +377,10 @@ impl PdfApp {
                 // 内存工作副本延迟创建：打开时解析整份 PDF 要几百毫秒，
                 // 而大多数时候用户只是看，不会改页面
                 self.working = None;
+                self.forms.clear();
+                self.forms_loaded = false;
+                self.forms_dirty = false;
+                self.form_selected = None;
                 self.page_count = doc.pages().len() as usize;
 
                 // 页面尺寸：**只问第一页**，其余先按第一页填。
@@ -513,6 +530,10 @@ impl PdfApp {
         // ---- 从这里开始换：只动"底图"这一侧 ----
         self.doc_path = Some(path.to_path_buf());
         self.working = None; // 内存工作副本必须重建，否则 Ctrl+S 存的是旧页
+        self.forms.clear();
+        self.forms_loaded = false;
+        self.forms_dirty = false;
+        self.form_selected = None;
         self.page_count = count;
         self.page_dims.clear();
         self.page_dims.resize(count, first);

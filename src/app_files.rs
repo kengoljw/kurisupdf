@@ -25,6 +25,12 @@ impl PdfApp {
             self.toast("先打开一个 PDF");
             return;
         };
+        if self.forms_dirty {
+            if let Err(e) = self.flush_forms_to_working() {
+                self.toast(format!("保存表单失败：{e}"));
+                return;
+            }
+        }
         let dirty = self.working.as_ref().map(|w| w.dirty).unwrap_or(false);
         if dirty {
             let bak = self.backup_once();
@@ -99,6 +105,12 @@ impl PdfApp {
             self.save_project_now();
             self.saved_hash = self.annot.user_hash();
             self.save_dirty = None;
+        }
+        if self.forms_dirty {
+            if let Err(e) = self.flush_forms_to_working() {
+                self.toast(format!("保存表单失败：{e}"));
+                return;
+            }
         }
         let pdf_dirty = self.working.as_ref().map(|w| w.dirty).unwrap_or(false);
         if pdf_dirty {
@@ -261,6 +273,12 @@ impl PdfApp {
         ctx: &egui::Context,
         f: impl FnOnce(&mut lopdf::Document) -> Result<(String, PageChange), String>,
     ) {
+        if self.forms_dirty {
+            if let Err(e) = self.flush_forms_to_working() {
+                self.toast(format!("保存表单失败：{e}"));
+                return;
+            }
+        }
         if self.working.is_none() {
             let Some(path) = self.doc_path.clone() else {
                 self.toast("先打开一个 PDF");
@@ -302,6 +320,11 @@ impl PdfApp {
                         self.remap_annot_pages(|p| Some(permute_index(p, from, to)));
                     }
                 }
+                // 页面结构/顺序变了：表单字段的页码索引作废，下次打开面板重新读取
+                self.forms.clear();
+                self.forms_loaded = false;
+                self.forms_dirty = false;
+                self.form_selected = None;
                 self.sync_working_to_view(ctx);
                 self.toast(format!("{msg} · 改动只在内存里，Ctrl+S 保存"));
             }
@@ -398,6 +421,12 @@ impl PdfApp {
         else {
             return;
         };
+        if self.forms_dirty {
+            if let Err(e) = self.flush_forms_to_working() {
+                self.toast(format!("保存表单失败：{e}"));
+                return;
+            }
+        }
         let res = match &self.working {
             Some(w) => kurisupdf::pdfcrypt::save_encrypted(&w.doc, &dst, password),
             None => match kurisupdf::pdfedit::load_with_password(src, self.password.as_deref()) {
@@ -420,6 +449,12 @@ impl PdfApp {
             self.toast("先打开一个 PDF");
             return;
         };
+        if self.forms_dirty {
+            if let Err(e) = self.flush_forms_to_working() {
+                self.toast(format!("保存表单失败：{e}"));
+                return;
+            }
+        }
         let stem = src
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())

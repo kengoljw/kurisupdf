@@ -10,6 +10,7 @@ mod app_canvas;
 mod app_cmds;
 mod app_dialogs;
 mod app_files;
+mod app_forms;
 mod app_init;
 mod app_geom;
 mod app_input;
@@ -1060,6 +1061,8 @@ pub(crate) enum Cmd {
     Shortcuts,
     /// 两版图纸对比（A/B 两份 PDF）
     CompareVersions,
+    /// 表单填写（AcroForm）面板
+    Forms,
     /// 自定义快捷键窗口
     KeymapEditor,
     /// 可选的文件关联（写 HKCU）
@@ -1482,6 +1485,16 @@ struct PdfApp {
     ppp: f32,
     /// 是否显示标注列表面板
     show_annot_list: bool,
+    /// 表单填写窗口是否打开（表单字段懒加载，打开时才解析 AcroForm）
+    show_forms: bool,
+    /// 表单字段模型（当前文档）
+    forms: Vec<kurisupdf::form::FormField>,
+    /// 表单字段是否已经解析
+    forms_loaded: bool,
+    /// 表单模型有还没写回工作副本的改动
+    forms_dirty: bool,
+    /// 当前选中的表单字段下标
+    form_selected: Option<usize>,
     /// 是否显示帮助浮层
     show_help: bool,
     /// 本帧指针位置/按下状态（用于在帧末统一设置光标）

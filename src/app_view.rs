@@ -1617,7 +1617,22 @@ impl PdfApp {
             };
             // 拖拽过程中不因为指针掠过浮动窗而中断
             let dragging = self.drag.is_some() && (down || released);
-            if self.doc.is_some() && (!over_ui || dragging) {
+            // 表单填写面板打开时：点在字段上只选中字段，不触发标注工具
+            let mut form_busy = false;
+            if self.doc.is_some() && self.show_forms && self.forms_loaded && !over_ui {
+                if let Some(pos) = interact_pos {
+                    if let Some(page) = self.page_at_screen(pos, avail) {
+                        if let Some(fi) = self.form_field_at(page, pos, avail) {
+                            if pressed {
+                                self.form_selected = Some(fi);
+                                form_busy = true;
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+            if self.doc.is_some() && (!over_ui || dragging) && !form_busy {
                 match self.annot.tool {
                     Tool::Hand => {}
                     Tool::TextSelect => {
@@ -1702,6 +1717,9 @@ impl PdfApp {
             } else {
                 self.draw_single(&painter, avail);
             }
+
+            // 表单字段覆盖层（画在页面之上、我的标注之下）
+            self.draw_form_overlay(&painter, avail);
 
             // 鼠标位置对应的 PDF 坐标（供标注预览橡皮筋）
             let mouse_pdf = interact_pos.and_then(|p| {
@@ -2735,13 +2753,22 @@ impl PdfApp {
             Some(self.snap_enabled),
         )]);
 
-        g.push(vec![TKind::btn(
-            "stamp",
-            "图章与签名：文字章（已审/作废…）/ 图片章",
-            Cmd::Stamps,
-            true,
-            Some(self.show_stamps),
-        )]);
+        g.push(vec![
+            TKind::btn(
+                "stamp",
+                "图章与签名：文字章（已审/作废…）/ 图片章",
+                Cmd::Stamps,
+                true,
+                Some(self.show_stamps),
+            ),
+            TKind::btn(
+                "form",
+                "表单填写（AcroForm）：点字段填值，保存写回 PDF",
+                Cmd::Forms,
+                has_doc,
+                Some(self.show_forms),
+            ),
+        ]);
         g.push(vec![
             TKind::btn(
                 "symbols",

@@ -2,6 +2,7 @@
 
 pub mod annotations;
 pub mod assets;
+pub mod form;
 pub mod geometry;
 pub mod graypdf;
 pub mod icons;

@@ -148,6 +148,11 @@ pub(crate) struct DocState {
     pub(crate) password: Option<String>,
     /// 内存工作副本（页面编辑用）
     pub(crate) working: Option<WorkingDoc>,
+    /// 表单字段模型（懒加载）
+    pub(crate) forms: Vec<kurisupdf::form::FormField>,
+    pub(crate) forms_loaded: bool,
+    pub(crate) forms_dirty: bool,
+    pub(crate) form_selected: Option<usize>,
 }
 
 /// 一个标签页。`state` 为 `None` 表示它的状态正"活在" `PdfApp` 的字段里。

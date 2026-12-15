@@ -10,12 +10,13 @@
 ┌─ UI 胶水（bin）────────────────────────────────────────────┐
 │ main.rs（状态+事件循环+特性接线）· sidebar · search ·        │
 │ textsel · winbar · titlebar · snap · theme · icons · fonts  │
+│ app_forms（表单面板/覆盖层）                                 │
 ├─ 领域模型（lib，纯数据/纯函数，可独立测试）─────────────────┤
 │ geometry · annotations · symbols · layout                   │
 ├─ 渲染（lib）────────────────────────────────────────────────┤
 │ render（线程+请求通道）· pdfffi（裸 FFI）· softrender（CPU） │
 ├─ PDF I/O（lib）─────────────────────────────────────────────┤
-│ pdfedit（读/解析）· pdfwrite（写回）· pdfcrypt（加密）        │
+│ pdfedit（读/解析）· pdfwrite（写回）· pdfcrypt（加密）· form  │
 ├─ 平台/进程（lib）───────────────────────────────────────────┤
 │ mem · pdfguard · clipboard · console                         │
 └─ 资源：icons_data（生成）· fonts · lib/bin/pdfium.dll        │
@@ -34,6 +35,7 @@
 | `render` | 请求通道 + 两个渲染线程 + `RegionRenderer` | 结果按 `gen` 丢弃旧代次；**busy 计数器必须与"实际发送的结果数"一致**（见 review #1） |
 | `pdfffi` | `Region` + `PdfFfi`（LoadLibrary/GetProcAddress/区域渲染/分块整页） | 所有 PDFium 调用持 `pdfguard` 锁；`/Rotate` 由 `...WithMatrix` 自己处理，region 用显示坐标直接映射 |
 | `pdfedit` | 读页面尺寸/标注/加密探测 | 懒加载，open 不解析全文 |
+| `form` | AcroForm 字段读取（`extract_fields`）+ 写回（`apply_to_document`：`/V`、`/AS`、`/AP` 外观流） | 纯 lopdf，不碰 PDFium 锁；按需加载；非 ASCII 用 UTF-16BE + `/NeedAppearances` |
 | `pdfwrite` | 标注写回 PDF | 不直接写用户原文件（内存副本 + 手动保存） |
 | `pdfcrypt` | R4 + AES-128（/O /U /密钥/对象密钥） | 只做标准安全处理器，不做证书/公钥 |
 | `mem` | 物理内存探测 + 缓存/渲染预算 | 预算按 RAM 分层，非硬编码 |
@@ -49,6 +51,7 @@
 | 新快捷键 | 只改 `KEYMAP` 单一来源 | 事件分发逻辑 |
 | 批量操作（合并/批量加密） | ① `pdfwrite` 增加新写回函数 → ② UI 对话框 | `annotations` 模型 |
 | 新文件格式/导入 | `pdfedit` 加解析器 | 渲染/UI |
+| 新表单字段类型 | `form::FormKind` + `extract_fields` 解析 + `apply_to_document` 写回/外观 → `app_forms` 面板与覆盖层 | 渲染线程 / `pdfffi` |
 
 ## 4. 关键枚举（扩展点清单）
 

@@ -544,6 +544,7 @@ impl PdfApp {
         self.calib_window(&ctx);
         self.symbols_window(&ctx);
         self.stamps_window(&ctx);
+        self.forms_window(&ctx);
         self.compare_window(&ctx);
         self.keymap_window(&ctx);
         self.capture_symbol_window(&ctx);

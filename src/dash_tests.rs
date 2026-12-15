@@ -346,6 +346,11 @@
             ui_scale: 1.0,
             ppp: 1.0,
             show_annot_list: false,
+            show_forms: false,
+            forms: Vec::new(),
+            forms_loaded: false,
+            forms_dirty: false,
+            form_selected: None,
             show_help: false,
             doc_path: None,
             save_path: None,
@@ -2723,6 +2728,151 @@
         assert!(dir.join("drawing.bak.pdf").exists(), "应该生成 .bak.pdf 备份");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 表单填写：懒加载 AcroForm → 改内存模型 → flush 写回工作副本 → 保存才落盘。
+    #[test]
+    fn forms_edit_flush_and_save_roundtrip() {
+        use lopdf::{dictionary, Document, Object, ObjectId, Stream};
+        let dir = std::env::temp_dir().join(format!(
+            "kurisupdf_form_{}_{}",
+            std::process::id(),
+            temp_stamp()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("form.pdf");
+
+        // 迷你 AcroForm PDF：一页 + 一个文本域
+        let mut d = Document::with_version("1.5");
+        let font = d.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let contents = d.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let pages_id: ObjectId = d.new_object_id();
+        let page_id: ObjectId = d.new_object_id();
+        let text_id = d.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => "UserName",
+            "Rect" => vec![50.into(), 700.into(), 250.into(), 724.into()],
+            "V" => Object::string_literal("Alice"),
+            "P" => page_id,
+        });
+        d.set_object(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 400.into(), 800.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "Helv" => font } },
+                "Annots" => vec![Object::Reference(text_id)],
+                "Contents" => Object::Reference(contents),
+            }),
+        );
+        d.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let acro_id = d.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(text_id)],
+            "DR" => dictionary! { "Font" => dictionary! { "Helv" => font } },
+        });
+        let catalog_id = d.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => acro_id,
+        });
+        d.trailer.set("Root", Object::Reference(catalog_id));
+        d.save(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let mut app = test_app();
+        app.doc_path = Some(path.clone());
+        app.save_path = Some(dir.join("form.kurisu.json"));
+        app.load_forms(); // 懒加载：自动建内存工作副本
+        assert_eq!(app.forms.len(), 1);
+        assert_eq!(app.forms[0].value, "Alice");
+        assert!(app.working.is_some(), "表单编辑需要内存工作副本");
+        assert!(!app.working.as_ref().unwrap().dirty, "只读加载不该标脏");
+
+        app.forms[0].value = "Bob".into();
+        app.forms_dirty = true;
+        assert!(app.tab_dirty(app.active_tab));
+        assert!(app.any_pdf_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), before, "保存前原文件不能变");
+
+        assert!(app.flush_forms_to_working().unwrap());
+        assert!(app.working.as_ref().unwrap().dirty);
+        assert!(!app.forms_dirty);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "flush 只改内存副本");
+
+        app.save_all();
+        assert!(!app.working.as_ref().unwrap().dirty);
+        let saved = kurisupdf::pdfedit::load(&path).unwrap();
+        let fields = kurisupdf::form::extract_fields(&saved);
+        assert_eq!(fields[0].value, "Bob", "保存后 PDF 里应是新值");
+        assert!(dir.join("form.bak.pdf").exists(), "保存应留备份");
+        // 有 pdfium 时顺手确认保存出来的 PDF 仍能被真实内核打开
+        if let Some(p) = locate_pdfium() {
+            if let Ok(b) = Pdfium::bind_to_library(&p) {
+                let pdfium = Pdfium::new(b);
+                assert!(
+                    pdfium.load_pdf_from_file(&path, None).is_ok(),
+                    "保存后的表单 PDF 应能被 pdfium 打开"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 表单字段命中测试：点在 PDF 矩形换算后的屏幕位置才算命中。
+    #[test]
+    fn form_field_hit_test() {
+        use kurisupdf::form::{FormField, FormKind, FormWidget};
+        let mut app = test_app();
+        app.page_count = 1;
+        app.page_dims = vec![(400.0, 800.0)];
+        app.scale = 1.0;
+        app.continuous_mode = false;
+        app.offset = egui::Vec2::ZERO;
+        let w = FormWidget {
+            id: (7, 0),
+            page: 0,
+            rect: [50.0, 700.0, 250.0, 724.0],
+            on_state: None,
+        };
+        app.forms = vec![FormField {
+            field_id: (7, 0),
+            name: "UserName".into(),
+            kind: FormKind::Text {
+                multiline: false,
+                max_len: None,
+                password: false,
+            },
+            widgets: vec![w],
+            value: "Alice".into(),
+            options: Vec::new(),
+            readonly: false,
+            required: false,
+        }];
+        app.forms_loaded = true;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        let inside = app
+            .pdf_to_screen(0, Pt::new(100.0, 712.0), avail)
+            .unwrap();
+        assert_eq!(app.form_field_at(0, inside, avail), Some(0));
+        let outside = app
+            .pdf_to_screen(0, Pt::new(300.0, 712.0), avail)
+            .unwrap();
+        assert_eq!(app.form_field_at(0, outside, avail), None);
+        assert_eq!(app.form_field_at(1, inside, avail), None, "别的页不命中");
     }
 
     /// 端到端：我们加密出来的 PDF，**pdfium（Chrome 同款内核）必须能用密码打开**。

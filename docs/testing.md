@@ -58,13 +58,14 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 `view_reload_defers_instead_of_blocking_the_ui_thread`、
 `loupe_paints_from_region_texture_without_page_texture`。
 
-## 测试清单（296 个）
+## 测试清单（302 个）
 
-### lib（118 个）
+### lib（175 个）
 
 | 模块 | 数量 | 覆盖 |
 |---|---|---|
 | `annotations::tests` | 32 | 弧线往返/采样、包围盒、删除、自交检测、边手柄、命中（折线按边距、多边形按内部+边）、插点（闭合边/短弧）、多点编辑、标签控制点与文字、轮廓不重复首尾、PDF 注解分类、文字框命中和随字号增长 |
+| `form::tests` | 4 | AcroForm 字段提取（文本/复选/单选/下拉）、写回 `/V`/`/AS` 与 `/AP` 外观流、非 ASCII UTF-16 + `/NeedAppearances`、失效字段报错 |
 | `pdfedit::tests` | 13 | 插入/删除/跨文档拷贝/指定页/旋转累加/重排/落盘往返/提取/拆分/继承属性物化/加密要密码 |
 | `layout::tests` | 8 | 页面堆叠、总高、可见页判定、滚动定位 |
 | `geometry::tests` | 7 | 凸/凹三角化、面积守恒、自交多边形两种填充规则、退化输入 |
@@ -82,7 +83,7 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `icons::audit` | 1 | 所有工具栏图标名真实存在 |
 | `render::tests` | 1 | 被顶掉的请求批量回传"取消"结果（每个请求一条、`cancelled=true`、`image=None`）——保证 `busy` 计数平衡、主线程清掉在途标记 |
 
-### bin（85 个）
+### bin（127 个）
 
 | 分组 | 覆盖 |
 |---|---|
@@ -95,6 +96,7 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | 图标 (3) | 63 个图标都能三角化出非空网格且不越界、相对命令/圆弧解析正确、缺失图标不 panic |
 | 主题 (2) | 强调色/正文在两套底色上的对比度达标；两套主色的色相都落在栗色区间（10°–40°） |
 | 工具栏 (1) | 工具栏引用的每个图标名都真实存在（防止出现"看不见的按钮"）|
+| 表单填写 (2) | 懒加载 AcroForm → 改值 → flush 写回内存副本 → 保存才落盘的完整往返（含 `.bak.pdf` 备份与 pdfium 打开校验）；画布字段矩形命中测试（含跨页不命中） |
 | 页面编辑 (11) | 插入空白页保持顺序与 /Count、删除页重写页面树且拒绝删最后一页、跨文档插入页面（深拷贝、/Parent 统一）、只插指定页、旋转累加、重排、**真实文件落盘往返**、提取指定页/空范围=全部、拆分 2/2/1、继承属性物化、加密文档要密码且错密码报错 |
 | 加密 (5) | AES-128-CBC 往返、RC4 已知向量、对象密钥随对象号变化、加密文件不含明文/错密码打不开、**pdfium 能用密码打开我们加密出来的文件**（真实内核端到端） |
 | 比例尺方式 (1) | 由来源说明推断选中哪种方式（"标定"→量取，其余→选比例）；`trim_num` 去掉多余零；选 1:100 后 mm/pt 与说明同步更新；标准比例表包含常用值 |

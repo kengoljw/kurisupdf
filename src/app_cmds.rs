@@ -434,6 +434,7 @@ impl PdfApp {
     /// 有没有任何标签存在未保存的页面改动。
     pub(crate) fn any_pdf_dirty(&self) -> bool {
         self.working.as_ref().map(|w| w.dirty).unwrap_or(false)
+            || self.forms_dirty
             || (0..self.tabs.len()).any(|i| self.tab_dirty(i))
     }
 
@@ -715,6 +716,7 @@ impl PdfApp {
                 item(ui, "export", "批量写回标注…（按各自侧车）", Cmd::BatchWriteBack, true);
                 item(ui, "lock", "批量加密 PDF…", Cmd::BatchEncrypt, true);
                 item(ui, "pdf", "两版图纸对比…", Cmd::CompareVersions, true);
+                item(ui, "form", "表单填写（AcroForm）…", Cmd::Forms, has_doc);
                 ui.separator();
                 let has_user = self.annot.items.iter().any(|a| a.visible && !a.from_pdf);
                 item(
@@ -974,6 +976,16 @@ impl PdfApp {
                 if self.compare.is_none() {
                     let a = self.doc_path.clone();
                     self.compare = Some(crate::compare::CompareState::new(a));
+                }
+            }
+            Cmd::Forms => {
+                if self.doc.is_none() {
+                    self.toast("先打开一个 PDF");
+                } else {
+                    self.show_forms = !self.show_forms;
+                    if self.show_forms && !self.forms_loaded {
+                        self.load_forms();
+                    }
                 }
             }
             Cmd::ExtractPages => {
