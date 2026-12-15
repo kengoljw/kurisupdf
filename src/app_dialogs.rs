@@ -744,6 +744,90 @@ impl PdfApp {
         }
     }
 
+    /// 图章与签名：常用文字章一键选，或输入自定义字；图片章复用「插入图片」。
+    pub(crate) fn stamps_window(&mut self, ctx: &egui::Context) {
+        if !self.show_stamps {
+            return;
+        }
+        let mut open = true;
+        // 关窗时打开着的待放置章也要清掉
+        let mut chosen: Option<String> = None;
+        let mut insert_img = false;
+        let mut close_pending = false;
+        egui::Window::new("图章与签名")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_pos(egui::pos2(430.0, 150.0))
+            .default_width(300.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("点一个章，再点图纸落位；可连续盖，Esc 取消")
+                        .small()
+                        .weak(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("文字");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.stamp_text)
+                            .desired_width(150.0)
+                            .hint_text("例如：已审 / 作废"),
+                    );
+                    if ui.button("用这个字").clicked()
+                        && !self.stamp_text.trim().is_empty()
+                    {
+                        chosen = Some(self.stamp_text.trim().to_owned());
+                    }
+                });
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new("常用章").small().weak());
+                ui.horizontal_wrapped(|ui| {
+                    for t in ["已审", "已校", "作废", "合格", "竣工图", "待改"] {
+                        let on = self.pending_stamp.as_deref() == Some(t);
+                        if ui.selectable_label(on, t).clicked() {
+                            chosen = Some(t.to_owned());
+                        }
+                    }
+                });
+                ui.separator();
+                if ui
+                    .button("插入图片章 / 签名…")
+                    .on_hover_text("图片作为 /Stamp 写回；正片叠底可去掉白底")
+                    .clicked()
+                {
+                    insert_img = true;
+                }
+                match &self.pending_stamp {
+                    Some(t) => {
+                        ui.label(
+                            egui::RichText::new(format!("当前待盖章：{t}（点图纸落位）")).small(),
+                        );
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("当前：未选图章").small().weak());
+                    }
+                }
+                if ui.button("取消待盖章").clicked() {
+                    close_pending = true;
+                }
+            });
+        if let Some(t) = chosen {
+            self.stamp_text = t.clone();
+            self.pending_stamp = Some(t);
+            self.annot.tool = Tool::Select;
+        }
+        if close_pending {
+            self.pending_stamp = None;
+        }
+        if insert_img {
+            self.insert_image(ctx);
+        }
+        self.show_stamps = open;
+        if !open {
+            self.pending_stamp = None;
+        }
+    }
+
     /// 建筑图库：按分类列出符号，点一下选中、再点画布落位。
     pub(crate) fn symbols_window(&mut self, ctx: &egui::Context) {
         if !self.show_symbols {

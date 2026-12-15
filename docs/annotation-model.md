@@ -38,6 +38,7 @@ AnnotStore { items, tool, style, default_style, selected, sub, draft, next_id, m
 | `MeasureArea { points, bulges }` | 测面积（闭合多边形） | 每个顶点 |
 | `Dimension { a, b, gap }` | 尺寸标注，`gap` = 尺寸线偏移（带符号） | a, b, 尺寸线中点 |
 | `TextMark { kind, rects }` | PDF 文字高亮 / 删除线（每行一个矩形） | 无（整块移动） |
+| `Stamp { a, b, text }` | 文字图章（双线框 + 居中文字，可旋转缩放） | 四个角 |
 
 ### 弧线（bulge）
 

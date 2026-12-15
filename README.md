@@ -47,7 +47,7 @@ kurisupdf 是一个增强型的 PDF 阅读器。它能快捷地在 PDF 上按任
 
 批注：直线、箭头、逐边带弧的折线、带填充的凹多边形、矩形、椭圆、文字、引线标签、手绘、云线（当线型用）。选中文字能直接标高亮和删除线，写回时是标准注解。多选、拖节点、加删点、旋转、调图层都在属性栏里。
 
-建筑图库按 `Ctrl+Shift+Y`，门、窗之类的符号点一下再点到图上，落下来就是矢量标注，放多大都不糊；侧车文件里只存符号名，以后改符号路径不用重存图纸。细节见[图库说明](docs/symbol-library.md)。
+建筑图库按 `Ctrl+Shift+Y`，门、窗之类的符号点一下再点到图上，落下来就是矢量标注，放多大都不糊；侧车文件里只存符号名，以后改符号路径不用重存图纸。细节见[图库说明](docs/symbol-library.md)。审图常用的「已审」「作废」文字章和图片签名在工具栏「图章」里，点一下再点图纸就盖上去，写回还是标准 PDF 图章。
 
 <p align="center">
   <img src="docs/img/symbols.png" width="760" alt="建筑图库面板与放到图上的门窗符号">
@@ -79,7 +79,7 @@ kurisupdf 不联网。打开、渲染、测量、批注、写回都在你的机�
 
 - [构建](docs/build.md) · [架构](docs/architecture.md) · [交互与快捷键](docs/interaction.md) · [测量与吸附](docs/measure.md) · [标注模型](docs/annotation-model.md)
 - 为什么这么做、踩过哪些坑：[关键决策记录](docs/decisions.md)（33 条）和[缺陷审视](docs/review.md)
-- 测试怎么跑：[测试说明](docs/testing.md)。281 个测试，含离屏渲染整界面做像素回归
+- 测试怎么跑：[测试说明](docs/testing.md)。284 个测试，含离屏渲染整界面做像素回归
 - 上面的示意图怎么重出：`python assets/make_demo_plan.py` 画底图，程序加 `KURISU_DEMO=legend|plan|symbols` 铺标注
 - 发现问题请[提 issue](https://github.com/kengoljw/kurisupdf/issues/new)
 

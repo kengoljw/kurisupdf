@@ -639,6 +639,9 @@ impl PdfApp {
             Shape::Coord { p } => {
                 self.paint_coord(painter, page, avail, *p, style, color);
             }
+            Shape::Stamp { a, b, text } => {
+                self.paint_stamp(painter, page, avail, *a, *b, text, style, rot_rad, color, w);
+            }
             Shape::TextMark { kind, rects } => {
                 for (a, b) in rects {
                     let (Some(sa), Some(sb)) = (conv(*a), conv(*b)) else {
@@ -1382,6 +1385,86 @@ impl PdfApp {
         );
     }
 
+    /// 文字章：双线框 + 居中大字；可旋转（文字跟着章一起转）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_stamp(
+        &self,
+        painter: &egui::Painter,
+        page: usize,
+        avail: egui::Rect,
+        a: Pt,
+        b: Pt,
+        text: &str,
+        style: &Style,
+        rot: f32,
+        color: egui::Color32,
+        w: f32,
+    ) {
+        let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+        let (bw, bh) = ((x1 - x0).max(0.1), (y1 - y0).max(0.1));
+        let center = Pt::new((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        let proj = |p: Pt| self.pdf_to_screen(page, annotations::rotate_pt(p, center, rot), avail);
+        let quad = |inset: f32| -> Vec<egui::Pos2> {
+            let ix = inset.min(bw * 0.45);
+            let iy = inset.min(bh * 0.45);
+            [
+                Pt::new(x0 + ix, y0 + iy),
+                Pt::new(x1 - ix, y0 + iy),
+                Pt::new(x1 - ix, y1 - iy),
+                Pt::new(x0 + ix, y1 - iy),
+            ]
+            .iter()
+            .filter_map(|p| proj(*p))
+            .collect()
+        };
+        let outer = quad(0.0);
+        if outer.len() == 4 {
+            painter.add(egui::Shape::closed_line(
+                outer,
+                egui::Stroke::new((w * 1.6).max(1.4), color),
+            ));
+        }
+        let inset = (bw.min(bh) * 0.10).max(1.2);
+        let inner = quad(inset);
+        if inner.len() == 4 {
+            painter.add(egui::Shape::closed_line(
+                inner,
+                egui::Stroke::new((w * 0.7).max(0.7), color),
+            ));
+        }
+        let Some(cs) = self.pdf_to_screen(page, center, avail) else {
+            return;
+        };
+        let w_px = bw * self.scale;
+        let h_px = bh * self.scale;
+        let n = text.chars().count().max(1) as f32;
+        let px = (h_px * 0.46).min(w_px / (n * 1.08)).clamp(6.0, 240.0);
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::new(px, self.text_family(style)),
+            color,
+        );
+        let rot2 = egui::emath::Rot2::from_angle(-rot);
+        let pos = cs - rot2 * (galley.size() * 0.5);
+        let shape = egui::epaint::TextShape {
+            pos,
+            galley,
+            underline: egui::Stroke::NONE,
+            fallback_color: color,
+            override_text_color: Some(color),
+            opacity_factor: 1.0,
+            angle: -rot,
+        };
+        painter.add(shape.clone());
+        // 章字默认加粗：偏移一点再描一遍（和文字标注的加粗模拟一致）
+        if style.text_bold {
+            let mut second = shape;
+            second.pos += egui::vec2(0.6, 0.0);
+            painter.add(second);
+        }
+    }
+
     pub(crate) fn font_px(&self, style: &Style) -> f32 {
         if style.screen_fixed {
             style.font_size
@@ -1703,6 +1786,32 @@ impl PdfApp {
                         }
                     }
                 }
+            }
+            // 图章面板选了章：在光标处画半透明预览（点一下落位）
+            if let (Some(text), Some((hpage, hpt))) = (self.pending_stamp.as_deref(), mouse_pdf) {
+                let mut preview = self.annot.style.clone();
+                preview.stroke = [200, 32, 32];
+                preview.fill = None;
+                preview.opacity = 140;
+                preview.width = 1.2;
+                preview.text_bold = true;
+                let (w, h) = (120.0f32, 44.0f32);
+                self.paint_shape(
+                    &painter,
+                    avail,
+                    hpage,
+                    &Shape::Stamp {
+                        a: Pt::new(hpt.x - w * 0.5, hpt.y - h * 0.5),
+                        b: Pt::new(hpt.x + w * 0.5, hpt.y + h * 0.5),
+                        text: text.to_owned(),
+                    },
+                    &preview,
+                    None,
+                    false,
+                    None,
+                    0.0,
+                    Pt::default(),
+                );
             }
             // 从图库面板拖出来的符号：在光标处画半透明预览（松手就落在这里）
             if let (Some(id), Some((hpage, hpt))) = (self.drag_symbol.as_deref(), mouse_pdf) {
@@ -2559,6 +2668,13 @@ impl PdfApp {
             Some(self.snap_enabled),
         )]);
 
+        g.push(vec![TKind::btn(
+            "stamp",
+            "图章与签名：文字章（已审/作废…）/ 图片章",
+            Cmd::Stamps,
+            true,
+            Some(self.show_stamps),
+        )]);
         g.push(vec![
             TKind::btn(
                 "symbols",

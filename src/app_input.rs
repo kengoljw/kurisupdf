@@ -89,6 +89,11 @@ impl PdfApp {
                 }
                 return true;
             }
+            // 图章面板选了章：点一下落下（保持选中，方便连续盖）
+            if let Some(text) = self.pending_stamp.clone() {
+                self.place_stamp(page, pt, &text);
+                return true;
+            }
         }
 
         // 6 屏幕像素对应的 PDF 点数
@@ -741,6 +746,30 @@ impl PdfApp {
             Tool::MeasureAngle => "已标注角度".to_owned(),
             _ => "已标注半径".to_owned(),
         };
+    }
+
+    /// 在图纸上落一个文字章（默认 120×44 pt ≈ 42×15 mm 图幅尺寸，可拖角缩放）。
+    pub(crate) fn place_stamp(&mut self, page: usize, pt: Pt, text: &str) {
+        let (w, h) = (120.0f32, 44.0f32);
+        let mut style = self.annot.style.clone();
+        style.stroke = [200, 32, 32];
+        style.fill = None;
+        style.opacity = 235;
+        style.width = 1.2;
+        style.text_bold = true;
+        self.begin_edit();
+        let id = self.annot.add(
+            page,
+            Shape::Stamp {
+                a: Pt::new(pt.x - w * 0.5, pt.y - h * 0.5),
+                b: Pt::new(pt.x + w * 0.5, pt.y + h * 0.5),
+                text: text.to_owned(),
+            },
+            style,
+        );
+        self.annot.selected = Some(id);
+        self.annot.sub = SubSel::None;
+        self.status = format!("已放置图章：{text}（Esc 取消除非点图纸）");
     }
 
     pub(crate) fn finish_draft(&mut self) {

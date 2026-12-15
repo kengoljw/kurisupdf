@@ -1055,6 +1055,8 @@ pub enum Shape {
     Radius { center: Pt, on: Pt },
     /// 点坐标标注：`p` 是要标坐标的点（相对页面左下角，按比例尺换算）。
     Coord { p: Pt },
+    /// 图章（文字章）：`a`,`b` 是章框的两个角，`text` 是章上的字（如「已审」「作废」）。
+    Stamp { a: Pt, b: Pt, text: String },
     /// 建筑图库符号：`id` 是符号库里的名字，`a`/`b` 是放置框的两个对角。
     /// 几何来自符号库（归一化路径），sidecar 里**只存 id**，改路径不用重存文档。
     Symbol { id: String, a: Pt, b: Pt },
@@ -1112,6 +1114,7 @@ pub fn shape_label(shape: &Shape) -> &'static str {
         Shape::Angle { .. } => "角度",
         Shape::Radius { .. } => "半径",
         Shape::Coord { .. } => "坐标",
+        Shape::Stamp { .. } => "图章",
         Shape::TextMark { kind, .. } => kind.label(),
     }
 }
@@ -1466,6 +1469,8 @@ impl Shape {
                 on: r(*on),
             },
             Shape::Coord { p } => Shape::Coord { p: r(*p) },
+            // 图章带文字排版，不烘焙成几何：绘制/写回时用 Annotation.rot 整体旋转
+            Shape::Stamp { .. } => return None,
             // 符号**不烘焙**：几何来自图库的归一化路径，必须交给 `SymbolDef::place()`
             // 绕放置框中心刚性旋转。烘焙 a/b 两个角点会把放置框变成"旋转后的包围盒"，
             // place() 再按 min/max 归一化，符号就被拉歪/转错（门就是这个问题）。
@@ -1489,7 +1494,7 @@ impl Shape {
     ///
     /// 符号要先绕放置框中心刚性旋转再展开路径，所以不能烘焙。
     pub fn bakes_rotation(&self) -> bool {
-        !matches!(self, Shape::Symbol { .. })
+        !matches!(self, Shape::Symbol { .. } | Shape::Stamp { .. })
     }
 
     /// 参与包围盒计算的点（折线/多边形会采样弧线边）。
@@ -1500,7 +1505,8 @@ impl Shape {
             | Shape::Line { a, b, .. }
             | Shape::Arrow { a, b, .. }
             | Shape::Symbol { a, b, .. }
-            | Shape::Image { a, b, .. } => vec![*a, *b],
+            | Shape::Image { a, b, .. }
+            | Shape::Stamp { a, b, .. } => vec![*a, *b],
             Shape::Angle { a, b, c } => vec![*a, *b, *c],
             Shape::Radius { center, on } => vec![*center, *on],
             Shape::Coord { p } => vec![*p],
@@ -1555,7 +1561,9 @@ impl Shape {
     /// 文字内容（文字 / 标签）。
     pub fn text(&self) -> Option<&String> {
         match self {
-            Shape::Text { text, .. } | Shape::Label { text, .. } => Some(text),
+            Shape::Text { text, .. } | Shape::Label { text, .. } | Shape::Stamp { text, .. } => {
+                Some(text)
+            }
             _ => None,
         }
     }
@@ -1563,7 +1571,9 @@ impl Shape {
     /// 可编辑的文字内容。
     pub fn text_mut(&mut self) -> Option<&mut String> {
         match self {
-            Shape::Text { text, .. } | Shape::Label { text, .. } => Some(text),
+            Shape::Text { text, .. } | Shape::Label { text, .. } | Shape::Stamp { text, .. } => {
+                Some(text)
+            }
             _ => None,
         }
     }
@@ -1595,7 +1605,9 @@ impl Shape {
     pub fn control_points(&self) -> Vec<Pt> {
         match self {
             // 矩形给四个角：拖哪个角都行（内部仍是 a/b 两个对角点，不变成多边形）
-            Shape::Rect { a, b } => vec![*a, Pt::new(b.x, a.y), *b, Pt::new(a.x, b.y)],
+            Shape::Rect { a, b } | Shape::Stamp { a, b, .. } => {
+                vec![*a, Pt::new(b.x, a.y), *b, Pt::new(a.x, b.y)]
+            }
             Shape::Ellipse { a, b }
             | Shape::Line { a, b, .. }
             | Shape::Arrow { a, b, .. }
@@ -1623,7 +1635,7 @@ impl Shape {
     /// 返回 false 表示这个形状不支持（交给普通的单点拖动）。
     pub fn scale_control_point(&mut self, idx: usize, p: Pt) -> bool {
         let (a0, b0) = match self {
-            Shape::Rect { a, b } => (*a, *b),
+            Shape::Rect { a, b } | Shape::Stamp { a, b, .. } => (*a, *b),
             _ => return false,
         };
         let (w0, h0) = ((b0.x - a0.x).abs(), (b0.y - a0.y).abs());
@@ -1649,7 +1661,7 @@ impl Shape {
         let sx = if p.x >= fixed.x { 1.0 } else { -1.0 };
         let sy = if p.y >= fixed.y { 1.0 } else { -1.0 };
         let newp = Pt::new(fixed.x + sx * w0 * scale, fixed.y + sy * h0 * scale);
-        if let Shape::Rect { a, b } = self {
+        if let Shape::Rect { a, b } | Shape::Stamp { a, b, .. } = self {
             *a = fixed;
             *b = newp;
         }
@@ -1660,7 +1672,7 @@ impl Shape {
         match self {
             // 矩形的四个角：移动某一个角 = 这个角走到 p，对角不动。
             // 矩形永远是轴对齐的 a/b 两个对角，所以只需改对应的 x / y。
-            Shape::Rect { a, b } => match idx {
+            Shape::Rect { a, b } | Shape::Stamp { a, b, .. } => match idx {
                 0 => {
                     *a = p;
                     true
@@ -4342,6 +4354,26 @@ mod tests {
         assert!(csv.contains("1500.0"), "面积应为 1500.0 mm²：{csv}");
         assert!(csv.contains("20.0"), "长度应为 20.0 mm：{csv}");
         assert!(csv.contains("mm²"));
+    }
+
+    #[test]
+    fn stamp_shape_bounds_control_points_and_serde() {
+        let s = Shape::Stamp {
+            a: Pt::new(10.0, 20.0),
+            b: Pt::new(110.0, 60.0),
+            text: "已审".into(),
+        };
+        assert_eq!(shape_label(&s), "图章");
+        let (lo, hi) = s.bounds();
+        assert!((lo.x - 10.0).abs() < 1e-3 && (hi.x - 110.0).abs() < 1e-3);
+        assert_eq!(s.control_points().len(), 4, "四个角都能拖");
+        assert_eq!(s.text().map(String::as_str), Some("已审"));
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Shape = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Shape::Stamp { .. }));
+        // 旋转不烘焙（章里的字要跟着整体转）
+        assert!(!s.bakes_rotation());
+        assert!(s.rotated(Pt::new(60.0, 40.0), 0.5).is_none());
     }
 
     #[test]

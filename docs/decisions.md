@@ -1081,3 +1081,17 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
   `pdfwrite::write_annotations`；没有侧车/没有可见标注的文件跳过并计数。
 - 批量加密复用既有 `PwdDialog`（`NewPassword` 模式 + `batch` 字段），确定后后台逐文件
   `pdfcrypt::save_encrypted`。
+
+
+---
+
+## 52. 图章与签名（12.4）
+
+- 新增 `Shape::Stamp { a, b, text }`，面板入口「图章与签名」（工具栏 + 右键菜单）；
+  常用章一键选、自定义文字，点画布以 120×44 pt 默认大小落位并保持待盖章（连续盖）。
+- 图章不在 `rotated()` 里烘焙成几何（`bakes_rotation` 返回 false）：屏幕按四角绕中心
+  旋转画双线框，文字用同一个角度旋转；写回时 `/Stamp` 外观流用内容流矩阵旋转，
+  BBox 取旋转后的外接框、Rect 与之等大，避免拉伸。
+- 写回：`/Subtype /Stamp` + Form XObject 外观流（双线框 + 居中文字），`/Contents` 存章字；
+  图片章仍走已有 `Shape::Image` 的 `/Stamp` + Image XObject 路径。
+- 和其余标注共用命中/拖动/缩放/旋转/撤销/侧车，不触碰 PDFium 锁。

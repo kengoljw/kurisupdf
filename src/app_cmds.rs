@@ -264,9 +264,14 @@ impl PdfApp {
         }) {
             self.show_symbols = !self.show_symbols;
         }
-        // Esc：取消"待放置的符号"
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.pending_symbol.is_some() {
-            self.pending_symbol = None;
+        // Esc：取消"待放置的符号"/图章
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.pending_symbol.is_some() {
+                self.pending_symbol = None;
+            }
+            if self.pending_stamp.is_some() {
+                self.pending_stamp = None;
+            }
         }
         // Esc：退出"按参考点缩放"的取点
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.scale_ref.is_some() {
@@ -342,6 +347,13 @@ impl PdfApp {
                 .clicked()
                 {
                     self.begin_capture_symbol();
+                    ui.close();
+                }
+                if icons::menu_item(ui, "stamp", "图章与签名…", self.show_stamps, true).clicked() {
+                    self.show_stamps = !self.show_stamps;
+                    if !self.show_stamps {
+                        self.pending_stamp = None;
+                    }
                     ui.close();
                 }
                 if icons::menu_item(ui, "fit_height", "适合高度", false, true).clicked() {
@@ -876,6 +888,12 @@ impl PdfApp {
                 self.show_symbols = !self.show_symbols;
                 if !self.show_symbols {
                     self.pending_symbol = None;
+                }
+            }
+            Cmd::Stamps => {
+                self.show_stamps = !self.show_stamps;
+                if !self.show_stamps {
+                    self.pending_stamp = None;
                 }
             }
             Cmd::Csv => self.export_csv(),

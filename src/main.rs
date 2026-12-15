@@ -1159,6 +1159,7 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("给选中文字加删除线", "—"),
             ("测量结果导出 CSV", "—"),
             ("标注清单导出 CSV（整改单）", "—"),
+            ("图章与签名（文字章 / 图片章）", "—"),
         ],
     ),
     (
@@ -1401,6 +1402,8 @@ pub(crate) enum Cmd {
     List,
     /// 建筑图库面板（门窗等符号）
     Symbols,
+    /// 图章与签名面板（文字章 / 图片章）
+    Stamps,
     Csv,
     /// 导出标注清单 CSV（整改单）
     AnnotListCsv,
@@ -1750,6 +1753,10 @@ struct PdfApp {
     show_settings: bool,
     /// 建筑图库面板是否打开
     show_symbols: bool,
+    /// 图章面板是否打开 / 输入框里的文字 / 等待在画布上落位的图章文字
+    show_stamps: bool,
+    stamp_text: String,
+    pending_stamp: Option<String>,
     /// 已从图库选中、等待在画布上落位的符号 id
     pending_symbol: Option<String>,
     /// 图库面板当前分类筛选
@@ -2035,6 +2042,9 @@ impl PdfApp {
             // 截图核对用：KURISU_SHOW_SETTINGS=1 启动就打开设置面板
             show_settings: std::env::var("KURISU_SHOW_SETTINGS").is_ok(),
             show_symbols: std::env::var("KURISU_SYMBOLS").is_ok(),
+            show_stamps: std::env::var("KURISU_STAMPS").is_ok(),
+            stamp_text: "已审".to_string(),
+            pending_stamp: None,
             pending_symbol: None,
             symbol_category: None,
             theme_dark: false,
@@ -4821,6 +4831,7 @@ impl PdfApp {
         self.annot.selected = None;
         self.annot.tool = t;
         self.pending_pick = None;
+        self.pending_stamp = None;
         self.dim_first = None;
         self.textsel.clear();
     }
@@ -7366,6 +7377,7 @@ impl PdfApp {
         self.text_editor_window(&ctx);
         self.calib_window(&ctx);
         self.symbols_window(&ctx);
+        self.stamps_window(&ctx);
         self.capture_symbol_window(&ctx);
         self.settings_window(&ctx);
         self.shortcuts_window(&ctx);
@@ -7657,6 +7669,10 @@ pub(crate) fn translate_shape(shape: &mut Shape, dx: f32, dy: f32) {
             mv(b);
             mv(c);
         }
+        Shape::Stamp { a, b, .. } => {
+            mv(a);
+            mv(b);
+        }
         Shape::Radius { center, on } => {
             mv(center);
             mv(on);
@@ -7685,6 +7701,7 @@ pub(crate) fn is_degenerate(shape: &Shape) -> bool {
         Shape::Angle { a, b, c } => a.dist(b) < 1.5 || b.dist(c) < 1.5,
         Shape::Radius { center, on } => center.dist(on) < 1.5,
         Shape::Coord { .. } => false,
+        Shape::Stamp { a, b, .. } => (a.x - b.x).abs() < 8.0 || (a.y - b.y).abs() < 6.0,
         // 文字标记只要有一行就算有效
         Shape::TextMark { rects, .. } => rects.is_empty(),
     }
@@ -8171,6 +8188,9 @@ mod dash_tests {
             rotation: 0,
             show_settings: false,
             show_symbols: false,
+            show_stamps: false,
+            stamp_text: String::new(),
+            pending_stamp: None,
             pending_symbol: None,
             symbol_category: None,
             page_index: 0,
@@ -8411,6 +8431,30 @@ mod dash_tests {
         assert_eq!(app.annot.items.len(), 1, "松开后应生成一个标注");
         assert!(matches!(app.annot.items[0].shape, Shape::Rect { .. }));
         assert_eq!(app.annot.selected, Some(app.annot.items[0].id));
+    }
+
+    /// 12.4：图章面板选好章后，点画布落下 /Stamp 图章并保持待盖章。
+    #[test]
+    fn stamp_pending_places_stamp_annotation() {
+        let mut app = test_app();
+        app.scale = 1.0;
+        app.snap_enabled = false;
+        app.pending_stamp = Some("已审".to_owned());
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let sp = app.pdf_to_screen(0, Pt::new(300.0, 400.0), avail).unwrap();
+        assert!(app.handle_annotation_input(avail, Some(sp), true, false, true, false));
+        app.handle_annotation_input(avail, Some(sp), false, false, false, true);
+        let a = app.annot.items.last().expect("应生成图章");
+        match &a.shape {
+            Shape::Stamp { a, b, text } => {
+                assert_eq!(text, "已审");
+                let cx = (a.x + b.x) * 0.5;
+                let cy = (a.y + b.y) * 0.5;
+                assert!((cx - 300.0).abs() < 1.0 && (cy - 400.0).abs() < 1.0, "落点应在光标处");
+            }
+            other => panic!("不是图章：{other:?}"),
+        }
+        assert!(app.pending_stamp.is_some(), "保持待盖章，方便连续盖");
     }
 
     /// 12.3：角度/半径/坐标三个点选式测量工具。

@@ -605,6 +605,93 @@ pub fn write_annotations(
                 d.set("Contents", Object::string_literal("半径测量"));
                 true
             }
+            // 图章：/Stamp + 自带外观流（双线框 + 居中文字），旋转直接烘进内容流矩阵
+            Shape::Stamp { a: p, b: q, text } => {
+                let (x0, x1) = (p.x.min(q.x), p.x.max(q.x));
+                let (y0, y1) = (p.y.min(q.y), p.y.max(q.y));
+                let (w, h) = ((x1 - x0).max(8.0), (y1 - y0).max(6.0));
+                let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                let rot = a.rot;
+                let (cos, sin) = rot.sin_cos();
+                let bw = w * cos.abs() + h * sin.abs();
+                let bh = w * sin.abs() + h * cos.abs();
+                let rgb = a.style.stroke;
+                let (r, g, b) = (
+                    rgb[0] as f32 / 255.0,
+                    rgb[1] as f32 / 255.0,
+                    rgb[2] as f32 / 255.0,
+                );
+                // 字高按章框高度自适应，长文字按宽度收一点
+                let n = text.chars().count().max(1) as f32;
+                let size = (h * 0.46).min(w / (n * 1.12)).clamp(4.0, 96.0);
+                let lw = (h * 0.05).clamp(0.8, 4.0);
+                let inset = (w.min(h) * 0.10).max(1.2);
+                let mut ops = String::new();
+                ops.push_str("q\n");
+                // 把章框中心放到旋转后 BBox 的中心，再绕中心旋转
+                ops.push_str(&format!("1 0 0 1 {:.2} {:.2} cm\n", bw * 0.5, bh * 0.5));
+                ops.push_str(&format!(
+                    "{cos:.5} {sin:.5} {:.5} {cos:.5} 0 0 cm\n",
+                    -sin
+                ));
+                ops.push_str(&format!("{r:.3} {g:.3} {b:.3} RG\n{lw:.2} w\n"));
+                ops.push_str(&format!(
+                    "{:.2} {:.2} {w:.2} {h:.2} re S\n",
+                    -w * 0.5,
+                    -h * 0.5
+                ));
+                ops.push_str(&format!(
+                    "{:.2} {:.2} {:.2} {:.2} re S\n",
+                    -w * 0.5 + inset,
+                    -h * 0.5 + inset,
+                    w - 2.0 * inset,
+                    h - 2.0 * inset
+                ));
+                let mut esc = String::new();
+                for ch in text.chars() {
+                    match ch {
+                        '(' => esc.push_str("\\("),
+                        ')' => esc.push_str("\\)"),
+                        '\\' => esc.push_str("\\\\"),
+                        _ => esc.push(ch),
+                    }
+                }
+                let tw = line_width(text, size);
+                ops.push_str("BT\n");
+                ops.push_str(&format!("/Helv {size:.2} Tf\n{r:.3} {g:.3} {b:.3} rg\n"));
+                ops.push_str(&format!("{:.2} {:.2} Td\n", -tw * 0.5, -size * 0.35));
+                ops.push_str(&format!("({esc}) Tj\nET\nQ\n"));
+                let form = Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "BBox" => vec![
+                            0.into(),
+                            0.into(),
+                            Object::Real(bw),
+                            Object::Real(bh),
+                        ],
+                        "Resources" => dictionary! {
+                            "Font" => dictionary! { "Helv" => font_ref.clone() },
+                        },
+                    },
+                    ops.into_bytes(),
+                );
+                let form_id = doc.add_object(form);
+                d.set("Subtype", Object::Name(b"Stamp".to_vec()));
+                d.set("Contents", Object::string_literal(text.as_str()));
+                d.set(
+                    "Rect",
+                    Object::Array(vec![
+                        Object::Real(cx - bw * 0.5),
+                        Object::Real(cy - bh * 0.5),
+                        Object::Real(cx + bw * 0.5),
+                        Object::Real(cy + bh * 0.5),
+                    ]),
+                );
+                d.set("AP", dictionary! { "N" => Object::Reference(form_id) });
+                true
+            }
             Shape::Coord { .. } => {
                 d.set("Subtype", Object::Name(b"FreeText".to_vec()));
                 d.set("Contents", Object::string_literal("坐标标注"));
@@ -1321,6 +1408,66 @@ mod tests {
         .expect("写回应成功");
         assert_eq!(report.written, 3, "三个测量标注都要写进去");
         assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn stamp_writes_as_stamp_with_appearance() {
+        let src = Path::new("test_bookmarks.pdf");
+        if !src.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kurisu_stamp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join("stamp.pdf");
+        let mut st = Style::default();
+        st.stroke = [200, 32, 32];
+        let item = Annotation {
+            id: 1,
+            page: 0,
+            shape: Shape::Stamp {
+                a: Pt::new(80.0, 300.0),
+                b: Pt::new(200.0, 344.0),
+                text: "已审".into(),
+            },
+            style: st,
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::default(),
+        };
+        let report = write_annotations(
+            src,
+            &dst,
+            &[item],
+            &Default::default(),
+            None,
+            &crate::symbols::SymbolLibrary::builtin(),
+            &Default::default(),
+        )
+        .expect("写回应成功");
+        assert_eq!(report.written, 1);
+        let doc = lopdf::Document::load(src).unwrap();
+        let _ = doc;
+        let out = lopdf::Document::load(&dst).unwrap();
+        let mut found = false;
+        for o in out.objects.values() {
+            if let lopdf::Object::Dictionary(d) = o {
+                if d.get(b"Subtype").ok().and_then(|x| x.as_name().ok()) == Some(b"Stamp") {
+                    found = true;
+                    assert!(d.get(b"AP").is_ok(), "图章要带外观流");
+                    let contents = d
+                        .get(b"Contents")
+                        .ok()
+                        .and_then(|x| x.as_str().ok())
+                        .map(|s| String::from_utf8_lossy(s).to_string())
+                        .unwrap_or_default();
+                    assert!(contents.contains("已审"), "内容应带章字：{contents}");
+                }
+            }
+        }
+        assert!(found, "应写出 /Stamp 注解");
     }
 
     #[test]
