@@ -1181,4 +1181,6 @@ bilinear 只抽到 1/6 的纹素，细线会闪会断，看着"糊"。
 - 第九批：文字选中/提示 toast/光标/空状态/图标纹理/搜索按键/退出与 `impl eframe::App` 搬到
   `app_ui.rs`；第十批：标签页管理、打开/换底图、页面尺寸懒加载、自带标注扫描/颜色解析
   （约 1000 行）搬到 `app_open.rs`。`main.rs` 降到约 3.06k 行；
-- 后续继续搬 `PdfApp` 字段定义、`new`/启动、少量辅助与 `console` 模块。
+- 第十一批：`PdfApp::new`（启动装配）、`poll_inbox`（单实例交接轮询）、`bench_seed`（压测/演示种子）
+  搬到 `app_init.rs`（约 600 行）。`main.rs` 降到约 2.48k 行；
+- 后续继续搬 `PdfApp` 字段定义、`console`、启动 `main()` 与纯辅助函数/类型定义。
