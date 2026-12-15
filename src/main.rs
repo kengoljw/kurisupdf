@@ -1156,6 +1156,7 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("高亮选中的 PDF 文字", "—"),
             ("给选中文字加删除线", "—"),
             ("测量结果导出 CSV", "—"),
+            ("标注清单导出 CSV（整改单）", "—"),
         ],
     ),
     (
@@ -1399,6 +1400,8 @@ pub(crate) enum Cmd {
     /// 建筑图库面板（门窗等符号）
     Symbols,
     Csv,
+    /// 导出标注清单 CSV（整改单）
+    AnnotListCsv,
     Theme,
     Settings,
     Help,
@@ -5293,6 +5296,38 @@ impl PdfApp {
         }
     }
 
+    /// 导出标注清单 CSV（整改单）：序号 / 图上编号 / 页 / 类型 / 坐标 / 测量值 / 说明。
+    fn export_annot_list_csv(&mut self) {
+        let csv = kurisupdf::annotations::annot_list_csv(
+            &self.annot.items,
+            &self.annot.scale,
+            self.annot.measure_unit,
+            self.annot.style.decimals,
+            &self.annot.seq,
+        );
+        if csv.lines().count() <= 1 {
+            self.toast("还没有可导出的标注");
+            return;
+        }
+        let name = self
+            .doc_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| format!("{}-标注清单.csv", s.to_string_lossy()))
+            .unwrap_or_else(|| "标注清单.csv".to_string());
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&name)
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, csv) {
+            Ok(_) => self.toast(format!("已导出：{}", path.display())),
+            Err(e) => self.toast(format!("导出失败：{e}")),
+        }
+    }
+
     /// 导出诊断报告（设置面板里那个按钮）。
     fn export_diagnostic(&mut self, pixels_per_point: f32) {
         let report = console::diagnostic_report(pixels_per_point);
@@ -7560,26 +7595,7 @@ fn over_floating(rects: &[Option<egui::Rect>], pos: Option<egui::Pos2>) -> bool 
 
 /// 标注类型的中文名（用于属性窗标题）。
 pub(crate) fn shape_kind_label(shape: &Shape) -> &'static str {
-    match shape {
-        Shape::Rect { .. } => "矩形",
-        Shape::Symbol { .. } => "图库符号",
-        Shape::Image { .. } => "图片",
-        Shape::Ellipse { .. } => "椭圆",
-        Shape::Line { .. } => "线段",
-        Shape::Arrow { .. } => "箭头",
-        Shape::Polyline { .. } => "折线",
-        Shape::Polygon { .. } => "多边形",
-        Shape::Label { .. } => "标签",
-        Shape::Freehand { .. } => "自由绘制",
-        Shape::Text { .. } => "文字",
-        Shape::MeasureLen { .. } => "测长",
-        Shape::MeasureArea { .. } => "测面积",
-        Shape::Dimension { .. } => "尺寸",
-        Shape::Angle { .. } => "角度",
-        Shape::Radius { .. } => "半径",
-        Shape::Coord { .. } => "坐标",
-        Shape::TextMark { kind, .. } => kind.label(),
-    }
+    kurisupdf::annotations::shape_label(shape)
 }
 
 pub(crate) fn translate_shape(shape: &mut Shape, dx: f32, dy: f32) {

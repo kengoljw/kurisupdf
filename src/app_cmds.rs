@@ -685,6 +685,14 @@ impl PdfApp {
                     Cmd::Export,
                     has_doc,
                 );
+                let has_user = self.annot.items.iter().any(|a| a.visible && !a.from_pdf);
+                item(
+                    ui,
+                    "list",
+                    "导出标注清单 CSV（整改单）…",
+                    Cmd::AnnotListCsv,
+                    has_user,
+                );
                 item(
                     ui,
                     "theme",
@@ -865,6 +873,7 @@ impl PdfApp {
                 }
             }
             Cmd::Csv => self.export_csv(),
+            Cmd::AnnotListCsv => self.export_annot_list_csv(),
             Cmd::MarkText(kind) => self.mark_text_selection(kind),
             Cmd::Shortcuts => self.show_shortcuts = true,
             Cmd::Theme => {

@@ -1092,6 +1092,146 @@ impl TextMarkKind {
     }
 }
 
+/// 形状的中文类型名（属性窗标题、CSV 清单共用）。
+pub fn shape_label(shape: &Shape) -> &'static str {
+    match shape {
+        Shape::Rect { .. } => "矩形",
+        Shape::Symbol { .. } => "图库符号",
+        Shape::Image { .. } => "图片",
+        Shape::Ellipse { .. } => "椭圆",
+        Shape::Line { .. } => "线段",
+        Shape::Arrow { .. } => "箭头",
+        Shape::Polyline { .. } => "折线",
+        Shape::Polygon { .. } => "多边形",
+        Shape::Label { .. } => "标签",
+        Shape::Freehand { .. } => "自由绘制",
+        Shape::Text { .. } => "文字",
+        Shape::MeasureLen { .. } => "测长",
+        Shape::MeasureArea { .. } => "测面积",
+        Shape::Dimension { .. } => "尺寸",
+        Shape::Angle { .. } => "角度",
+        Shape::Radius { .. } => "半径",
+        Shape::Coord { .. } => "坐标",
+        Shape::TextMark { kind, .. } => kind.label(),
+    }
+}
+
+/// CSV 字段转义：含逗号/引号/换行时加双引号并把内部引号翻倍。
+fn csv_field(s: &str) -> String {
+    let clean = s.replace('\r', " ").replace('\n', " ");
+    if clean.contains(',') || clean.contains('"') {
+        format!("\"{}\"", clean.replace('"', "\"\""))
+    } else {
+        clean
+    }
+}
+
+/// 导出**标注清单**（整改单用）：序号 / 图上编号 / 页 / 类型 / 坐标 / 测量值 / 说明。
+///
+/// 按图纸阅读顺序排（页 → 上到下 → 左到右），坐标和测量值都用当前比例尺与显示单位。
+pub fn annot_list_csv(
+    items: &[Annotation],
+    scale: &ScaleCal,
+    unit: MeasureUnit,
+    decimals: u8,
+    seq: &SeqConfig,
+) -> String {
+    let nums = seq_numbers_for(items, seq);
+    let mut rows: Vec<&Annotation> = items
+        .iter()
+        .filter(|a| a.visible && !a.from_pdf)
+        .collect();
+    rows.sort_by(|a, b| {
+        if a.page != b.page {
+            return a.page.cmp(&b.page);
+        }
+        let ka = seq_pos(a);
+        let kb = seq_pos(b);
+        kb.1.total_cmp(&ka.1)
+            .then(ka.0.total_cmp(&kb.0))
+            .then(a.id.cmp(&b.id))
+    });
+    let d = decimals as usize;
+    let mut out = String::from("\u{feff}序号,图上编号,页,类型,坐标X,坐标Y,单位,测量值,说明\n");
+    for (i, a) in rows.iter().enumerate() {
+        let center = match &a.shape {
+            Shape::Text { pos, .. } | Shape::Label { pos, .. } => *pos,
+            Shape::Coord { p } => *p,
+            shape => {
+                let (min, max) = shape.bounds();
+                Pt::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5)
+            }
+        };
+        let cx = pt_to_units(scale.mm_per_pt, unit, center.x);
+        let cy = pt_to_units(scale.mm_per_pt, unit, center.y);
+        let tag = nums
+            .get(&a.id)
+            .map(|n| seq.format.render(*n).trim().to_owned())
+            .unwrap_or_default();
+        let (value, unit_txt) = match &a.shape {
+            Shape::Angle { a: pa, b: pb, c: pc } => (
+                format!("{:.1}", angle_between(*pa, *pb, *pc).to_degrees()),
+                "°".to_string(),
+            ),
+            Shape::Radius { center, on } => (
+                format!("{:.*}", d, pt_to_units(scale.mm_per_pt, unit, center.dist(on))),
+                unit.label().to_string(),
+            ),
+            Shape::Coord { p } => (
+                format!(
+                    "X={:.*} Y={:.*}",
+                    d,
+                    pt_to_units(scale.mm_per_pt, unit, p.x),
+                    d,
+                    pt_to_units(scale.mm_per_pt, unit, p.y)
+                ),
+                unit.label().to_string(),
+            ),
+            shape if matches!(
+                shape,
+                Shape::MeasureArea { .. }
+                    | Shape::Polygon { .. }
+                    | Shape::Rect { .. }
+                    | Shape::Ellipse { .. }
+            ) && shape_area_pt2(shape).is_some() => {
+                let area = shape_area_pt2(shape).unwrap_or(0.0);
+                (
+                    format!("{:.*}", d, pt2_to_units(scale.mm_per_pt, unit, area)),
+                    format!("{}²", unit.label()),
+                )
+            }
+            shape if shape_length_pt(shape).is_some() => {
+                let l = shape_length_pt(shape).unwrap_or(0.0);
+                (
+                    format!("{:.*}", d, pt_to_units(scale.mm_per_pt, unit, l)),
+                    unit.label().to_string(),
+                )
+            }
+            _ => (String::new(), String::new()),
+        };
+        let note = if a.shape.is_text() {
+            seq_text(a, seq, &nums)
+        } else {
+            a.content.clone()
+        };
+        out.push_str(&format!(
+            "{},{},{},{},{:.*},{:.*},{},{},{}\n",
+            i + 1,
+            csv_field(&tag),
+            a.page + 1,
+            shape_label(&a.shape),
+            d,
+            cx,
+            d,
+            cy,
+            unit_txt,
+            csv_field(&value),
+            csv_field(&note),
+        ));
+    }
+    out
+}
+
 /// 两点对顶点 `b` 张成的夹角（弧度，0..π）。
 ///
 /// `a`、`c` 的先后不影响大小（取绝对值），画面上标的就是这个内角。
@@ -4246,6 +4386,42 @@ mod tests {
         assert!(csv.contains("半径,10.0,mm"), "半径行缺失：{csv}");
         assert!(csv.contains("坐标,5.0,mm"), "坐标行缺失：{csv}");
         assert!(csv.contains("Y=10.0 mm"), "坐标 Y 应写在说明里：{csv}");
+    }
+
+    #[test]
+    fn annot_list_csv_has_numbering_coords_and_values() {
+        let mut st = AnnotStore::new();
+        st.scale.mm_per_pt = 0.5;
+        st.seq.enabled = true;
+        st.add(
+            0,
+            Shape::Text {
+                pos: Pt::new(20.0, 40.0),
+                text: "要改".into(),
+            },
+            Style::default(),
+        );
+        st.add(
+            0,
+            Shape::MeasureArea {
+                points: vec![
+                    Pt::new(0.0, 0.0),
+                    Pt::new(100.0, 0.0),
+                    Pt::new(100.0, 60.0),
+                    Pt::new(0.0, 60.0),
+                ],
+                bulges: vec![0.0; 4],
+            },
+            Style::default(),
+        );
+        let csv = annot_list_csv(&st.items, &st.scale, MeasureUnit::Mm, 1, &st.seq);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3, "表头 + 2 行：{csv}");
+        assert!(lines[0].contains("图上编号"), "表头缺列：{}", lines[0]);
+        assert!(csv.contains("文字,10.0,20.0,,,① 要改"), "文字行不对：{csv}");
+        // 面积 100x60pt × 0.5mm/pt = 50x30mm = 1500mm²
+        assert!(csv.contains("测面积,"), "面积行缺失：{csv}");
+        assert!(csv.contains("mm²,1500.0,"), "面积值不对：{csv}");
     }
 
     #[test]
