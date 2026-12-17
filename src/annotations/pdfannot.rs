@@ -1,6 +1,6 @@
 use super::*;
 
-/// 绕中心点旋转一个点（PDF 坐标，角度为弧度，y 轴向下 → 正角即视觉顺时针）。
+/// 绕中心旋转一个点（弧度，y 轴向下 → 正角为视觉顺时针）。
 pub fn rotate_pt(p: Pt, c: Pt, ang: f32) -> Pt {
     if ang == 0.0 {
         return p;
@@ -11,9 +11,7 @@ pub fn rotate_pt(p: Pt, c: Pt, ang: f32) -> Pt {
     Pt::new(c.x + dx * co - dy * s, c.y + dx * s + dy * co)
 }
 
-/// 自动编号：算出每条文字/标签的序号（供界面和写回共用）。
-///
-/// 编号不存进标注，每次按当前设置算——删一条、拖一条，号自己接上。
+/// 自动编号：按当前设置计算每条文字/标签的序号（不存进标注，增删后自动接上）。
 pub fn seq_numbers_for(
     items: &[Annotation],
     seq: &SeqConfig,
@@ -27,7 +25,7 @@ pub fn seq_numbers_for(
         .filter(|a| a.visible && a.style.seq && a.shape.is_text())
         .collect();
     match seq.order {
-        // 按图上位置：先上后下、先左后右（PDF 的 y 向上，所以"上面"是 y 大的）
+        // 先上后下、先左后右（y 向上，上面是 y 大的）
         SeqOrder::Position => list.sort_by(|a, b| {
             if a.page != b.page {
                 return a.page.cmp(&b.page);
@@ -49,7 +47,7 @@ pub fn seq_numbers_for(
     out
 }
 
-/// 这一条带序号的实际文字。
+/// 这一条带序号的实际显示文字。
 pub fn seq_text(
     a: &Annotation,
     seq: &SeqConfig,
@@ -62,7 +60,7 @@ pub fn seq_text(
     }
 }
 
-/// 自动编号排序用的位置：优先用文字框的左上角，其它形状用包围盒中心。
+/// 自动编号排序位置：文字/标签用 pos，其它用包围盒中心。
 pub(super) fn seq_pos(a: &Annotation) -> (f32, f32) {
     match &a.shape {
         Shape::Label { pos, .. } | Shape::Text { pos, .. } => (pos.x, pos.y),
@@ -74,7 +72,7 @@ pub(super) fn seq_pos(a: &Annotation) -> (f32, f32) {
 }
 
 pub(super) fn shape_hit(shape: &Shape, font_size: f32, pt: Pt, tol: f32) -> bool {
-    // 文字/标签：按估算的文字框命中（整块可点，否则几乎选不中）
+    // 文字/标签按估算文字框整块命中
     if let Some((a, b)) = shape.text_box(font_size) {
         let (min_x, max_x) = (a.x.min(b.x), a.x.max(b.x));
         let (min_y, max_y) = (a.y.min(b.y), a.y.max(b.y));
@@ -92,7 +90,6 @@ pub(super) fn shape_hit(shape: &Shape, font_size: f32, pt: Pt, tol: f32) -> bool
                 || point_in_polygon(points, pt)
         }
         Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
-            // 对弧线采样后判断到折线的最近距离
             Shape::sample_arc(*a, *b, *bulge)
                 .windows(2)
                 .any(|w| dist_point_segment(w[0], w[1], pt) <= tol)
@@ -114,7 +111,7 @@ pub(super) fn shape_hit(shape: &Shape, font_size: f32, pt: Pt, tol: f32) -> bool
     }
 }
 
-/// 粗略估算文字的宽高（PDF 点）。中日韩字符按 1 个字号宽，其余按 0.6。
+/// 估算文字宽高（PDF 点）：CJK 按 1 个字号宽，其余按 0.6。
 pub(super) fn text_extent(text: &str, font_size: f32) -> (f32, f32) {
     let mut w: f32 = 0.0;
     let mut lines = 1.0f32;
@@ -137,7 +134,6 @@ pub(super) fn text_extent(text: &str, font_size: f32) -> (f32, f32) {
     (w.max(font_size * 0.5), lines * font_size * 1.25)
 }
 
-/// 射线法判断点是否在多边形内部（用顶点，忽略弧线）。
 fn point_in_polygon(points: &[Pt], p: Pt) -> bool {
     if points.len() < 3 {
         return false;
@@ -158,7 +154,6 @@ fn point_in_polygon(points: &[Pt], p: Pt) -> bool {
     inside
 }
 
-/// 把一个 PDF 标注转换为内部模型。
 /// PDF 自带标注的显示方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdfAnnotKind {
@@ -172,10 +167,7 @@ pub enum PdfAnnotKind {
     Text,
 }
 
-/// 决定某类 PDF 标注怎么显示。
-///
-/// 只显示页面上本来就能看到的标记；链接、表单控件之类的不是可见内容，
-/// 一旦按矩形画出来，整页目录全是黑框，页面就没法看了。
+/// 只显示页面本就可见的标记；链接/表单等若按矩形绘制，整页目录会变成黑框。
 pub fn classify_pdf_annot(t: PdfPageAnnotationType) -> PdfAnnotKind {
     match t {
         PdfPageAnnotationType::Square | PdfPageAnnotationType::Circle => PdfAnnotKind::Rect,
@@ -188,16 +180,8 @@ pub fn classify_pdf_annot(t: PdfPageAnnotationType) -> PdfAnnotKind {
     }
 }
 
-/// 读注释颜色，绕开 pdfium-render 0.9.6 的坏兜底。
-///
-/// `PdfPageAnnotation::stroke_color()/fill_color()` 在 `FPDFAnnot_GetColor()` 失败时
-/// （有 /AP 外观流的标注就会失败），会把 **注释句柄强转成 FPDF_PAGEOBJECT** 再调
-/// `FPDFPageObj_GetStrokeColor()`。注释对象和页面对象内存布局不同，pdfium 会把
-/// `[annot+0x18]` 当颜色状态指针读 —— 那是个无关字段，非空时读 `+0x14` 就崩
-/// （`pdfium.dll+0x20843`，退出码 0xC000041D）。见 ROOTCAUSE-annot-color-typeconfusion.md。
-///
-/// 所以：有外观对象时从**真正的页面对象**读颜色；没有外观流时 `FPDFAnnot_GetColor()`
-/// 必然成功，这时才走 `stroke_color()/fill_color()`。
+/// 读注解颜色，绕开 pdfium-render 0.9.6 的坏兜底（把注解句柄当页面对象取色会导致类型混淆崩溃）。
+/// 有外观对象时从页面对象读色；无外观流时注解颜色接口才可靠。
 fn pdf_annot_color(annot: &PdfPageAnnotation<'_>) -> Option<[u8; 3]> {
     use pdfium_render::prelude::{
         PdfPageAnnotationCommon, PdfPageObjectCommon, PdfPageObjectsCommon,
@@ -213,17 +197,8 @@ fn pdf_annot_color(annot: &PdfPageAnnotation<'_>) -> Option<[u8; 3]> {
     Some([c.red(), c.green(), c.blue()])
 }
 
-/// 一条 PDF 标注的样式/几何（直接从对象字典读）。
-///
-/// **为什么自己读**：
-/// - PDFium 的 `FPDFAnnot_GetColor` 对"带外观流"的标注（高亮、FreeText、Polygon
-///   几乎都有 AP）直接返回失败，官方说让你去解析外观流；pdfium-render 的回退
-///   更糟——把标注句柄当页面对象取颜色，读出来是黑色。用户看到"高亮全变灰"。
-/// - Polygon / PolyLine / Ink 的顶点在 pdfium-render 里没有方便的高层接口，
-///   结果就是复杂形状只剩一个外框。
-///
-/// `/C`、`/IC`、`/Vertices`、`/InkList`、`/BS`、`/CA`、`/Rect` 都在对象字典里，
-/// 一次 lopdf 解析全拿到；没有对应信息时再回退到 pdfium。
+/// 一条 PDF 标注的样式/几何，优先从对象字典直读（/C、/IC、/Vertices、/InkList、/BS、/CA、/Rect），
+/// 避开 pdfium 对带 /AP 标注取色失败及复杂形状缺顶点接口的问题；缺失时回退 pdfium。
 #[derive(Clone, Debug, Default)]
 pub struct PdfAnnotInfo {
     /// /C 描边色
@@ -240,8 +215,7 @@ pub struct PdfAnnotInfo {
     pub verts: Vec<(f32, f32)>,
     /// /InkList（Ink，可能多笔）
     pub ink: Vec<Vec<(f32, f32)>>,
-    /// 外观流用 /BM /Multiply 绘制（建筑图上的色块几乎都这样：
-    /// 颜色乘到底图上，底图线条仍然透出来，而不是把线条盖住）
+    /// 外观流用 /BM /Multiply 绘制（颜色乘到底图上，底图线条仍透出）
     pub multiply: bool,
     /// 外观流里的 /ca、/CA（0..1）
     pub ap_alpha: Option<f32>,
@@ -283,8 +257,7 @@ fn points_of(o: &lopdf::Object) -> Vec<(f32, f32)> {
     out
 }
 
-/// 顺着 /AP → /N → /Resources → /ExtGState 找混合模式和不透明度。
-/// 只认一层（这些条目的外观流都是一层 ExtGState）。
+/// 沿 /AP → /N → /Resources → /ExtGState 找混合模式和不透明度（只认一层）。
 fn ap_props(doc: &lopdf::Document, dict: &lopdf::Dictionary) -> (bool, Option<f32>) {
     let resolve = |o: &lopdf::Object| -> Option<lopdf::Object> {
         match o {
@@ -336,15 +309,15 @@ fn ap_props(doc: &lopdf::Document, dict: &lopdf::Dictionary) -> (bool, Option<f3
     (multiply, alpha)
 }
 
-/// 一页的标注信息 + 这页的 /Rotate。
+/// 一页的标注信息 + /Rotate。
 #[derive(Clone, Debug, Default)]
 pub struct PageAnnots {
-    /// /Rotate（0/90/180/270）。页面显示时会转，标注坐标也要跟着转。
+    /// /Rotate（0/90/180/270）；页面显示旋转时标注坐标也需同步转换。
     pub rotate: u16,
     pub annots: Vec<PdfAnnotInfo>,
 }
 
-/// 读整份 PDF 的标注信息，按页分组、按 /Annots 顺序。
+/// 读取整份 PDF 标注，按页分组并保留 /Annots 顺序。
 pub fn read_annot_info(path: &std::path::Path) -> Option<Vec<PageAnnots>> {
     let doc = lopdf::Document::load(path).ok()?;
     let pages = doc.get_pages();
@@ -433,7 +406,6 @@ pub(super) fn convert_pdf_annotation(
 ) -> Option<Annotation> {
     use pdfium_render::prelude::PdfPageAnnotationCommon;
 
-    // 矩形：优先用字典里的 /Rect（和 pdfium 的一致，但少一次库调用）
     let (left, bottom, right, top) = match info.and_then(|i| i.rect) {
         Some([l, b, r, t]) => (l, b, r, t),
         None => {
@@ -458,9 +430,8 @@ pub(super) fn convert_pdf_annotation(
         .unwrap_or(255);
     let width = info.and_then(|i| i.width).unwrap_or(1.0).max(0.1);
 
-    // 页面 /Rotate：标注字典里的坐标是**未旋转页面**的坐标，而界面用的是
-    // 旋转后的显示坐标（page_dims）。不转的话，/Rotate 270 的图纸上标注
-    // 会整体错位、角度也不对。显示尺寸 (dw,dh) 已知时反推未旋转尺寸。
+    // 标注字典坐标是未旋转页面的；界面用旋转后的显示坐标，需按 /Rotate 转换。
+    // 显示尺寸 (dw,dh) 已知时反推未旋转尺寸。
     let (dw, dh) = if disp_size.0 > 1.0 && disp_size.1 > 1.0 {
         disp_size
     } else {
@@ -518,13 +489,11 @@ pub(super) fn convert_pdf_annotation(
     };
 
     let shape = match annot.annotation_type() {
-        // 方形/圆：/IC 是内填色（不透明或按 /CA 半透明），不能只画外框
         PdfPageAnnotationType::Square => rect_shape,
         PdfPageAnnotationType::Circle => Shape::Ellipse {
             a: Pt::new(left, bottom),
             b: Pt::new(right, top),
         },
-        // 多边形/折线/墨迹：按真实顶点画，别只给外框
         PdfPageAnnotationType::Polygon if verts.len() >= 3 => Shape::polygon(verts),
         PdfPageAnnotationType::Polyline if verts.len() >= 2 => Shape::polyline(verts),
         PdfPageAnnotationType::Line => {
@@ -541,13 +510,11 @@ pub(super) fn convert_pdf_annotation(
             }
         }
         PdfPageAnnotationType::Ink if ink.len() >= 2 => Shape::Freehand { points: ink },
-        // 文本标记类：作者本意就是给文字加底色/下划线，用半透明色块近似
         PdfPageAnnotationType::Highlight
         | PdfPageAnnotationType::Underline
         | PdfPageAnnotationType::Squiggly
         | PdfPageAnnotationType::Strikeout => {
-            // 高亮在 PDF 里是"黄色 + 正片叠底"：黄色盖在白底还是黄，盖在黑字上
-            // 字仍是黑（和 Acrobat / XChange 一样）。用 Multiply 才不糊字。
+            // 高亮用 Multiply：盖住黑字时字仍是黑，与 Acrobat 一致。
             style.fill = Some(color);
             style.fill_alpha = 255;
             style.fill_blend = BlendMode::Multiply;
@@ -555,8 +522,7 @@ pub(super) fn convert_pdf_annotation(
             rect_shape
         }
         PdfPageAnnotationType::Text | PdfPageAnnotationType::FreeText => {
-            // FreeText：/C 是**底色**（浅黄），不是文字颜色。文字按黑色画，
-            // 底色填在文字后面——这样和 Acrobat / XChange 看到的一致。
+            // FreeText 的 /C 是底色而非文字颜色，文字按黑色绘制。
             if let Some(c) = info.and_then(|i| i.stroke) {
                 style.fill = Some(c);
                 style.fill_alpha = 255;
@@ -571,13 +537,10 @@ pub(super) fn convert_pdf_annotation(
                 },
             }
         }
-        // 其他类型（Stamp、Caret、Redact…）：至少把位置画出来，不要静默丢掉
         _ => rect_shape,
     };
 
-    // 有内填色的形状：/IC 是填充，/CA（或外观流里的 ca）是透明度。
-    // 外观流常用 /BM /Multiply：建筑图上的色块要乘到底图上，底图线条透出来，
-    // 而不是被色块盖死——所以这里也照 Multiply 画。
+    // 有内填色的形状：/IC 是填充，/CA 是透明度；外观流常用 /BM /Multiply。
     if fill.is_some()
         && matches!(
             shape,

@@ -1,40 +1,26 @@
 //! 配色：浅栗色主题（默认）+ 深栗色（夜间）。
-//!
-//! - **浅栗色（默认）**：旧纸／栗壳的暖褐。面板浅栗，画布略深一档，
-//!   强调色是赭栗（liver chestnut），文字深褐。适合白天看图纸。
-//! - **深栗色**：同样的栗色系压暗，强调色提亮成浅栗，夜里不刺眼。
-//!
 //! 只在 `apply()` 里改，界面代码不出现任何具体色值。
 
 use eframe::egui;
 
-/// 浅栗底色（画布）：原色朝白混 50%
 const LIGHT_CANVAS: egui::Color32 = paler(egui::Color32::from_rgb(0xD9, 0xC3, 0xAC), PALE);
-/// 浅栗面板
 const LIGHT_PANEL: egui::Color32 = paler(egui::Color32::from_rgb(0xE7, 0xD3, 0xBE), PALE);
-/// 浅栗弹窗
 const LIGHT_WINDOW: egui::Color32 = paler(egui::Color32::from_rgb(0xF3, 0xE6, 0xD8), PALE);
-/// 赭栗强调色（浅色主题，不调淡，保证图标/选中够醒目）
 const CHESTNUT_DEEP: egui::Color32 = egui::Color32::from_rgb(0x9C, 0x4A, 0x28);
 const CHESTNUT_LINK: egui::Color32 = egui::Color32::from_rgb(0x86, 0x5A, 0x2C);
 
-/// 深栗底色（画布）
 const DARK_CANVAS: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x13, 0x10);
-/// 深栗强调色（深色主题里提亮，保证在暗底上看得清）
 const CHESTNUT_BRIGHT: egui::Color32 = egui::Color32::from_rgb(0xC8, 0x7A, 0x4E);
 const CHESTNUT_AMBER: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xA0, 0x6A);
 
-/// 单通道朝白色混 `n/8`。
 const fn mix_white(v: u8, n: u32) -> u8 {
     (((v as u32) * (8 - n) + 255 * n) / 8) as u8
 }
 
-/// 把颜色整体调淡：`n = 4` 就是"再淡 50%"。
 const fn paler(c: egui::Color32, n: u32) -> egui::Color32 {
     egui::Color32::from_rgb(mix_white(c.r(), n), mix_white(c.g(), n), mix_white(c.b(), n))
 }
 
-/// 浅栗色要整体调淡的档位（0 = 原样，4 = 淡 50%，8 = 纯白）。
 const PALE: u32 = 4;
 
 pub fn apply(ctx: &egui::Context, dark: bool) {
@@ -153,8 +139,7 @@ fn visuals_dark() -> egui::Visuals {
     v
 }
 
-/// 画布上的渲染提示块：背景 / 边框 / 主文字 / 副文字。
-/// 按主题分支，深色模式下不再出现亮白贴片。
+/// 画布渲染提示块颜色（按主题分支，深色下不能出现亮白贴片）。
 pub fn hint_bg(dark: bool) -> egui::Color32 {
     if dark {
         egui::Color32::from_rgba_unmultiplied(0x3A, 0x2C, 0x23, 246)
@@ -187,7 +172,6 @@ pub fn hint_subtext(dark: bool) -> egui::Color32 {
     }
 }
 
-/// 渲染转圈的白底：浅色模式是纯白，深色模式用深栗色。
 pub fn spinner_bg(dark: bool) -> egui::Color32 {
     if dark {
         egui::Color32::from_rgb(0x2C, 0x20, 0x1A)
@@ -196,7 +180,6 @@ pub fn spinner_bg(dark: bool) -> egui::Color32 {
     }
 }
 
-/// 画布右上角「清晰化中…」小徽标的底色。
 pub fn region_hint_bg(dark: bool) -> egui::Color32 {
     if dark {
         egui::Color32::from_rgba_unmultiplied(0x3A, 0x2C, 0x23, 230)
@@ -205,7 +188,6 @@ pub fn region_hint_bg(dark: bool) -> egui::Color32 {
     }
 }
 
-/// 「清晰化中…」小徽标的文字色。
 pub fn region_hint_text(dark: bool) -> egui::Color32 {
     if dark {
         egui::Color32::from_rgb(0xE8, 0xD6, 0xB8)
@@ -214,7 +196,6 @@ pub fn region_hint_text(dark: bool) -> egui::Color32 {
     }
 }
 
-/// 自动保存失败提示条的底色。
 pub fn error_bg(dark: bool) -> egui::Color32 {
     if dark {
         egui::Color32::from_rgba_unmultiplied(0x2C, 0x20, 0x1A, 230)
@@ -223,7 +204,6 @@ pub fn error_bg(dark: bool) -> egui::Color32 {
     }
 }
 
-/// 自动保存失败提示条的文字色。
 pub fn error_text(dark: bool) -> egui::Color32 {
     if dark {
         egui::Color32::from_rgb(0xFF, 0xB0, 0xA6)
@@ -232,14 +212,12 @@ pub fn error_text(dark: bool) -> egui::Color32 {
     }
 }
 
-/// 面板底色（给窗口标题栏用）。
 pub fn panel_rgb(dark: bool) -> (u8, u8, u8) {
     let v = if dark { visuals_dark() } else { visuals_light() };
     let c = v.panel_fill;
     (c.r(), c.g(), c.b())
 }
 
-/// 正文色（给窗口标题栏文字用）。
 pub fn text_rgb(dark: bool) -> (u8, u8, u8) {
     let v = if dark { visuals_dark() } else { visuals_light() };
     let c = v.override_text_color.unwrap_or(egui::Color32::WHITE);
@@ -301,7 +279,7 @@ mod tests {
             let min = r.min(g).min(b);
             let d = max - min;
             if d < 1.0 {
-                return 0.0; // 无彩色
+                return 0.0;
             }
             let h = if (max - r).abs() < 0.5 {
                 60.0 * (((g - b) / d) % 6.0)
@@ -326,8 +304,7 @@ mod tests {
             }
         }
     }
-    /// P1-5 回归：提示块文字与背景在深/浅两套主题下都达 WCAG AA；
-    /// 深色提示背景必须是暗色，不能是亮白贴片。
+    /// 回归：提示块文字/背景在深/浅主题均达 WCAG AA，深色背景必须是暗色。
     #[test]
     fn hint_colors_are_readable_in_both_themes() {
         for dark in [false, true] {
@@ -355,8 +332,7 @@ mod tests {
             contrast(spinner_bg(true), visuals_dark().extreme_bg_color) < 3.0,
             "深色转圈底色不能是刺眼的亮色"
         );
-        // R-4 回归：「清晰化中…」徽标与自动保存失败提示条在两套主题下都要清晰，
-        // 深色模式下不能再出现写死浅底或写死黑底。
+        // 回归：徽标与自动保存失败提示条在两套主题下都要清晰，深色模式不能写死浅底/黑底。
         for dark in [false, true] {
             assert!(
                 contrast(region_hint_text(dark), region_hint_bg(dark)) >= 4.5,

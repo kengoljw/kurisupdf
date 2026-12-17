@@ -1,9 +1,5 @@
-//! AcroForm 表单填写面板与画布覆盖层（12.6）。
-//!
-//! 交互模型：页面只读渲染，打开「表单填写」后把字段值以 egui 覆盖层画在页面上
-//! （PDFium 的只读渲染不画 Widget 注释，覆盖层也顺便解决了中文显示）；
-//! 点页面上的字段或面板里的条目选中右侧编辑；修改只动内存模型，
-//! 按「保存」（Ctrl+S）或「另存为新 PDF」时才把值写回内存工作副本并落盘。
+//! AcroForm 表单填写面板与画布覆盖层。
+//! 页面只读渲染，字段用 egui 覆盖层绘制；修改只动内存模型，按 Ctrl+S 或「另存为」才写回落盘。
 
 use crate::PdfApp;
 use eframe::egui;
@@ -38,8 +34,7 @@ impl PdfApp {
         }
     }
 
-    /// 表单填写需要 lopdf 工作副本；没有就按原文件（/加密密码）建一份。
-    /// 只改内存，不标脏，直到用户真的修改字段。
+    /// 表单填写需要 lopdf 工作副本；没有就按原文件（/加密密码）建一份，只改内存、不标脏。
     pub(crate) fn ensure_working_for_forms(&mut self) -> bool {
         if self.working.is_some() {
             return true;
@@ -61,8 +56,7 @@ impl PdfApp {
         }
     }
 
-    /// 把表单模型里的修改写回内存工作副本（生成外观流并标脏）。
-    /// 返回 `Ok(true)` 表示确实写了东西。失败时不改 `forms_dirty`。
+    /// 把表单修改写回内存工作副本并标脏；返回 Ok(true) 表示确实写了东西，失败不改 forms_dirty。
     pub(crate) fn flush_forms_to_working(&mut self) -> Result<bool, String> {
         if !self.forms_dirty {
             return Ok(false);
@@ -124,7 +118,6 @@ impl PdfApp {
         for (fi, field) in self.forms.iter().enumerate() {
             let selected = self.form_selected == Some(fi);
             if !field.kind.editable() {
-                // 按钮/签名只轻轻标一下位置，不装成可编辑
                 for w in &field.widgets {
                     let Some(r) = self.form_widget_screen_rect(w, avail) else { continue };
                     if !r.intersects(avail) || r.width() < 1.0 || r.height() < 1.0 {

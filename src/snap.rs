@@ -1,17 +1,5 @@
-//! 像素吸附：把端点吸到页面位图上"看起来是线"的位置。
-//!
-//! **全分辨率**：直接在渲染好的页面图（`ColorImage`）上找工作，不做降采样。
-//! 早期版本先把页面缩到 ≤1400px 灰度图再找梯度，误差 = `页面宽pt/1400`；
-//! 对 A0 图纸约有 1.7pt（图纸上 0.6mm）的偏差，标定比例尺时肉眼就能看出来。
-//!
-//! 算法：
-//! 1. 在指针周围 `radius_px`（屏幕像素换算成图内像素）内用中心差分找梯度最强的像素；
-//! 2. 沿梯度方向 ±3px 采样亮度，找**最暗处**——那是细线的中心（尺寸线、墙线都是细暗线）；
-//!    找不到明显更暗的点就退化成"边缘的 50% 交叉点"（大色块边界）；
-//! 3. 用抛物线插值把结果精到亚像素。
-//!
-//! 坐标约定：外部传归一化坐标 `(u, v)`，u 向右、v **向下**（与图像一致）；
-//! 像素 `(x, y)` 的中心在 `(x + 0.5, y + 0.5)`。
+//! 像素吸附：在全分辨率页面位图上定位细线中心并抛物线插值到亚像素。
+//! 坐标约定：外部归一化 `(u, v)`，u 向右、v 向下；像素 `(x, y)` 中心在 `(x + 0.5, y + 0.5)`。
 
 use eframe::egui;
 
@@ -31,7 +19,6 @@ impl<'a> PageSampler<'a> {
     #[inline]
     fn store(&self, x: usize, y: usize) -> f32 {
         let p = self.img.pixels()[y * self.w + x];
-        // 亮度（sRGB 近似）
         (p.r() as f32 * 0.299 + p.g() as f32 * 0.587 + p.b() as f32 * 0.114) as f32
     }
 
@@ -54,9 +41,7 @@ impl<'a> PageSampler<'a> {
         top * (1.0 - fy) + bot * fy
     }
 
-    /// 全分辨率吸附：返回亚像素归一化坐标。
-    ///
-    /// `min_grad` 是梯度阈值（亮度差，0..=255 尺度），用来滤掉纸面噪点。
+    /// 全分辨率吸附，返回亚像素归一化坐标；`min_grad` 为梯度阈值（0..=255）滤掉噪点。
     pub fn nearest_line_center(
         &self,
         u: f32,
@@ -67,7 +52,6 @@ impl<'a> PageSampler<'a> {
         if self.w < 4 || self.h < 4 {
             return None;
         }
-        // 光标在"像素中心"空间的坐标
         let cx = u * self.w as f32 - 0.5;
         let cy = v * self.h as f32 - 0.5;
         let r = radius_px.clamp(1.0, 24.0).round() as i32;
@@ -93,7 +77,7 @@ impl<'a> PageSampler<'a> {
                 if g < min_grad {
                     continue;
                 }
-                // 更陡优先；差不多陡（±8）时取离光标更近的
+                // 更陡优先；差不多陡时取离光标更近的
                 let better = match best {
                     None => true,
                     Some((bg, bd, ..)) => g > bg + 8.0 || (g > bg - 8.0 && d2 < bd),
@@ -111,7 +95,7 @@ impl<'a> PageSampler<'a> {
         }
         // 指向"更亮的一侧"
         let (ux, uy) = (gx / glen, gy / glen);
-        // 沿梯度方向采样亮度剖面：t=0 是梯度最强的像素（线的肩部）
+        // 沿梯度方向采样亮度剖面：t=0 是线的肩部
         const STEP: f32 = 0.25;
         const REACH: f32 = 3.0;
         let mut profile: Vec<(f32, f32)> = Vec::new();
@@ -123,7 +107,7 @@ impl<'a> PageSampler<'a> {
         let mid = profile.len() / 2;
         let l0 = profile[mid].1;
 
-        // 1) 细暗线：剖面里存在明显更暗的核心 → 取最暗处（再抛物线精修）
+        // 细暗线：存在明显更暗核心时取最暗处
         let (t_min, l_min) = profile
             .iter()
             .copied()
@@ -142,7 +126,7 @@ impl<'a> PageSampler<'a> {
                 }
             }
         } else {
-            // 2) 大色块边界：取 50% 交叉点（两侧亮度均值的中点）
+            // 大色块边界：取 50% 交叉点
             let l_far = profile[0].1;
             let l_close = profile[profile.len() - 1].1;
             let half = (l_far + l_close) * 0.5;
@@ -213,14 +197,14 @@ mod tests {
         let (u, v) = nearest_line_center(&image, 8.0 / 24.0, 4.0 / 8.0, 6.0, 40.0).unwrap();
         let x = u * 24.0 - 0.5;
         let y = v * 8.0 - 0.5;
-        // 最暗在 index 11（中心 11.5）→ 容差半个像素
+        // 最暗在 index 11（中心 11.5）
         assert!((x - 11.0).abs() < 0.6, "x={x}");
         assert!((y - 4.0).abs() < 1.0, "y={y}");
     }
 
     #[test]
     fn subpixel_edge_lands_between_pixels() {
-        // 左黑右白，边界在 x=12（第 12 列开始变白）
+        // 左黑右白，边界在 x=12
         let mut rows: Vec<Vec<u8>> = Vec::new();
         for _ in 0..8 {
             let mut row = vec![255u8; 24];
@@ -256,7 +240,6 @@ mod tests {
         let image = img(&refs);
         // 光标在左边远处，半径 3px 够不到 30 列
         assert!(nearest_line_center(&image, 5.0 / 40.0, 0.5, 3.0, 40.0).is_none());
-        // 半径放大就能吸上
         let (u, _) = nearest_line_center(&image, 25.0 / 40.0, 0.5, 8.0, 40.0).unwrap();
         let x = u * 40.0 - 0.5;
         assert!((x - 30.0).abs() < 0.6, "x={x}");
@@ -274,7 +257,6 @@ mod tests {
         }
         let refs: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
         let image = img(&refs);
-        // 光标故意偏一点
         let (u, v) = nearest_line_center(&image, 12.6 / n as f32, 12.1 / n as f32, 6.0, 40.0).unwrap();
         let (x, y) = (u * n as f32 - 0.5, v * n as f32 - 0.5);
         assert!((x - y).abs() < 1.0, "应落在对角线上：({x}, {y})");

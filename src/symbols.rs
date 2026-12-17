@@ -1,16 +1,10 @@
-//! 建筑图库（符号库）——**接口预留**，供后续阶段接上 UI 与写回。
-//!
-//! 目标：把建筑制图里反复出现的符号（门、窗、楼梯、洁具、家具、标高、索引号…）
-//! 做成可拖放的图块。放上去之后仍然是**矢量标注**：能缩放、旋转、改颜色，
-//! 也能写回 PDF（和普通标注走同一条烘焙路径）。
-//!
-//! 当前阶段只落数据模型与几何（都有单元测试），不接 UI：
+//! 建筑图库（符号库）：符号定义、归一化几何与放置/捕获/存取。
+//! 放置后仍为矢量标注，可缩放、旋转、改色并写回 PDF。
 
 use serde::{Deserialize, Serialize};
 
 use crate::annotations::Pt;
 
-/// 符号分类（图库面板按它分组）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SymbolCategory {
     Door,
@@ -49,8 +43,7 @@ impl SymbolCategory {
     ];
 }
 
-/// 一条路径。坐标是**归一化**的（0..1，左下角为原点，和 PDF 的 y 向上一致），
-/// 放置时按目标矩形的宽高拉伸，所以同一份符号能用在任意图幅上。
+/// 归一化路径（0..1，左下原点，y 向上）；放置时按目标矩形拉伸。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SymbolPath {
     pub points: Vec<(f32, f32)>,
@@ -76,13 +69,11 @@ impl SymbolPath {
     }
 }
 
-/// 符号里自带的文字（例如门的编号、洁具的规格）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SymbolText {
-    /// 归一化位置
     pub at: (f32, f32),
     pub text: String,
-    /// 字号相对符号高度的比例
+    /// 字号相对符号高度的比例。
     #[serde(default = "default_text_ratio")]
     pub size_ratio: f32,
 }
@@ -91,8 +82,7 @@ fn default_text_ratio() -> f32 {
     0.12
 }
 
-/// 校验符号 id：只允许字母、数字、`-`、`_`，长度 1–64。
-/// 返回规范化后的 id（去掉首尾空白）。
+/// 校验并规范化符号 id：仅允许字母/数字/-/_，长度 1–64。
 pub fn sanitize_id(id: &str) -> Result<&str, String> {
     let id = id.trim();
     if id.is_empty()
@@ -106,7 +96,6 @@ pub fn sanitize_id(id: &str) -> Result<&str, String> {
     Ok(id)
 }
 
-/// 一个图库符号。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SymbolDef {
     pub id: String,
@@ -121,7 +110,7 @@ pub struct SymbolDef {
 }
 
 impl SymbolDef {
-    /// 是否在建制图里通常需要按比例缩放（门宽、洁具等按实际尺寸）。
+    /// 该类是否通常需按实际尺寸缩放（门宽、洁具等）。
     pub fn is_scale_sensitive(&self) -> bool {
         matches!(
             self.category,
@@ -132,13 +121,8 @@ impl SymbolDef {
         )
     }
 
-    /// 把图纸上选中的标注「抽」成一个符号定义。
-    ///
-    /// 用途：图纸上画得好的一个门窗画法，直接存进图库，以后别的图纸也能用。
-    ///
-    /// 归一化到 0..1（y 向上），所以同一份符号在任何尺寸、任何比例尺下都对。
-    /// 不认识的形状（测量、尺寸标注、图片、其它符号）会跳过并计数——宁缺毋滥，
-    /// 把尺寸标注塞进图库只会得到一堆莫名其妙的线。
+    /// 把选中的标注抽成符号定义，归一化到 0..1（y 向上），同一符号可在任意尺寸使用。
+    /// 不支持的形状（测量、尺寸、图片、嵌套符号等）跳过并计数。
     pub fn from_annotations(
         items: &[&crate::annotations::Annotation],
         id: String,
@@ -146,7 +130,7 @@ impl SymbolDef {
         category: SymbolCategory,
     ) -> (SymbolDef, usize) {
         use crate::annotations::Shape;
-        // 所有选中标注的合并包围盒：归一化用它当参照系
+        // 所有选中标注的合并包围盒，作为归一化参照系
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -159,12 +143,11 @@ impl SymbolDef {
             max_y = max_y.max(p1.y);
         }
         let (w, h) = ((max_x - min_x).max(1e-3), (max_y - min_y).max(1e-3));
-        // 等比归一化：取长边当 1，短边按比例——否则符号会被拉变形
+        // 等比归一化：取长边当 1，短边按比例，避免符号变形
         let scale = w.max(h);
         let u = |p: crate::annotations::Pt| {
             (
                 (p.x - min_x) / scale,
-                // PDF 的 y 向上，符号坐标也是 y 向上，所以不减反
                 (p.y - min_y) / scale,
             )
         };
@@ -219,7 +202,6 @@ impl SymbolDef {
                         size_ratio: 0.12,
                     });
                 }
-                // 测量/尺寸/文字标记/图片/嵌套符号：不适合进图库
                 _ => skipped += 1,
             }
         }
@@ -235,10 +217,7 @@ impl SymbolDef {
         (def, skipped)
     }
 
-    /// 写成一个符号文件（`symbols/<id>.kurisu-symbol.json`）。
-    ///
-    /// `id` 只接受 `[A-Za-z0-9_-]{1,64}`：它会被拼进文件名，不能让 `..\` 之类的
-    /// 输入把文件写到图库目录之外。
+    /// 写出 `symbols/<id>.kurisu-symbol.json`；`id` 会拼进文件名，须防止路径穿越。
     pub fn save_to_dir(&self, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
         sanitize_id(&self.id)?;
         std::fs::create_dir_all(dir).map_err(|e| format!("建不了图库目录：{e}"))?;
@@ -248,8 +227,7 @@ impl SymbolDef {
         Ok(path)
     }
 
-    /// 把归一化路径放到 `a`–`b` 指定的矩形里（PDF 坐标，y 向上），
-    /// 再绕矩形中心旋转 `rot` 弧度。返回 (点集, 闭合, 填充)。
+    /// 把归一化路径放到 a–b 矩形（PDF 坐标 y 向上），绕中心旋转 rot；返回 (点集,闭合,填充)。
     pub fn place(&self, a: Pt, b: Pt, rot: f32) -> Vec<(Vec<Pt>, bool, bool)> {
         let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
         let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
@@ -272,7 +250,7 @@ impl SymbolDef {
             .collect()
     }
 
-    /// 符号里文字的实际位置与字号（相对符号高度）。
+    /// 符号文字的实际位置与字号（相对高度）。
     pub fn place_texts(&self, a: Pt, b: Pt, rot: f32) -> Vec<(Pt, String, f32)> {
         let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
         let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
@@ -291,7 +269,7 @@ impl SymbolDef {
             .collect()
     }
 
-    /// 包围盒（归一化），用于列表里画缩略图。
+    /// 归一化包围盒（缩略图用）。
     pub fn normalized_bounds(&self) -> (Pt, Pt) {
         let mut min = Pt::new(f32::INFINITY, f32::INFINITY);
         let mut max = Pt::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -310,7 +288,6 @@ impl SymbolDef {
     }
 }
 
-/// 图库：一组符号 + 检索。
 #[derive(Clone, Debug, Default)]
 pub struct SymbolLibrary {
     defs: Vec<SymbolDef>,
@@ -345,7 +322,7 @@ impl SymbolLibrary {
         &self.defs
     }
 
-    /// 按分类统计（图库面板的左侧分组）。
+    /// 按分类统计（面板分组用）。
     pub fn categories(&self) -> Vec<(SymbolCategory, usize)> {
         SymbolCategory::ALL
             .iter()
@@ -359,7 +336,7 @@ impl SymbolLibrary {
             .collect()
     }
 
-    /// 名称 / 标签 / 分类名 模糊搜（不区分大小写）。
+    /// 名称/标签/分类名模糊搜（不区分大小写）。
     pub fn search(&self, kw: &str) -> Vec<&SymbolDef> {
         let kw = kw.trim().to_lowercase();
         if kw.is_empty() {
@@ -376,8 +353,7 @@ impl SymbolLibrary {
             .collect()
     }
 
-    /// 从目录加载 `*.kurisu-symbol.json`（每个文件一个符号，或一个数组）。
-    /// 缺目录不算错误，返回 0。
+    /// 从目录加载 `*.kurisu-symbol.json`（单对象或数组）；缺目录返回 0。
     pub fn load_dir(&mut self, dir: &std::path::Path) -> Result<usize, String> {
         let entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
@@ -412,13 +388,13 @@ impl SymbolLibrary {
         Ok(n)
     }
 
-    /// 图库目录：程序目录下的 `symbols/`（绿色版：跟着 exe 走，拷走就在）。
+    /// 图库目录：exe 同级的 `symbols/`（绿色版便携）。
     pub fn dir_near_exe() -> Option<std::path::PathBuf> {
         let exe = std::env::current_exe().ok()?;
         Some(exe.parent()?.join("symbols"))
     }
 
-    /// 从一个文件里读符号并加进库（导入单个 `.kurisu-symbol.json`）。
+    /// 从单个文件导入符号。
     pub fn import_file(&mut self, path: &std::path::Path) -> Result<usize, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path:?}: {e}"))?;
         let mut n = 0;
@@ -438,10 +414,9 @@ impl SymbolLibrary {
         Ok(n)
     }
 
-    /// 内置图例：门、窗（够验证放置/旋转/写回，正式图库后续补全）。
+    /// 内置图例：门、窗。
     pub fn builtin() -> Self {
         let mut lib = Self::new();
-        // 单开门：一段墙体 + 门扇 + 90° 开启弧
         lib.add(SymbolDef {
             id: "door-single".into(),
             name: "单开门".into(),
@@ -463,7 +438,6 @@ impl SymbolLibrary {
             ],
             texts: vec![],
         });
-        // 窗：两条平行线 + 两端封口
         lib.add(SymbolDef {
             id: "window-double".into(),
             name: "双线窗".into(),
@@ -512,10 +486,8 @@ mod tests {
             .clone();
         assert!(closed && filled);
         assert_eq!(pts.len(), 4);
-        // 左下角 = a，右上角 = b
         assert!((pts[0].x - 100.0).abs() < 0.01 && (pts[0].y - 200.0).abs() < 0.01);
         assert!((pts[2].x - 140.0).abs() < 0.01 && (pts[2].y - 260.0).abs() < 0.01);
-        // 文字在正中，字号 = 高度 × 比例
         let (tp, text, size) = d.place_texts(Pt::new(100.0, 200.0), Pt::new(140.0, 260.0), 0.0)[0]
             .clone();
         assert_eq!(text, "桌");
@@ -526,13 +498,10 @@ mod tests {
     #[test]
     fn place_rotates_around_the_box_centre() {
         let d = box_def();
-        // 40×20 的框，转 180° / 90° 才能验出方向
         let a = Pt::new(0.0, -10.0);
         let b = Pt::new(40.0, 10.0);
-        // 转 180°：角点跑到对角
         let (pts, _, _) = d.place(a, b, std::f32::consts::PI)[0].clone();
         assert!((pts[0].x - 40.0).abs() < 0.01 && (pts[0].y - 10.0).abs() < 0.01);
-        // 转 90°：包围盒的高宽互换
         let (pts, _, _) = d.place(a, b, std::f32::consts::FRAC_PI_2)[0].clone();
         let xs: Vec<f32> = pts.iter().map(|p| p.x).collect();
         let ys: Vec<f32> = pts.iter().map(|p| p.y).collect();
@@ -552,7 +521,6 @@ mod tests {
         assert_eq!(lib.len(), 1);
         assert!(lib.get("t-box").is_some());
         assert_eq!(lib.categories(), vec![(SymbolCategory::Furniture, 1)]);
-        // 名称 / 标签 / 分类名都能搜到
         for kw in ["测试", "desk", "家具"] {
             assert_eq!(lib.search(kw).len(), 1, "搜不到：{kw}");
         }
@@ -568,9 +536,7 @@ mod tests {
         assert!(door.is_scale_sensitive());
         let placed = door.place(Pt::new(0.0, 0.0), Pt::new(100.0, 100.0), 0.0);
         assert_eq!(placed.len(), 3, "门 = 墙线 + 门扇 + 开启弧");
-        // 开启弧应是一串点而不是直线
         assert!(placed[2].0.len() > 8);
-        // 所有点都在框内（留一点数值容差）
         for p in &placed[2].0 {
             assert!(p.x >= -0.01 && p.x <= 100.01 && p.y >= -0.01 && p.y <= 100.01);
         }
@@ -583,19 +549,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("box.kurisu-symbol.json");
         std::fs::write(&file, serde_json::to_string(&box_def()).unwrap()).unwrap();
-        // 单个文件里放数组也要支持
         let arr = dir.join("list.kurisu-symbol.json");
         let mut second = box_def();
         second.id = "t-box-2".into();
         second.name = "第二个".into();
         std::fs::write(&arr, serde_json::to_string(&vec![second]).unwrap()).unwrap();
-        // 无关文件应被忽略
         std::fs::write(dir.join("readme.txt"), "x").unwrap();
 
         let mut lib = SymbolLibrary::new();
         assert_eq!(lib.load_dir(&dir).unwrap(), 2);
         assert!(lib.get("t-box").is_some() && lib.get("t-box-2").is_some());
-        // 目录不存在不算错误
         let missing = dir.join("nope");
         assert_eq!(lib.load_dir(&missing).unwrap(), 0);
 
@@ -633,7 +596,6 @@ mod capture_tests {
 
     #[test]
     fn capturing_a_drawing_normalizes_to_unit_box() {
-        // 图纸上画的一扇门：一个 900×900 的方框 + 一条斜线
         let rect = note(
             Shape::Rect {
                 a: Pt::new(100.0, 100.0),
@@ -654,7 +616,6 @@ mod capture_tests {
         assert_eq!(skipped, 0, "这两种形状都该收下");
         assert_eq!(def.paths.len(), 2);
         assert_eq!(def.id, "my-door");
-        // 归一化到 0..1，且长边是 1
         for path in &def.paths {
             for (u, v) in &path.points {
                 assert!((0.0..=1.0).contains(u), "u 越界：{u}");
@@ -667,7 +628,6 @@ mod capture_tests {
 
     #[test]
     fn non_unit_aspect_keeps_proportions() {
-        // 200×400 的竖长条：归一化后仍是 1:2，不该被拉成正方形
         let rect = note(
             Shape::Rect {
                 a: Pt::new(0.0, 0.0),
@@ -703,7 +663,7 @@ mod capture_tests {
 
     #[test]
     fn saved_symbol_can_be_loaded_back() {
-        // 目录名要和别的测试区分开：并行跑时共用一个目录会互相干扰
+        // 目录名区分开，避免并行测试共用目录
         let dir = std::env::temp_dir().join(format!("kurisu_sym_capture_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let rect = note(Shape::Rect { a: Pt::new(0.0, 0.0), b: Pt::new(10.0, 10.0) }, 0);
@@ -719,7 +679,7 @@ mod capture_tests {
         assert_eq!(back.paths.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// P1-2 回归：路径穿越 id 被拒，合法 id 可写。
+    /// 路径穿越 id 被拒，合法 id 可写。
     #[test]
     fn sanitize_id_rejects_path_traversal() {
         assert!(sanitize_id(r"..\\..\\Users\\Public\\x").is_err());

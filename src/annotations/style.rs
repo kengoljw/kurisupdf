@@ -1,13 +1,12 @@
 use super::*;
 
-/// 线型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineStyle {
     Solid,
     Dashed,
     Dotted,
     DashDot,
-    /// 云线（修订云）：矩形/多边形按轮廓生成一圈半圆浪
+    /// 云线：矩形/多边形沿轮廓生成半圆浪
     Cloud,
 }
 
@@ -65,7 +64,6 @@ impl LineStyle {
             LineStyle::Dashed => Some((4.0, 2.5)),
             LineStyle::Dotted => Some((0.8, 2.0)),
             LineStyle::DashDot => Some((5.0, 2.0)),
-            // 云线不是虚线，靠几何生成
             LineStyle::Cloud => None,
         }
     }
@@ -78,13 +76,11 @@ impl LineStyle {
         LineStyle::Cloud,
     ];
 
-    /// 云线只对矩形/多边形有意义。
     pub fn supports_cloud(_shape_is_rect_or_poly: bool) -> bool {
         true
     }
 }
 
-/// 标签引线的端点样式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AnchorStyle {
     None,
@@ -126,7 +122,7 @@ impl AnchorStyle {
     ];
 }
 
-/// 标签引线在文字框上的引脚位置。
+/// 标签引线引脚位置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PinPos {
     Auto,
@@ -173,24 +169,17 @@ impl PinPos {
     ];
 }
 
-/// 标注文字用哪一族字体（界面/图库不动，只影响标注文字）。
-///
-/// Windows 自带的字够用：制图里 `仿宋`/`宋体` 最细，`黑体` 最粗；`细体` 是
-/// 等线 Light / 雅黑 Light，比默认的无衬线细一档。
+/// 标注文字字体族（只影响标注文字，不动界面/图库）；默认自带 Noto Sans SC。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextFont {
-    /// 默认：自带的无衬线（Noto Sans SC）+ Latin 默认字体
+    /// 默认无衬线（Noto Sans SC + Latin）
     #[default]
     Sans,
-    /// 细体：等线 Light / 雅黑 Light
     Light,
-    /// 宋体
     Song,
-    /// 仿宋（工程图纸常用的正文）
+    /// 仿宋（工程图常用正文）
     FangSong,
-    /// 黑体
     Hei,
-    /// 楷体
     Kai,
 }
 
@@ -225,7 +214,7 @@ impl TextFont {
             TextFont::Kai => "楷体",
         }
     }
-    /// 字体族名（`fonts.rs` 里注册的）；默认字体不用单独注册，走比例字体链
+    /// 字体族名（`fonts.rs` 注册）；默认可走比例字体链。
     pub fn family_key(self) -> Option<&'static str> {
         match self {
             TextFont::Sans => None,
@@ -246,7 +235,6 @@ impl TextFont {
     ];
 }
 
-/// 文字水平对齐。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
     Left,
@@ -279,7 +267,6 @@ impl TextAlign {
     pub const ALL: [TextAlign; 3] = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
 }
 
-/// 叠加（混合）模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlendMode {
     Normal,
@@ -306,7 +293,6 @@ impl BlendMode {
     ];
 }
 
-/// 标注外观样式。
 /// 自动编号的序号写法。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SeqFormat {
@@ -338,7 +324,7 @@ impl SeqFormat {
         }
     }
 
-    /// 第 `n` 个的写法（含结尾的分隔：数字后面跟一个空格）。
+    /// 第 n 个的写法（含结尾分隔：数字后跟空格）。
     pub fn render(self, n: u32) -> String {
         match self {
             SeqFormat::Arabic => format!("{n} "),
@@ -352,7 +338,7 @@ impl SeqFormat {
     }
 }
 
-/// 1..=20 的圈码；超出返回 None（圈码字形只有那二十个常用的）。
+/// 1..=20 的圈码；超出返回 None。
 fn circled(n: u32) -> Option<char> {
     const CIRCLED: [char; 20] = [
         '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩', '⑪', '⑫', '⑬', '⑭', '⑮',
@@ -365,13 +351,11 @@ fn circled(n: u32) -> Option<char> {
     }
 }
 
-/// 编号的排列顺序。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SeqOrder {
-    /// 按页面 + 位置（先上后下、先左后右）：增删一条不用手动重排，最省事
+    /// 按页面+位置（先上后下、先左后右）
     #[default]
     Position,
-    /// 按创建先后（id 递增）
     Created,
 }
 
@@ -390,7 +374,6 @@ impl SeqOrder {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SeqConfig {
     pub enabled: bool,
-    /// 第一个编号是几
     pub start: u32,
     pub format: SeqFormat,
     pub order: SeqOrder,
@@ -419,50 +402,40 @@ pub struct Style {
     pub font_size: f32,
     pub cloud_scale: f32,
     pub screen_fixed: bool,
-    /// 填充规则：true=奇偶规则（自交重叠区挖空），false=非零环绕（自交填满）。
+    /// 填充规则：true=奇偶（重叠挖空），false=非零环绕（重叠填满）。
     pub fill_even_odd: bool,
-    /// 填充的混合方式：正常覆盖 / 正片叠底。
+    /// 填充混合：正常覆盖 / 正片叠底。
     pub fill_blend: BlendMode,
-    /// 标签引线端点样式。
     pub label_anchor: AnchorStyle,
-    /// 标签引线在文字框上的引脚位置。
     pub label_pin: PinPos,
-    /// 文字加粗（用描边模拟）。
+    /// 加粗（描边模拟）。
     pub text_bold: bool,
-    /// 文字倾斜。
     pub text_italic: bool,
-    /// 文字水平对齐。
     pub text_align: TextAlign,
-    /// 测量值的小数位数。
     pub decimals: u8,
-    /// 折线/多边形：是否叠加显示长度/面积（测长、测面已并入图形本身）。
+    /// 折线/多边形是否叠加显示长度/面积。
     #[serde(default)]
     pub show_measure: bool,
-    /// 参与「自动编号」：开了编号后，这条文字/标签前面会不会带序号。
-    /// 默认参与——总开关在 `AnnotStore::seq`，这个开关只用来"这一条不要号"。
+    /// 参与自动编号（总开关在 `AnnotStore::seq`）。
     #[serde(default = "bool_true")]
     pub seq: bool,
-    /// 文字下划线（FreeText 没有这个属性，写回时要自己生成外观流）
+    /// 文字下划线（FreeText 无此属性，写回时需生成外观流）。
     #[serde(default)]
     pub text_underline: bool,
-    /// 行距倍数（1.0 = 单倍）
+    /// 行距倍数（1.0 = 单倍）。
     #[serde(default = "default_line_spacing")]
     pub line_spacing: f32,
-    /// 文字标注：要不要画边框（用 `stroke` / `width`）。
-    /// 填充由 `fill` 管，和矩形/多边形一样的两个开关。
+    /// 文字标注边框开关（用 `stroke`/`width`）与填充开关。
     #[serde(default)]
     pub text_frame: bool,
-    /// 标注文字用哪族字体（默认/细体/宋体/仿宋/黑体/楷体）。
     #[serde(default)]
     pub text_font: TextFont,
-    /// 长度标注按米写（默认按毫米、取整、不带单位）。
-    ///
-    /// 建筑制图里两种写法都用：`12480`（毫米，整数）和 `12.5m`（米，一位小数）。
+    /// 长度标注按米写（默认毫米取整）；建筑图两种写法：`12480` / `12.5m`。
     #[serde(default)]
     pub len_meters: bool,
 }
 
-/// 默认行距倍数：1.2 是排版常识值，比单倍好读，也不会把文字框撑得太高。
+/// 默认行距倍数。
 pub fn default_line_spacing() -> f32 {
     1.2
 }
@@ -499,7 +472,7 @@ impl Default for Style {
     }
 }
 
-/// 尺寸线中点（PDF 坐标）：ab 的中点沿法线偏移 `gap`。
+/// 尺寸线中点：ab 中点沿法线偏移 `gap`。
 pub fn dimension_line_mid(a: Pt, b: Pt, gap: f32) -> Pt {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
@@ -509,7 +482,7 @@ pub fn dimension_line_mid(a: Pt, b: Pt, gap: f32) -> Pt {
 }
 
 impl Style {
-    /// 序列化成简单的 key=value 文本（用于「存为默认」）。
+    /// 序列化成 key=value 文本（用于「存为默认」）。
     pub fn to_conf(&self) -> String {
         let fill = match self.fill {
             Some(f) => format!("{},{},{}", f[0], f[1], f[2]),
@@ -542,7 +515,7 @@ impl Style {
         )
     }
 
-    /// 从 `to_conf` 的文本解析；无法识别的行忽略，缺省字段用默认值。
+    /// 从 key=value 文本解析；未知行忽略，缺省用默认值。
     pub fn from_conf(text: &str) -> Style {
         let mut st = Style::default();
         for line in text.lines() {
@@ -594,7 +567,6 @@ impl Style {
     }
 }
 
-/// 显示单位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MeasureUnit {
     Mm,
@@ -603,7 +575,7 @@ pub enum MeasureUnit {
 }
 
 impl MeasureUnit {
-    /// 1 米在该单位下的数值
+    /// 1 米对应的该单位数值。
     pub fn per_meter(self) -> f32 {
         match self {
             MeasureUnit::Mm => 1000.0,
@@ -627,14 +599,12 @@ impl MeasureUnit {
     ];
 }
 
-/// 图纸比例尺标定结果。
-///
-/// `mm_per_pt` = 1 个 PDF 点对应的**实际毫米**数。
-/// 未标定时按 1pt = 1/72 英寸 ≈ 0.3528mm（默认值）。
+/// 图纸比例尺标定结果；`mm_per_pt` 为 1 PDF 点对应的实际毫米数，
+/// 未标定时默认 1pt = 1/72 英寸 ≈ 0.3528mm。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScaleCal {
     pub mm_per_pt: f32,
-    /// 标定来源说明（两点标定 / 手动 / 默认）
+    /// 标定来源（两点标定/手动/默认）。
     pub desc: String,
 }
 
@@ -647,32 +617,32 @@ impl Default for ScaleCal {
     }
 }
 
-/// 1 毫米换算成选定显示单位的数值（mm→mm=1、mm→cm=0.1、mm→m=0.001）。
+/// 1 毫米换算为显示单位（mm=1、cm=0.1、m=0.001）。
 pub fn mm_to_units(mm: f32, unit: MeasureUnit) -> f32 {
     mm * 0.001 * unit.per_meter()
 }
 
-/// 选定显示单位的数值 → 毫米（`mm_to_units` 的逆运算）。
+/// 显示单位数值 → 毫米。
 pub fn units_to_mm(v: f32, unit: MeasureUnit) -> f32 {
     v * 1000.0 / unit.per_meter()
 }
 
-/// 把若干 PDF 点换算成选定显示单位的实际长度。
+/// PDF 点 → 显示单位长度。
 pub fn pt_to_units(mm_per_pt: f32, unit: MeasureUnit, pts: f32) -> f32 {
     mm_to_units(pts * mm_per_pt, unit)
 }
 
-/// 面积版本（pt² → 单位²）。
+/// 面积换算（pt² → 单位²）。
 pub fn pt2_to_units(mm_per_pt: f32, unit: MeasureUnit, pt2: f32) -> f32 {
     let lin = mm_to_units((pt2.sqrt()) * mm_per_pt, unit);
     lin * lin
 }
 
-/// 面积文字：`面积 12.34 sqm`（按比例尺校正后的平方米）。
+/// 面积文字：`面积 12.34 sqm`。
 pub fn area_text(pt2: f32, mm_per_pt: f32, decimals: u8) -> String {
     let mm2 = pt2 * mm_per_pt * mm_per_pt;
     let sqm = mm2 / 1_000_000.0;
-    // 小面积两位小数会全变成 0.00，自动多给几位
+    // 小面积自动多给小数位，避免显示成 0.00
     let d = if sqm < 0.1 {
         4
     } else {
@@ -681,7 +651,6 @@ pub fn area_text(pt2: f32, mm_per_pt: f32, decimals: u8) -> String {
     format!("面积 {sqm:.d$} sqm")
 }
 
-/// 格式化的测量值。
 pub fn fmt_value(v: f32, decimals: u8, unit: MeasureUnit) -> String {
     let d = (10f32.powi(decimals as i32)).round() as u32;
     let n = (v * d as f32).round() / d as f32;
@@ -693,9 +662,7 @@ pub fn fmt_value(v: f32, decimals: u8, unit: MeasureUnit) -> String {
     }
 }
 
-/// 形状的"测量长度"（PDF 点）：折线/测长取总长，尺寸取两点距离，其它返回 None。
-///
-/// 弧线边按 `sample_arc` 采样后累加，所以带弧的折线也能量准。
+/// 形状测量长度（PDF 点）：弧线边按 `sample_arc` 采样累加；无法测量返回 None。
 pub fn shape_length_pt(shape: &Shape) -> Option<f32> {
     let polyline_len = |points: &[Pt], bulges: &[f32], closed: bool| -> f32 {
         let n = points.len();
@@ -730,14 +697,13 @@ pub fn shape_length_pt(shape: &Shape) -> Option<f32> {
     }
 }
 
-/// 形状的"测量面积"（PDF pt²）：多边形/测面积。
+/// 形状测量面积（PDF pt²）：多边形/测面积。
 pub fn shape_area_pt2(shape: &Shape) -> Option<f32> {
     let poly_area = |points: &[Pt], bulges: &[f32]| -> f32 {
         let n = points.len();
         if n < 3 {
             return 0.0;
         }
-        // 采样后按鞋带公式
         let mut poly: Vec<Pt> = Vec::new();
         for i in 0..n {
             let a = points[i];
@@ -771,9 +737,7 @@ pub fn shape_area_pt2(shape: &Shape) -> Option<f32> {
     }
 }
 
-/// 导出测量结果 CSV（UTF-8，带 BOM 方便 Excel 直接打开）。
-///
-/// 列：页, 类型, 数值, 单位, 说明
+/// 导出测量结果 CSV（UTF-8 带 BOM，方便 Excel）；列为 页,类型,数值,单位,说明。
 pub fn measure_csv(
     items: &[Annotation],
     scale: &ScaleCal,
@@ -790,7 +754,7 @@ pub fn measure_csv(
         } else {
             a.content.replace(',', "，").replace('\n', " ")
         };
-        // 新增的角度/半径/坐标先单独处理（不混进"长度"）
+        // 角度/半径/坐标单独处理，不混进长度
         let (kind, value, unit_override) = match &a.shape {
             Shape::Angle { a: pa, b: pb, c: pc } => {
                 ("角度", angle_between(*pa, *pb, *pc).to_degrees(), Some("°".to_string()))
@@ -829,7 +793,7 @@ pub fn measure_csv(
                 }
             }
         };
-        // 数值用点号小数，Excel 中文环境也能识别
+        // 用点号小数，Excel 中文环境也能识别
         let v = format!("{:.*}", decimals as usize, value);
         let unit_txt = match unit_override {
             Some(u) => u,

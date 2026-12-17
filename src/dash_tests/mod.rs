@@ -1,4 +1,4 @@
-//! 交互/渲染回归测试集（原 `main.rs` 里的 `mod dash_tests`，11.7 第四批搬出）。
+//! 交互/渲染回归测试集。
 
     use kurisupdf::geometry;
     use super::*;
@@ -11,7 +11,6 @@
 
     #[test]
     fn gray_in_place_desaturates_and_keeps_alpha() {
-        // 红、绿、白、半透明的黑
         let px = vec![
             egui::Color32::from_rgba_unmultiplied(200, 30, 30, 255),
             egui::Color32::from_rgba_unmultiplied(30, 200, 30, 255),
@@ -21,15 +20,14 @@
         let mut img = egui::ColorImage::new([4, 1], px);
         gray_in_place(&mut img);
         let out: Vec<_> = img.pixels().to_vec();
-        // 每个像素都变灰（R=G=B），alpha 原样
+        // 灰度化：R=G=B，alpha 不变
         for p in &out {
             assert_eq!(p.r(), p.g());
             assert_eq!(p.g(), p.b());
         }
         assert_eq!(out[0].a(), 255);
         assert_eq!(out[3].a(), 128);
-        // 亮度 = (r*299 + g*587 + b*114)/1000 再压 245/255：
-        // 红 (200,30,30) ≈ 76；绿 (30,200,30) ≈ 124。红更暗说明权重没接反。
+        // 亮度 = (r*299 + g*587 + b*114)/1000 * 245/255；红≈76 暗于绿≈124，权重没接反
         assert!(out[0].r() < 90, "红色应该更暗，实际 {}", out[0].r());
         assert!(out[1].r() > 110, "绿色应该更亮，实际 {}", out[1].r());
         assert!(out[1].r() > out[0].r() + 20);
@@ -39,13 +37,13 @@
 
     #[test]
     fn dash_segments_bounded_for_tiny_intervals() {
-        // 线宽 0.5、缩放 0.2 时老代码的间隔约 0.4px；这里直接给最小参数
+        // 最小参数：线宽 0.5、缩放 0.2（老代码间隔约 0.4px）
         let segs = dash_segments(&tiny_dash_long_line(), (0.8 * 1.0, 2.0 * 1.0 * 0.2), 600);
         assert!(segs.len() <= 600, "段数必须受预算约束，实际 {}", segs.len());
         assert!(segs.len() > 20, "点线仍应可见，实际 {}", segs.len());
     }
 
-    /// 复刻旧实现的步进逻辑（f32、无预算），返回 (迭代次数, 到达位置)。
+    /// 复刻旧实现的 f32 无预算步进，返回 (迭代次数, 到达位置)。
     fn legacy_steps(seg: f32, on: f32, off: f32, cap: usize, scale_off: f32) -> (usize, f32) {
         let on = on * 1.0f32;
         let off = off * 1.0f32 * scale_off;
@@ -69,8 +67,7 @@
         (it, t)
     }
 
-    /// 回归测试：旧实现里 f32 步进量小于该数量级的最小间隔时会原地踏步，
-    /// 形成死循环（这就是「点线」假死的真正原因）。
+    /// 回归：旧实现 f32 步进小于最小间隔时原地踏步死循环。
     #[test]
     fn legacy_dash_algorithm_stalls_regression() {
         let cap = 2_000_000;
@@ -79,7 +76,7 @@
         assert!(t < 10.0, "旧实现卡在很近的位置：{t}");
     }
 
-    /// 新实现必须对超长单段也能在有限时间内结束，并且段数受预算约束。
+    /// 新实现对超长单段须在有限时间内结束，且段数受预算约束。
     #[test]
     fn dash_segments_terminates_on_huge_segment() {
         let line = vec![egui::pos2(0.0, 0.0), egui::pos2(1_000_000.0, 0.0)];
@@ -88,7 +85,7 @@
         let dt = t0.elapsed();
         assert_eq!(segs.len(), 600, "应画满预算后停止");
         assert!(dt.as_millis() < 200, "百万像素单段耗时 {:?}", dt);
-        // 每段都必须有正长度
+        // 每段必须有正长度
         for s in &segs {
             assert!(s[0].distance(s[1]) > 1e-4);
         }
@@ -106,7 +103,7 @@
 
     #[test]
     fn dash_segments_terminates_quickly() {
-        // 极端参数下也必须在毫秒级返回（防止再次假死）
+        // 极端参数也须毫秒级返回，防止再次假死
         let start = std::time::Instant::now();
         for _ in 0..50 {
             let _ = dash_segments(&tiny_dash_long_line(), (0.01, 0.01), 600);
@@ -118,7 +115,7 @@
         );
     }
 
-    /// 端到端：真跑一帧 egui，统计画布上的图元数量，确保不会爆炸。
+    /// 统计一帧 egui 的图元数量，确保不会爆炸。
     #[test]
     fn dotted_line_frame_shape_count_bounded() {
         let ctx = egui::Context::default();
@@ -127,7 +124,7 @@
             paint_dashed(ui.painter(), dots.clone(), 0.5, egui::Color32::RED, (0.8, 0.4));
         });
         let shapes = output.shapes.len();
-        // 测试里没有渲染后端，需显式清掉纹理增量，否则 Drop 会 debug_assert
+        // 无渲染后端时须清纹理增量，否则 Drop 会 debug_assert
         output.textures_delta.clear();
         assert!(shapes < 800, "一帧图元数量过多：{shapes}");
         assert!(shapes > 10, "点线仍然应该画出来：{shapes}");
@@ -149,7 +146,7 @@
         assert!(dash_param(LineStyle::Solid, 1.0).is_none());
     }
 
-    /// 真实场景：整页尺寸的闭合点线多边形（多段、含长边）一帧的图元数量必须有界。
+    /// 整页闭合点线多边形（多段、含长边）单帧图元数量须有界。
     #[test]
     fn dotted_polygon_frame_shape_count_bounded() {
         let mut pts = Vec::new();
@@ -170,8 +167,7 @@
         assert!(shapes < 900, "整页点线图元爆炸：{shapes}");
     }
 
-    /// 回归：指针停在浮动窗上时必须被识别为「在 egui 上」，
-    /// 否则点属性面板会被当成点画布 → 取消选中 → 属性改动丢失。
+    /// 回归：指针在浮动窗上须判为「在 egui 上」，否则点属性面板会取消选中、丢失属性改动。
     #[test]
     fn pointer_over_window_is_detected() {
         let ctx = egui::Context::default();
@@ -184,7 +180,6 @@
             raw
         };
 
-        // 第 1 帧：建立窗口
         let mut out = ctx.run_ui(mk(egui::pos2(120.0, 120.0)), |ui| {
             egui::Window::new("w")
                 .fixed_pos(egui::pos2(100.0, 100.0))
@@ -195,7 +190,6 @@
         });
         out.textures_delta.clear();
 
-        // 第 2 帧：指针在窗口内
         let mut over_window = false;
         let mut out = ctx.run_ui(mk(egui::pos2(120.0, 120.0)), |ui| {
             egui::Window::new("w")
@@ -209,7 +203,6 @@
         out.textures_delta.clear();
         assert!(over_window, "指针在浮动窗上应判定为 over egui");
 
-        // 第 3 帧：指针在画布空白处
         let mut out = ctx.run_ui(mk(egui::pos2(700.0, 550.0)), |ui| {
             egui::Window::new("w")
                 .fixed_pos(egui::pos2(100.0, 100.0))
@@ -234,7 +227,7 @@
         assert!(!over_canvas, "指针在画布空白处不应判定为 over egui");
     }
 
-    /// 构造一个不依赖 pdfium/窗口的 PdfApp，用于测试交互逻辑。
+    /// 构造不依赖 pdfium/窗口的 PdfApp 以测试交互逻辑。
     fn test_app() -> PdfApp {
         PdfApp {
             pdfium: None,
@@ -264,7 +257,7 @@
             streaming_page: HashMap::new(),
             region_tex: HashMap::new(),
             region_cache: kurisupdf::regioncache::RegionCache::new(
-                // 和整页纹理缓存同一个量级：低内存机 16MP，大内存 40MP
+                // 与整页纹理缓存同量级：低内存 16MP，大内存 40MP
                 (kurisupdf::mem::cache_pixel_budget() * 1024.0 * 1024.0) as usize,
             ),
             region_cache_hit: None,
@@ -388,22 +381,20 @@
         }
     }
 
-    /// 长度标注的两种制图写法：毫米取整不带单位 / 米一位小数带 m。
-    /// （以前跟着"界面显示单位"走，选米时会算成 `L=5`）
+    /// 长度标注：毫米取整不带单位，米一位小数带 m。
     #[test]
     fn length_labels_follow_drafting_units() {
         let mut app = test_app();
         app.annot.scale.mm_per_pt = 1.0; // 1pt = 1mm
         app.annot.measure_unit = kurisupdf::annotations::MeasureUnit::Meter;
         let mut st = Style::default();
-        // 12480pt = 12480mm = 12.48m
+        // 12480pt = 12.48m
         assert_eq!(app.length_number(12480.0, &st), "12480");
         st.len_meters = true;
         assert_eq!(app.length_number(12480.0, &st), "12.5m");
     }
 
-    /// 大框盖住小框：单击要能弹出候选列表（否则小的永远选不到），
-    /// Alt+点击 要在这一叠里轮换。
+    /// 大框盖小框：单击弹出候选列表（否则小的选中不了），Alt+点击轮换。
     #[test]
     fn overlapping_annotations_offer_a_pick_list() {
         let mut app = test_app();
@@ -438,7 +429,7 @@
         let list = app.pick_list.as_ref().expect("单击后应弹候选列表");
         assert_eq!(list.ids, vec![small, big]);
 
-        // 拖一下就移动，不当成"点选"，也就不弹列表
+        // 拖动即移动，不算“点选”，不弹列表
         app.pick_list = None;
         assert!(app.handle_annotation_input(avail, Some(at), true, false, true, false));
         let moved = at + egui::vec2(30.0, 0.0);
@@ -446,7 +437,6 @@
         app.handle_annotation_input(avail, Some(moved), false, false, false, true);
         assert!(app.pick_list.is_none(), "拖动不该弹候选列表");
 
-        // Alt+点击：在整叠里轮换
         app.annot.clear_selection();
         app.annot.select_only(small);
         app.last_modifiers = egui::Modifiers {
@@ -459,7 +449,7 @@
         app.last_modifiers = egui::Modifiers::default();
     }
 
-    /// 双击结束折线时，第二下会再落一个点：结束时要把末尾那个重合点去掉。
+    /// 双击结束折线时去掉末尾重合点。
     #[test]
     fn double_click_does_not_leave_an_extra_vertex() {
         let mut app = test_app();
@@ -483,7 +473,7 @@
         }
     }
 
-    /// 12.6 交互修正：矩形/椭圆/线段/箭头改为两点点击（草稿跟随鼠标，第二次单击定终点）。
+    /// 矩形/椭圆/线段/箭头两点点击：草稿跟随鼠标，第二次单击定终点。
     #[test]
     fn two_click_shapes_start_then_confirm_on_second_click() {
         let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
@@ -492,13 +482,11 @@
         for tool in [Tool::Rect, Tool::Ellipse, Tool::Line, Tool::Arrow] {
             let mut app = test_app();
             app.annot.tool = tool;
-            // 第一下：按下 + 原地松开 → 只定起点，不生成标注
             assert!(app.handle_annotation_input(avail, Some(p0), true, false, true, false));
             assert!(app.annot.draft.is_some(), "{tool:?} 按下后应有草稿");
             app.handle_annotation_input(avail, Some(p0), false, false, false, true);
             assert!(app.annot.draft.is_some(), "{tool:?} 单击松开后应保留草稿等第二下");
             assert!(app.annot.items.is_empty(), "{tool:?} 第一下不应直接成图");
-            // 鼠标移动（没按键）→ 草稿第二点实时跟随
             app.handle_annotation_input(avail, Some(p1), false, false, false, false);
             let span = match &app.annot.draft.as_ref().unwrap().shape {
                 Shape::Rect { a, b }
@@ -508,11 +496,11 @@
                 other => panic!("草稿形状不对：{other:?}"),
             };
             assert!(span > 50.0, "{tool:?} 移动后草稿应跟随指针，span={span}");
-            // 第二下（同一点）不算确定，草稿仍然留着
+            // 同一点第二下不算确定，草稿保留
             app.handle_annotation_input(avail, Some(p0), true, false, true, false);
             app.handle_annotation_input(avail, Some(p0), false, false, false, true);
             assert!(app.annot.draft.is_some(), "{tool:?} 同一点第二下应忽略");
-            // 真正第二次单击 → 生成标注并切回选择工具
+            // 真正第二次单击：生成标注并切回选择工具
             assert!(app.handle_annotation_input(avail, Some(p1), true, false, true, false));
             app.handle_annotation_input(avail, Some(p1), false, false, false, true);
             assert_eq!(app.annot.items.len(), 1, "{tool:?} 第二次点击应生成一个标注");
@@ -530,8 +518,7 @@
         }
     }
 
-    /// 端到端回归：矩形工具「按下 → 拖动 → 松开」必须真的生成一个标注。
-    /// （上一版因为指针门控写错，所有标注操作都被吞掉了。）
+    /// 回归：矩形工具按下→拖动→松开须生成标注（旧版指针门控吞掉标注操作）。
     #[test]
     fn drawing_a_rect_creates_annotation() {
         let mut app = test_app();
@@ -550,7 +537,7 @@
         assert_eq!(app.annot.selected, Some(app.annot.items[0].id));
     }
 
-    /// 11.3：流式横条按 y 攒进暂存区，收齐后能覆盖整页。
+    /// 流式横条按 y 攒入暂存区，收齐后覆盖整页。
     #[test]
     fn streaming_strips_assemble_into_staging_page() {
         let ctx = egui::Context::default();
@@ -577,13 +564,13 @@
             st.color.as_ref().is_some_and(|c| c.width() == w as usize && c.height() == total_h as usize),
             "当前页应攒出整页 CPU 像素（吸附/吸管用）"
         );
-        // 有缺口时必须判覆盖失败
+        // 有缺口须判覆盖失败
         let mut broken = st.strips.clone();
         broken.remove(1);
         assert!(!strips_cover(&broken, total_h), "缺一条不能算收齐");
     }
 
-    /// 12.4：图章面板选好章后，点画布落下 /Stamp 图章并保持待盖章。
+    /// 图章面板选章后点画布落下 /Stamp 并保持待盖章（连续放）。
     #[test]
     fn stamp_pending_places_stamp_annotation() {
         let mut app = test_app();
@@ -607,7 +594,7 @@
         assert!(app.pending_stamp.is_some(), "保持待盖章，方便连续盖");
     }
 
-    /// 12.3：角度/半径/坐标三个点选式测量工具。
+    /// 角度/半径/坐标三个点选式测量工具。
     #[test]
     fn angle_radius_coord_tools_create_annotations() {
         let mut app = test_app();
@@ -655,7 +642,7 @@
         assert_eq!(app.annot.tool, Tool::Select);
     }
 
-    /// 12.8：自定义快捷键映射生效（改完 ModeHand 后旧键不再切模式，新键生效）。
+    /// 自定义快捷键映射生效：ModeHand 改键后旧键失效、新键生效。
     #[test]
     fn customized_shortcut_overrides_mode_key() {
         use egui::{Key, Modifiers};
@@ -695,8 +682,7 @@
         assert_eq!(app.annot.tool, Tool::Hand, "新键 Ctrl+J 应切到手型");
     }
 
-    /// 回归（用户报的「吸附端点失效」）：画图形时，吸附到已有顶点后按下，
-    /// 那一下**不能被顶点手柄抢走**——否则点落不下去，反而把旧顶点拖走。
+    /// 回归：吸附到已有顶点后按下不能被顶点手柄抢走（否则点落不下、旧顶点被拖走）。
     #[test]
     fn drawing_tool_click_wins_over_vertex_handle() {
         let mut app = test_app();
@@ -704,7 +690,7 @@
         app.scale = 1.0;
         app.last_viewport =
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 700.0));
-        // 一条已有折线，端点在 (400,300)；并且**保持选中**（这才触发手柄）
+        // 已有折线端点 (400,300)，保持选中以触发手柄
         let id = app.annot.add(
             0,
             Shape::polyline(vec![Pt::new(400.0, 300.0), Pt::new(500.0, 300.0)]),
@@ -714,9 +700,8 @@
         app.annot.tool = Tool::Polyline;
         let avail = app.last_viewport;
         let before = app.annot.get(id).unwrap().shape.bounds();
-        // 屏幕坐标：PDF(400,300) → (400, 792-300=492)，往上偏一点
+        // PDF(400,300) → 屏幕(400, 792-300=492)，再往上偏一点
         app.handle_annotation_input(avail, Some(egui::pos2(403.0, 489.0)), true, false, true, false);
-        // 应该开始新草稿并吸到 (400,300)，而不是拖走旧顶点
         let draft = app.annot.draft.as_ref().expect("应该开始折线草稿");
         match &draft.shape {
             Shape::Polyline { points, .. } => {
@@ -735,13 +720,13 @@
         );
     }
 
-    /// 建筑图库：选一个符号后点画布，必须生成 `Shape::Symbol` 标注（连续放）。
+    /// 图库选符号后点画布生成 Shape::Symbol 标注（可连续放）。
     #[test]
     fn placing_a_symbol_creates_symbol_annotation() {
         let mut app = test_app();
         let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
         let Some(def) = app.symbols.all().first().cloned() else {
-            return; // 图库空了就跳过
+            return; // 图库为空则跳过
         };
         app.pending_symbol = Some(def.id.clone());
         app.annot.tool = Tool::Select;
@@ -762,16 +747,15 @@
             }
             other => panic!("放出来的不是符号：{other:?}"),
         }
-        // 连续放：再点一次又多一个
         app.handle_annotation_input(avail, Some(egui::pos2(500.0, 340.0)), true, false, true, false);
         assert_eq!(app.annot.items.len(), 2, "保持选中时可以连续放");
-        // Esc 由快捷键处理；这里确认清除后不再落位
+        // 清除后不再落位（Esc 由快捷键处理）
         app.pending_symbol = None;
         app.handle_annotation_input(avail, Some(egui::pos2(560.0, 380.0)), true, false, true, false);
         assert_eq!(app.annot.items.len(), 2, "取消后不该再落位");
     }
 
-    /// 端到端回归：选中已有标注后，改样式必须落到标注上。
+    /// 端到端回归：选中已有标注后改样式须落到标注上。
     #[test]
     fn style_edit_after_select_reaches_annotation() {
         let mut app = test_app();
@@ -784,12 +768,10 @@
         app.handle_annotation_input(avail, Some(p1), false, false, false, true);
         let id = app.annot.items[0].id;
 
-        // 选择工具下点中图形 → 同步样式到面板
         app.annot.tool = Tool::Select;
         app.handle_annotation_input(avail, Some(egui::pos2(300.0, 270.0)), true, false, true, false);
         assert_eq!(app.annot.selected, Some(id));
 
-        // 属性窗里改描边 + 填充
         app.annot.style.stroke = [1, 2, 3];
         app.annot.style.fill = Some([9, 8, 7]);
         app.annot.apply_style_to_selected();
@@ -799,14 +781,14 @@
         assert_eq!(a.style.fill, Some([9, 8, 7]), "填充改动应落到标注上");
     }
 
-    /// 回归：拖动图形要跟手，且指针拖出画布再回来不能跳。
+    /// 回归：拖动图形要跟手，指针拖出画布再回来不能跳。
     #[test]
     fn dragging_shape_follows_pointer_without_jumps() {
         let mut app = test_app();
         app.annot.tool = Tool::Rect;
         let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
 
-        // 画一个矩形：PDF (100,600)-(200,700) → 屏幕 (200,192)-(300,292)
+        // 矩形 PDF (100,600)-(200,700) → 屏幕 (200,192)-(300,292)
         let p0 = egui::pos2(200.0, 192.0);
         let p1 = egui::pos2(300.0, 292.0);
         app.handle_annotation_input(avail, Some(p0), true, false, true, false);
@@ -820,7 +802,7 @@
         };
         let start = center(&app);
 
-        // 按下矩形中心并向下拖 5 帧，每帧 10px
+        // 中心按下向下拖 5 帧，每帧 10px
         app.annot.tool = Tool::Select;
         let mut y = 242.0;
         app.handle_annotation_input(avail, Some(egui::pos2(250.0, y)), true, false, true, false);
@@ -829,19 +811,19 @@
             app.handle_annotation_input(avail, Some(egui::pos2(250.0, y)), false, false, true, false);
         }
         let moved = center(&app);
-        // 屏幕下移 50px = PDF y 减少 50
+        // 屏幕下移 50px = PDF y 减 50
         assert!(
             (start.1 - moved.1 - 50.0).abs() < 0.5,
             "拖动应跟手：Δy={}",
             start.1 - moved.1
         );
 
-        // 拖出画布（远超底部）→ 被夹在画布边缘，不应该继续飞
+        // 拖出画布被夹在边缘，不应继续飞
         app.handle_annotation_input(avail, Some(egui::pos2(250.0, 5000.0)), false, false, true, false);
         let edge = center(&app);
         assert!(edge.1 < moved.1, "拖出画布时应继续跟到边缘");
 
-        // 指针从边缘（700）回到 300：图形应连续地跟着回移 400，而不是跳到别处
+        // 指针从边缘回移到 300：图形连续回移 400，不跳
         app.handle_annotation_input(avail, Some(egui::pos2(250.0, 300.0)), false, false, true, false);
         let back = center(&app);
         assert!(
@@ -855,13 +837,12 @@
         assert!(app.drag.is_none(), "松开后应结束拖拽");
     }
 
-    /// 手型模式下点击画布不应该产生标注
+    /// 手型模式下点击画布不应产生标注。
     #[test]
     fn hand_tool_does_not_draw() {
         let app = test_app();
         assert_eq!(app.annot.tool, Tool::Select);
-        // 手型模式下 viewer 根本不会调用 handle_annotation_input；
-        // 这里验证工具本身不带绘制语义
+        // 手型模式不调用 handle_annotation_input，这里验证工具本身无绘制语义
         assert!(!Tool::Hand.uses_page_annotation());
         assert!(!Tool::TextSelect.uses_page_annotation());
         assert!(Tool::Rect.uses_page_annotation());
@@ -871,7 +852,7 @@
     fn sel_app() -> PdfApp {
         let mut app = test_app();
         app.annot.tool = Tool::TextSelect;
-        // 两个假字符，覆盖 PDF (99..101, 691..693) 和 (109..111, 691..693)
+        // 两个假字符覆盖 PDF (99..101,691..693) 和 (109..111,691..693)
         let chars = vec![
             textsel::CharBox {
                 ch: 'A',
@@ -892,17 +873,16 @@
         app
     }
 
-    /// 剪贴板是全局资源，测试之间要串行
+    /// 剪贴板是全局资源，测试之间须串行。
     static CLIP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// 选完文字（松开鼠标）要真的进系统剪贴板
+    /// 松开鼠标选完文字后须进入系统剪贴板。
     #[test]
     fn text_selection_copies_on_release() {
         let _guard = CLIP_LOCK.lock().unwrap();
-        // **先**把用户原来的剪贴板内容存下来（后面要原样还回去）
+        // 先保存用户原剪贴板内容，测试后还原
         let prev = clipboard::get_text();
-        // 屏幕锁定/被独占时系统剪贴板不可访问（连 PowerShell 都失败）：
-        // 这是环境不可用，跳过而不是误报失败
+        // 剪贴板不可访问时跳过（环境不可用，不误报失败）
         if !clipboard::set_text("SENTINEL") {
             eprintln!("跳过：系统剪贴板当前不可访问");
             return;
@@ -912,11 +892,8 @@
 
         let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {
             let mut app = sel_app();
-            // 按下：选中 A
             app.handle_text_select(avail, Some(egui::pos2(200.0, 200.0)), true, true, false);
-            // 拖动：扩到 B
             app.handle_text_select(avail, Some(egui::pos2(210.0, 200.0)), false, true, false);
-            // 松开：应当自动复制
             app.handle_text_select(avail, Some(egui::pos2(210.0, 200.0)), false, false, true);
             assert!(app.textsel.is_active(), "松开后选中状态应保留");
         });
@@ -929,14 +906,11 @@
         assert_eq!(got.as_deref(), Some("AB"), "松开时应把选中文字写进系统剪贴板");
     }
 
-    /// Ctrl+C 也能复制
+    /// Ctrl+C 也能复制。
     #[test]
     fn ctrl_c_copies_selection() {
         let _guard = CLIP_LOCK.lock().unwrap();
-        // **先**把用户原来的剪贴板内容存下来（后面要原样还回去）
         let prev = clipboard::get_text();
-        // 屏幕锁定/被独占时系统剪贴板不可访问（连 PowerShell 都失败）：
-        // 这是环境不可用，跳过而不是误报失败
         if !clipboard::set_text("SENTINEL") {
             eprintln!("跳过：系统剪贴板当前不可访问");
             return;
@@ -947,7 +921,7 @@
         modifiers.command = true;
         modifiers.ctrl = true;
         let mut raw = egui::RawInput::default();
-        // egui 只从 ModifiersChanged 更新修饰键状态（Key 事件里带的不算）
+        // egui 只从 ModifiersChanged 更新修饰键（Key 事件中的不算）
         raw.events.push(egui::Event::ModifiersChanged(modifiers));
         raw.events.push(egui::Event::Key {
             key: egui::Key::C,
@@ -972,8 +946,7 @@
         assert_eq!(got.as_deref(), Some("AB"), "Ctrl+C 应把选中文字写进系统剪贴板");
     }
 
-    /// 端到端：真窗口流程（pdfium 从临时镜像读图）——插入空白页后
-    /// 页面数要立刻 +1，且新页能被 pdfium 渲染出来。
+    /// 端到端：插入空白页后页数立刻 +1，且新页能被 pdfium 渲染。
     #[test]
     #[ignore = "needs pdfium.dll"]
     fn inserted_page_shows_up_through_pdfium() {
@@ -997,7 +970,7 @@
         let ctx = egui::Context::default();
         let mut app = test_app();
         app.pdfium = Some(Box::leak(Box::new(pdfium)));
-        // 拿不到锁会推迟到下一帧：测试里循环重试（和真 UI 的 pending_open 一样）
+        // 拿不到锁会推迟到下一帧：循环重试（同 UI 的 pending_open）
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             app.open_pdf(&work, &ctx);
@@ -1009,12 +982,12 @@
         }
         let pages = app.page_count;
         assert!(pages >= 2);
-        // 工作副本是延迟创建的：只是看的时候不该花几百毫秒去解析整份 PDF
+        // 工作副本延迟创建：只查看不应解析整份 PDF
         assert!(app.working.is_none(), "打开时不该建工作副本");
         app.page_index = 0;
         app.insert_blank_page(&ctx);
         assert!(app.working.is_some(), "真正改页面时才建工作副本");
-        // 页面编辑后的视图重载也可能因后台渲染占锁而推迟：同样等到它完成
+        // 页面编辑后的视图重载也可能占锁而推迟：同样等到完成
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while app.page_count != pages + 1 {
             if let Some((p, pw)) = app.pending_view_reload.take() {
@@ -1027,22 +1000,19 @@
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
-        // 视图已经按新文档重建（来自临时镜像）
         assert_eq!(app.page_count, pages + 1, "插入后页数要 +1");
         assert_eq!(app.page_dims.len(), pages + 1);
-        // pdfium 真的能渲染新插入的那一页
         let doc = app.doc.as_ref().unwrap();
         let page = doc.pages().get(1).unwrap();
         let cfg = PdfRenderConfig::new().set_target_width(200);
         assert!(page.render_with_config(&cfg).is_ok(), "新页应该能渲染");
-        // 原文件依然没动
+        // 原文件仍未改动
         assert_eq!(std::fs::read(&work).unwrap(), before);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 主线程拿不到 PDFium 锁时，打开文件必须立即返回并排队，
-    /// 不能在 UI 线程死等（慢机上后台渲染/缩略图一占就是几秒到几十秒）。
+    /// 主线程拿不到 PDFium 锁时打开文件须立即返回并排队，不能在 UI 线程死等。
     #[test]
     fn opening_defers_instead_of_blocking_the_ui_thread() {
         let mut app = test_app();
@@ -1081,8 +1051,7 @@
         assert!(app.pending_view_reload.is_some(), "应该排队等下一帧");
     }
 
-    /// 整页纹理缺席（低内存被淘汰/还没出图）但区域图盖住了时，
-    /// 放大镜仍然要画出来，不能因为 page_textures 里没这一页就直接 return。
+    /// 整页纹理缺席但区域图覆盖时，放大镜仍须绘制。
     #[test]
     fn loupe_paints_from_region_texture_without_page_texture() {
         let ctx = egui::Context::default();
@@ -1140,8 +1109,7 @@
         );
     }
 
-    /// 真的能键盘输入：把文字喂给 egui 事件流，编辑框要收进去；
-    /// 然后在画布上点一下，内容必须落到标注上（"文字没法输入"的完整回归）。
+    /// 回归：键盘输入文字进编辑框，点画布后内容落到标注。
     #[test]
     fn typing_reaches_text_annotation() {
         let mut app = test_app();
@@ -1169,7 +1137,6 @@
         let typed = app.text_editor.as_ref().map(|e| e.text.clone()).unwrap_or_default();
         assert!(typed.contains("ABC"), "键盘输入应该进到编辑框，实际 {typed:?}");
 
-        // 点画布 = 确定
         app.handle_annotation_input(avail, Some(egui::pos2(700.0, 700.0)), true, false, true, false);
         assert!(app.text_editor.is_none(), "点画布后编辑框应关闭");
         let text = app
@@ -1180,7 +1147,7 @@
         assert!(text.contains("ABC"), "点画布应把内容写进标注，实际 {text:?}");
     }
 
-    /// 标签的引线端点（anchor）要能被拖走，且文字框不动。
+    /// 标签引线端点（anchor）可拖走，文字框不动。
     #[test]
     fn label_leader_endpoint_is_draggable() {
         let mut app = test_app();
@@ -1199,7 +1166,6 @@
         let start = app.pdf_to_screen(0, anchor0, avail).unwrap();
         let target = start + egui::vec2(40.0, 30.0);
 
-        // 按下 → 拖动 → 松开
         app.handle_annotation_input(avail, Some(start), true, false, true, false);
         assert!(app.drag.is_some(), "应当抓住了一个手柄");
         app.handle_annotation_input(avail, Some(target), false, false, true, false);
@@ -1213,13 +1179,12 @@
         assert!(pos1.dist(&pos0) < 0.5, "文字框不该跟着动");
     }
 
-    /// 拖旋转手柄：标注真的转起来了，转完还能命中到新位置。
+    /// 拖旋转手柄：标注真的旋转，转完能命中新位置。
     #[test]
     fn dragging_rotation_handle_turns_annotation() {
         let mut app = test_app();
         let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
         app.last_viewport = avail;
-        // 放一个矩形
         let id = app.annot.add(
             0,
             Shape::Rect {
@@ -1249,7 +1214,6 @@
             "应该转约 90°，实际 {}°",
             rot.to_degrees()
         );
-        // 转完之后点在旋转后的矩形里能选中，在原来的位置选不中
         let inside_after = app.annot.hit_test(0, Pt::new(200.0, 150.0), 0.5);
         assert_eq!(inside_after, Some(id), "中心永远在矩形里");
         let mut app2 = test_app();
@@ -1263,30 +1227,30 @@
         );
         let id2 = app2.annot.items[0].id;
         app2.annot.items[0].rot = std::f32::consts::FRAC_PI_2;
-        // 原来矩形的右边缘 (290,150)：转 90° 后跑出去了
+        // 原右边缘 (290,150) 旋转后已跑出
         assert_eq!(app2.annot.hit_test(0, Pt::new(290.0, 150.0), 0.5), None);
         assert_eq!(id2, app2.annot.items[0].id);
     }
 
-    /// 尺寸数字：mm 下不带单位、去掉多余的小数零。
+    /// 尺寸数字：mm 下不带单位、去掉多余小数零。
     #[test]
     fn dimension_text_follows_drafting_habit() {
         let mut app = test_app();
-        app.annot.scale.mm_per_pt = 1.0; // 1pt = 1mm，方便验算
+        app.annot.scale.mm_per_pt = 1.0; // 1pt = 1mm
         let mut style = Style::default();
         style.decimals = 1;
         assert_eq!(app.dimension_text(1500.0, &style), "1500");
         assert_eq!(app.dimension_text(65.5, &style), "65.5");
-        // 不是毫米时保留单位，避免歧义
+        // 非毫米时保留单位，避免歧义
         app.annot.measure_unit = annotations::MeasureUnit::Meter;
-        // 1pt = 1000mm = 1m，所以 1500pt = 1500m
+        // 1pt = 1000mm = 1m，1500pt = 1500m
         app.annot.scale.mm_per_pt = 1000.0;
         assert_eq!(app.dimension_text(1500.0, &style), "1500 m");
-        app.annot.scale.mm_per_pt = 1000.0 / 1000.0; // 1pt = 1m 的千分之一 → 1.5 m
+        app.annot.scale.mm_per_pt = 1000.0 / 1000.0; // 1pt = 1m 的千分之一 → 1.5m
         assert_eq!(app.dimension_text(1500.0, &style), "1.5 m");
     }
 
-    /// 选中的文字按行合并成矩形，去掉行尾空白。
+    /// 选中文字按行合并成矩形，去掉行尾空白。
     #[test]
     fn text_selection_becomes_line_rects() {
         use textsel::CharBox;
@@ -1306,12 +1270,12 @@
         ];
         let rows = textsel::line_rects(&chars, 0, 4);
         assert_eq!(rows.len(), 2, "应该分成两行：{rows:?}");
-        // 第一行去掉行尾空格，右边界到 B 的右边
+        // 第一行去行尾空格，右边界到 B 右边
         assert!((rows[0].2 - 22.0).abs() < 0.01, "{rows:?}");
         assert!((rows[1].1 - 80.0).abs() < 0.01, "{rows:?}");
     }
 
-    /// 高亮标注真的能在页面上画出来（不 panic）且能被选中。
+    /// 高亮标注能在页面画出来（不 panic）且能被选中。
     #[test]
     fn text_mark_annotation_is_selectable() {
         let mut app = test_app();
@@ -1327,7 +1291,7 @@
         assert_eq!(shape_kind_label(&app.annot.get(id).unwrap().shape), "高亮");
     }
 
-    /// 面积文字可以拖到别处（位置可调）。
+    /// 面积文字可拖到别处（位置可调）。
     #[test]
     fn area_label_can_be_dragged() {
         let mut app = test_app();
@@ -1347,7 +1311,6 @@
         );
         app.annot.selected = Some(id);
         let (center, _px) = app.measure_label_box(app.annot.get(id).unwrap(), avail).unwrap();
-        // 点在文字上按下
         app.handle_annotation_input(avail, Some(center), true, false, true, false);
         assert!(
             matches!(app.drag.as_ref().map(|d| &d.kind), Some(DragKind::LabelMove { .. })),
@@ -1357,11 +1320,11 @@
         app.handle_annotation_input(avail, Some(target), false, false, true, false);
         app.handle_annotation_input(avail, Some(target), false, false, false, true);
         let off = app.annot.get(id).unwrap().label_off;
-        // PDF 的 y 向上，屏幕往下拖 → PDF 的 y 变小
+        // PDF 的 y 向上：屏幕往下拖 → PDF y 变小
         assert!(off.x > 5.0 && off.y < -5.0, "偏移量应被记录：{off:?}");
     }
 
-    /// 快捷键总表要能被搜索面板正确渲染：分组非空、名字不重复、关键绑定都在。
+    /// 快捷键总表能被搜索面板正确渲染：分组非空、名字不重复、关键绑定齐全。
     #[test]
     fn keymap_is_complete_and_consistent() {
         assert!(KEYMAP.len() >= 5, "应有文件/编辑/视图/标注/其它 分组");
@@ -1379,7 +1342,6 @@
             }
         }
         assert!(bound > 15, "带快捷键的功能太少：{bound}");
-        // 关键绑定不能在文档里写错
         let find = |n: &str| {
             KEYMAP
                 .iter()
@@ -1398,7 +1360,6 @@
         assert_eq!(find("手型模式（拖页面）"), "H");
         assert_eq!(find("文字模式（选字 / 复制）"), "F");
         assert_eq!(find("帮助浮层"), "F1");
-        // 标注旋转不提供快捷键
         // 标注旋转只用手柄/属性面板，不设快捷键
         assert!(
             !KEYMAP
@@ -1409,7 +1370,7 @@
         );
     }
 
-    /// G / H / F = 三种浏览模式的快捷键。
+    /// G / H / F = 三种浏览模式快捷键。
     #[test]
     fn mode_keys_switch_browse_mode() {
         use egui::{Key, Modifiers};
@@ -1425,7 +1386,7 @@
                 egui::pos2(0.0, 0.0),
                 egui::vec2(900.0, 700.0),
             ));
-            // egui 的修饰键来自 ModifiersChanged 事件，不是 Key 事件里的字段
+            // egui 修饰键来自 ModifiersChanged 事件，不是 Key 事件字段
             if mods != Modifiers::NONE {
                 input.events.push(egui::Event::ModifiersChanged(mods));
             }
@@ -1459,7 +1420,7 @@
         assert_eq!(app.annot.tool, Tool::TextSelect, "Ctrl+H 不该切模式");
     }
 
-    /// 工具栏里不再有云线工具，云线改成线型。
+    /// 工具栏不再有云线工具，云线改成线型。
     #[test]
     fn cloud_is_a_line_style_not_a_tool() {
         assert!(
@@ -1469,11 +1430,11 @@
         assert_eq!(annotations::Tool::ALL.len(), 19);
         assert!(annotations::LineStyle::ALL.contains(&LineStyle::Cloud));
         assert_eq!(LineStyle::Cloud.label(), "云线");
-        // 线型能存盘再读回来
+        // 线型能存盘再读回
         assert_eq!(LineStyle::from_index(LineStyle::Cloud.as_index()), LineStyle::Cloud);
     }
 
-    /// 云线只是画法不同：命中检测仍按矩形算。
+    /// 云线只是画法不同，命中检测仍按矩形算。
     #[test]
     fn cloud_rect_hit_tests_as_rect() {
         let mut app = test_app();
@@ -1491,19 +1452,19 @@
         assert_eq!(app.annot.hit_test(0, Pt::new(200.0, 260.0), 0.5), None);
     }
 
-    /// 关窗口提示：已保存过就不再问；有没保存的标注改动 / 页面改动才问。
+    /// 关窗提示：已保存过不再问；有未保存的标注/页面改动才问。
     #[test]
     fn adding_annotations_makes_close_ask_to_save() {
         // 没打开文档：不问
         assert!(!needs_close_confirm(false, false, false));
         // 什么都没改：不问
         assert!(!needs_close_confirm(true, false, false));
-        // 有没保存的标注改动
+        // 有未保存标注改动：问
         assert!(needs_close_confirm(true, true, false));
-        // 只有页面改动
+        // 只有页面改动：问
         assert!(needs_close_confirm(true, false, true));
 
-        // 端到端：真打开 PDF → 加标注 → 未保存 → 保存后不再问
+        // 端到端：打开 PDF → 加标注 → 未保存 → 保存后不再问
         let mut app = test_app();
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
         let Some(pdfium) =
@@ -1519,16 +1480,15 @@
             return;
         };
         app.doc = Some(std::sync::Arc::new(doc));
-        // 侧车路径存在（正常打开文件时一定有）
+        // 侧车路径存在（正常打开文件时一定存在）
         app.save_path = Some(
             std::env::temp_dir().join(format!("kurisupdf_close_{}.kurisu.json", std::process::id())),
         );
-        // 和打开文档时一样：当前标注就是已保存状态
+        // 同打开文档：当前标注即已保存状态
         app.saved_hash = app.annot.user_hash();
         assert!(!app.any_unsaved(), "刚打开不该问");
 
-        // 懒加载的 PDF 自带标注（翻页时才读）不能算"未保存"：
-        // 加一条 from_pdf 的标注，哈希不变 → 仍然不问
+        // 懒加载 PDF 自带的 from_pdf 标注不算未保存：哈希不变，仍不问
         let before = app.annot.user_hash();
         let a = annotations::Annotation {
             id: 999_001,
@@ -1559,7 +1519,7 @@
         );
         assert!(app.any_unsaved(), "加完标注还没保存，应该问一句");
 
-        // 存过侧车（自动保存就是这一步）→ 不再问
+        // 存过侧车（自动保存）→ 不再问
         app.saved_hash = app.annot.user_hash();
         assert!(!app.any_unsaved(), "保存过就不该再问");
 
@@ -1570,7 +1530,7 @@
         assert!(app.any_unsaved(), "改了之后又要问");
     }
 
-    /// 比例尺的两种方式：直接选图纸比例 / 在图上量取。
+    /// 比例尺两种方式：直接选图纸比例 / 图上量取。
     #[test]
     fn scale_modes_are_consistent() {
         assert!(matches!(
@@ -1586,26 +1546,23 @@
         assert_eq!(trim_num(0.5), "0.5");
         assert_eq!(trim_num(2000.0), "2000");
 
-        // 选一个标准比例 → mm/pt 与说明都要跟着变
+        // 选标准比例 → mm/pt 与说明跟着变
         let mut app = test_app();
         app.apply_scale_ratio(100.0);
         assert!((app.annot.scale.mm_per_pt - 25.4 / 72.0 * 100.0).abs() < 1e-4);
         assert!(app.annot.scale.desc.contains("1:100"), "{}", app.annot.scale.desc);
         assert!(matches!(app.scale_mode, ScaleMode::Pick));
-        // 标准比例表里都是常用值
+        // 标准比例表都是常用值
         assert!(STANDARD_SCALES.contains(&100.0));
         assert!(STANDARD_SCALES.len() >= 15);
     }
 
-    /// 标定比例尺：点尺寸标注的端点要吸得住。
-    ///
-    /// 尺寸线离被测点偏了一个 `gap`，图上没有可见标记落在 a/b 上，
-    /// 所以顶点容差给到 12 屏幕像素——手抖也不会漏。
+    /// 标定比例尺：尺寸端点容差 12 屏幕像素（尺寸线偏 gap，图上无可见标记）。
     #[test]
     fn calibrate_snaps_to_dimension_endpoints() {
         let mut app = test_app();
         app.page_dims = vec![(800.0, 600.0)];
-        app.scale = 1.0; // 1 屏幕像素 = 1pt，容差就是 12pt
+        app.scale = 1.0; // 1 屏幕像素 = 1pt，容差即 12pt
         app.snap_enabled = true;
         app.last_modifiers = egui::Modifiers::default();
         app.annot.add(
@@ -1617,19 +1574,18 @@
             },
             Style::default(),
         );
-        // 端点附近 10pt 内：吸到端点**本身**（不是偏了 gap 的尺寸线）
+        // 端点附近 10pt 内吸到端点本身（非偏 gap 的尺寸线）
         let (p, hint) = app.snap_point(0, Pt::new(105.0, 108.0), None);
         assert!((p.x - 100.0).abs() < 1e-3 && (p.y - 100.0).abs() < 1e-3, "{p:?}");
         assert!(hint.is_some(), "吸上了要给提示");
-        // 第二个端点 likewise
         let (p2, _) = app.snap_point(0, Pt::new(294.0, 104.0), None);
         assert!((p2.x - 300.0).abs() < 1e-3, "{p2:?}");
-        // 超过容差就不吸（这里没有页面位图，只可能吸到顶点）
+        // 超容差不吸（无页面位图时只可能吸顶点）
         let (p3, h3) = app.snap_point(0, Pt::new(160.0, 160.0), None);
         assert!((p3.x - 160.0).abs() < 1e-3 && h3.is_none(), "{p3:?}");
     }
 
-    /// 标定时把尺寸标注的两个端点画出来（不然图上根本没有标记可点）。
+    /// 标定时画出尺寸标注两个端点，便于点击。
     #[test]
     fn calibrate_shows_dimension_endpoints() {
         let ctx = egui::Context::default();
@@ -1654,7 +1610,7 @@
         assert_eq!(shapes, 2, "两个端点各一个空心圈：{shapes}");
     }
 
-    /// 放大镜的 uv 必须和页面网格一致（v 由 PDF 的 y 向上翻成图像向下）。
+    /// 放大镜 uv 与页面网格一致（v 由 PDF y 向上翻成图像向下）。
     #[test]
     fn loupe_uv_matches_the_page_mapping() {
         let (w, h) = (600.0f32, 800.0f32);
@@ -1663,23 +1619,23 @@
         assert!((r.center().x - 0.5).abs() < 1e-4);
         assert!((r.center().y - 0.5).abs() < 1e-4);
         assert!((r.width() - 20.0 / w).abs() < 1e-4);
-        // 靠上（PDF 的 y 大）→ v 小
+        // 靠上（PDF y 大）→ v 小
         let top = loupe_uv(Pt::new(300.0, 780.0), 20.0, w, h);
         assert!(top.center().y < 0.1, "{:?}", top);
-        // 靠下（PDF 的 y 小）→ v 大
+        // 靠下（PDF y 小）→ v 大
         let bot = loupe_uv(Pt::new(300.0, 20.0), 20.0, w, h);
         assert!(bot.center().y > 0.9, "{:?}", bot);
-        // 永远 min < max，且不越界
+        // 永远 min < max 且不越界
         for y in [-50.0f32, 0.0, 400.0, 800.0, 900.0] {
             let r = loupe_uv(Pt::new(0.0, y), 60.0, w, h);
             assert!(r.min.x >= 0.0 && r.max.x <= 1.0 && r.min.y <= r.max.y);
         }
     }
 
-    /// 放大镜里的十字相对光标：向右/向下为正，PDF 的 y 要翻成屏幕的 y。
+    /// 放大镜十字相对光标：右/下为正，PDF y 翻成屏幕 y。
     #[test]
     fn loupe_cross_offset_follows_screen_coordinates() {
-        // 图心在 (raw+target)/2，所以落点只偏**一半**：2pt → 1pt → ×6 = 6px
+        // 图心在 (raw+target)/2，落点只偏一半：2pt→1pt→×6=6px
         let off = loupe_cross_offset(Pt::new(10.0, 10.0), Pt::new(12.0, 13.0), 1.0, 6.0);
         assert!((off.x - 6.0).abs() < 1e-4, "{off:?}");
         assert!((off.y + 9.0).abs() < 1e-4, "{off:?}"); // PDF y 大 → 屏幕向上
@@ -1688,13 +1644,13 @@
         assert_eq!((z.x, z.y), (0.0, 0.0));
     }
 
-    /// 属性面板的高度估算要跟着行数走（多一行控件不加高度就会画到框外）。
+    /// 属性面板高度估算须随行数增长，避免控件画到框外。
     #[test]
     fn props_panel_height_tracks_extra_rows() {
         let base = props_panel_height(false, false, false, false);
         assert_eq!(base, 168.0, "3 行样式 + 图层行 + 底部图标行");
         assert_eq!(props_panel_height(false, false, true, false), 198.0, "更多");
-        // 文字 + 更多：多两行（细体/边框、行距）
+        // 文字+更多多两行（细体/边框、行距）
         assert_eq!(
             props_panel_height(true, false, true, false),
             198.0 + 26.0 + 44.0,
@@ -1703,13 +1659,12 @@
         assert_eq!(props_panel_height(true, false, false, false) - base, 26.0, "文字/标签行");
         assert_eq!(props_panel_height(false, false, false, true) - base, 20.0, "只读/多选小字");
         assert_eq!(props_panel_height(false, true, false, false) - base, 30.0, "节点编辑行");
-        // 折线选中时最高：三行样式 + 显示长度 + 节点编辑 + 底部图标
+        // 折线选中时最高：三行样式+显示长度+节点编辑+底部图标
         let poly = props_panel_height(false, true, false, false);
         assert!(poly > base, "折线要更高：{poly} vs {base}");
     }
 
-    /// 端到端：折线选中时，属性面板里必须**看得见**节点编辑命令（文字按钮），
-    /// 而且面板实际高度不能超过估算高度（否则会画到背景框外）。
+    /// 端到端：折线选中时属性面板须显示节点编辑命令，实际高度不超过估算值。
     #[test]
     fn props_panel_shows_node_editing_commands() {
         fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -1740,7 +1695,7 @@
             Style::default(),
         );
         app.annot.selected = Some(id);
-        // 指针落在画布上，否则面板会自动隐藏
+        // 指针落在画布上，否则面板自动隐藏
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,

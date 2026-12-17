@@ -1,13 +1,5 @@
-//! 把标注写回 PDF（另存为新文件，**绝不覆盖源文件**）。
-//!
-//! 只用标准 PDF 注解字典（Square / Circle / Line / PolyLine / Polygon / Ink /
-//! FreeText），带 `/C` 颜色、`/CA` 透明度、`/Border` 线宽；不生成 AP 外观流——
-//! Acrobat / pdfium / 大多数阅读器都会自己渲染这些标准注解。
-//!
-//! 设计原则：
-//! * **另存为**：源文件只读，写坏了也不影响原件
-//! * 认不出的形状跳过并计数，不阻塞导出
-//! * 写完后可用 pdfium 重新打开读回校验（见 `write_annotations` 的调用方与测试）
+//! 把标注写回 PDF（另存为新文件，绝不覆盖源文件）。
+//! 用标准注解字典（带 /C、/CA、/Border），不生成 AP 外观流；认不出的形状跳过并计数。
 
 use std::path::Path;
 
@@ -73,11 +65,7 @@ fn ensure_font(doc: &mut Document) -> Object {
     Reference(id)
 }
 
-/// Helvetica 的字宽（千分之一 em），对应 ASCII 32..126。
-///
-/// 只用来算"这一行有多宽"（下划线画到哪、文字能不能放得下）。
-/// 中文等非 ASCII 按 1em 估——FreeText 的字体本来就是 Helvetica，
-/// 中文在那个字体里也就这个宽度量级。
+/// Helvetica 字宽（千分之一 em，对应 ASCII 32..126），仅用于估算行宽；非 ASCII 按 1em 估。
 const HELV_W: [u16; 95] = [
     278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, //
     556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, //
@@ -103,11 +91,8 @@ fn line_width(text: &str, size: f32) -> f32 {
     em * size
 }
 
-/// 给文字/标签生成外观流（`/AP /N`）：逐行画字 + 可选的下划线。
-///
-/// 为什么必须自己画：FreeText 只有 `/DA`（字体、字号、颜色）和 `/Contents`（文字），
-/// 没有"下划线"和"行距"这两个属性。不生成 `/AP` 的话，阅读器会按它自己的规矩排版，
-/// 于是屏幕上有的下划线、调过的行距，导出后就没了。
+/// 给文字/标签生成外观流（`/AP /N`）：逐行画字 + 可选下划线。
+/// FreeText 无下划线/行距属性，不生成 `/AP` 则导出的阅读器排版会丢失这些效果。
 #[allow(clippy::too_many_arguments)]
 fn text_appearance(
     doc: &mut Document,
@@ -143,7 +128,7 @@ fn text_appearance(
     ops.push_str("BT\n");
     ops.push_str(&format!("/Helv {size:.2} Tf\n"));
     ops.push_str(&format!("{r:.3} {g:.3} {b:.3} rg\n"));
-    // 第一行基线：从顶部往下留 pad + 0.8 个字高（Helvetica 的升部约 0.72em）
+    // 第一行基线：顶部向下留 pad + 0.8 字高
     let mut baseline = h - pad - size * 0.8;
     let mut first = true;
     for line in text.split('\n') {
@@ -194,10 +179,7 @@ fn text_appearance(
 }
 
 /// 把标注写到 `dst`（源文件 `src` 只读）。
-///
-/// `password` 用来打开加密的源文件；`encrypt_with` 非空时，出口处会重新加密，
-/// 保证「原来有密码的 PDF」另存/写回之后仍然有密码。
-/// 源文件加密但没给输出密码时直接报错，绝不静默产出明文。
+/// 加密源需 `password`；`encrypt_with` 非空则重新加密，源文件加密但未给输出密码时报错，绝不产出明文。
 pub fn write_annotations(
     src: &Path,
     dst: &Path,
@@ -213,9 +195,8 @@ pub fn write_annotations(
     )
 }
 
-/// 同 `write_annotations`，但可以由调用方显式传入从原文件读到的加密信息
-/// `(权限位, /O)`。用于加密 PDF 有未保存页面改动、经由明文暂存文件另存的场景：
-/// 暂存文件本身不带加密字典，只能从原文件读出后再传进来，才能保留原权限位（R-2）。
+/// 同 `write_annotations`，但可显式传入原文件加密信息 `(权限位, /O)`，
+/// 用于经明文暂存文件另存时保留原权限位（暂存文件本身不带加密字典）。
 pub fn write_annotations_with_inherited(
     src: &Path,
     dst: &Path,
@@ -227,8 +208,7 @@ pub fn write_annotations_with_inherited(
     seq: &crate::annotations::SeqConfig,
     inherited_override: Option<(i32, Vec<u8>)>,
 ) -> Result<WriteReport, String> {
-    // lopdf 0.47 对加密文件是懒加载的：先 load 再 decrypt 会得到一个 0 对象文档。
-    // 必须在 load 时就带上密码，页面树和内容流才会被正确解出来。
+    // lopdf 对加密文件懒加载：必须在 load 时带密码，否则只能得到 0 对象文档
     let was_encrypted = crate::pdfedit::is_encrypted(src);
     if was_encrypted && !matches!(encrypt_with, Some(pw) if !pw.is_empty()) {
         return Err(String::from("源 PDF 有密码：写出时必须指定输出密码，不能生成明文副本"));
@@ -251,8 +231,7 @@ pub fn write_annotations_with_inherited(
     // 自动编号：和界面用同一套算法，屏幕上几号、导出就是几号
     let nums = crate::annotations::seq_numbers_for(items, seq);
 
-    // 先摘掉被用户"接管/删除"的原标注：这些位置会由下面的 items 重新写回去，
-    // 不摘掉的话另存为的副本里同一处会有两份。
+    // 先摘掉被用户接管/删除的原标注，避免另存副本中同一处出现两份
     if !hidden_pdf.is_empty() {
         let mut by_page: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
         for (page, slot) in hidden_pdf {
@@ -307,8 +286,7 @@ pub fn write_annotations_with_inherited(
             continue;
         }
 
-        // 旋转过的标注：把旋转烘焙进几何，写回后视觉一致
-        // （PDF 没有通用的"旋转注解"，矩形/椭圆会落成多边形）
+        // 旋转过的标注：把旋转烘焙进几何（PDF 无通用旋转注解）
         let baked_shape;
         let shape: &Shape = if a.rot != 0.0 && a.shape.bakes_rotation() {
             match a.shape.rotated(a.center(), a.rot) {
@@ -347,7 +325,7 @@ pub fn write_annotations_with_inherited(
                 for (a, b) in rects {
                     let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
                     let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
-                    // 顺序：左上、右上、右下、左下（PDF 里 y 向上）
+                    // 顺序：左上、右上、右下、左下（y 向上）
                     quads.extend([
                         Object::Real(x0),
                         Object::Real(y1),
@@ -410,8 +388,7 @@ pub fn write_annotations_with_inherited(
                 d.set("Vertices", Object::Array(verts(points)));
                 true
             }
-            // 插入的图片：嵌成 Image XObject（带 SMask 透明），再用 /Stamp 的外观流画上去。
-            // 叠加模式用 /BM /Multiply（真正的逐像素相乘，不是"白底透明"那种近似）。
+            // 插入的图片：嵌成 Image XObject（带 SMask 透明），用 /Stamp 外观流绘制。
             Shape::Image { asset, a: p, b: q } => {
                 let Some((iw, ih, rgba)) = crate::assets::load_rgba(src, asset) else {
                     // 图片丢了（拷走了 PDF 却没带 .kurisu-assets）：跳过并计数，不写半个坏注解
@@ -426,11 +403,7 @@ pub fn write_annotations_with_inherited(
                 let (y0, y1) = (p.y.min(q.y), p.y.max(q.y));
                 let (bw, bh) = ((x1 - x0).max(1.0), (y1 - y0).max(1.0));
 
-                // 叠加模式：和屏幕上同一套做法——白底变透明，让底图透出来。
-                //
-                // 本来想用 `/BM /Multiply`（PDF 原生混合模式），但外观流里的混合模式
-                // 各家处理不一致：poppler 会把图乘到黑色背景上，整块变黑。
-                // "白底透明"对线稿/图章/扫描件就是正片叠底的效果，而且所见即所得。
+                // 叠加模式不用 /BM /Multiply（各家渲染不一致）；改用白底透明，效果等同正片叠底。
                 let rgba = if a.style.blend == crate::annotations::BlendMode::Multiply {
                     crate::assets::multiply_rgba(iw, ih, &rgba)
                 } else {
@@ -471,14 +444,10 @@ pub fn write_annotations_with_inherited(
                 let _ = img.compress();
                 let img_id = doc.add_object(img);
 
-                // 外观流的坐标是"注解自己的空间"，BBox 再被映射到 /Rect。
-                // 所以这里绕 BBox 中心旋转，BBox 取转完的四角，/Rect 用同样大小的矩形 ——
-                // 两边等大时映射就是纯平移，不会被拉伸。
+                // 外观流坐标在 BBox 空间，/Rect 与 BBox 等大时映射为纯平移
                 let (cos, sin) = (a.rot.cos(), a.rot.sin());
-                // 单位正方形绕 (0.5,0.5) 旋转，再放大到 bw×bh：
-                //   M = S · T(0.5,0.5) · R · T(-0.5,-0.5)
-                // 展开成 PDF 矩阵形式 [a b c d e f]。
-                // （先缩放再旋转会把平移量也算成"缩放后"的，位置会飞到几万点外）
+                // 单位正方形绕 (0.5,0.5) 旋转再放大 bw×bh：M = S·T(0.5,0.5)·R·T(-0.5,0.5)；
+                // 先平移再旋转，否则平移量会被缩放错位。
                 let mat = [
                     bw * cos,
                     bh * sin,
@@ -546,8 +515,8 @@ pub fn write_annotations_with_inherited(
                 d.set("AP", dictionary! { "N" => Object::Reference(form_id) });
                 true
             }
-            // 建筑符号：展开成矢量路径。闭合且填充的落成 /Polygon（带 /IC 填充色），
-            // 其余落成 /PolyLine——和手画的折线/多边形完全一样，任何阅读器都能看。
+            // 建筑符号：展开成矢量路径；闭合填充落成 /Polygon（带 /IC），
+            // 其余落成 /PolyLine。
             Shape::Symbol { id, a: p, b: q } => {
                 match symbols.get(id).map(|d| (d, d.place(*p, *q, a.rot.to_radians()))) {
                     // 符号库里没有（用户删了图库文件）或路径为空 → 跳过，报告里计一笔
@@ -638,7 +607,7 @@ pub fn write_annotations_with_inherited(
                 d.set("Contents", Object::string_literal("半径测量"));
                 true
             }
-            // 图章：/Stamp + 自带外观流（双线框 + 居中文字），旋转直接烘进内容流矩阵
+            // 图章：/Stamp + 自带外观流（双线框 + 居中文字），旋转烘进内容流矩阵
             Shape::Stamp { a: p, b: q, text } => {
                 let (x0, x1) = (p.x.min(q.x), p.x.max(q.x));
                 let (y0, y1) = (p.y.min(q.y), p.y.max(q.y));
@@ -756,9 +725,7 @@ pub fn write_annotations_with_inherited(
                 };
                 d.set("Subtype", Object::Name(b"FreeText".to_vec()));
                 d.set("Contents", Object::string_literal(shown.as_str()));
-                // 下划线 / 自定义行距：PDF 的 FreeText 没有这两个属性，
-                // 不生成外观流的话"屏幕上有的线、导出的 PDF 里没有"。
-                // 只在真的用到时才生成，其余情况保持原来的"让阅读器自己排"。
+                // 下划线/自定义行距需生成外观流（FreeText 无此属性）；仅用到时生成，其余让阅读器排版。
                 if a.style.text_underline || (a.style.line_spacing - 1.2).abs() > 0.01 {
                     if let Some(ap) = text_appearance(
                         &mut doc,
@@ -773,7 +740,7 @@ pub fn write_annotations_with_inherited(
                         d.set("AP", dictionary! { "N" => ap });
                     }
                 }
-                // 文字颜色 / 字号写进 DA（以前固定黑字 12pt，用户设的颜色全丢了）
+                // 文字颜色/字号写进 DA
                 d.set(
                     "DA",
                     Object::string_literal(format!(
@@ -855,9 +822,7 @@ pub fn write_annotations_with_inherited(
     Ok(report)
 }
 
-/// 启动清理：删掉 `%TEMP%` 中超过 1 小时的明文工作副本 `kurisupdf-work-*.pdf`。
-/// 崩溃 / 强杀不走正常的 remove_file，明文图纸会永久留在临时目录。
-/// 返回删掉的个数。
+/// 启动清理：删掉 `%TEMP%` 中超过 1 小时的明文工作副本 `kurisupdf-work-*.pdf`（防崩溃残留）；返回删除个数。
 pub fn cleanup_stale_work_copies() -> usize {
     cleanup_stale_work_copies_in(&std::env::temp_dir())
 }
@@ -926,7 +891,6 @@ pub fn save_document(doc: &Document, dst: &Path, encrypt_with: Option<&str>) -> 
 }
 
 /// 原子写盘：先写同目录临时文件 → `sync_all` → `rename` 覆盖。
-///
 /// 任何一步失败，原文件字节不变；临时文件一律清理。
 pub fn save_pdf_atomic(doc: &mut Document, dst: &Path, encrypt_with: Option<&str>) -> Result<(), String> {
     save_pdf_atomic_via(doc, &atomic_tmp_path(dst), dst, encrypt_with)
@@ -993,7 +957,7 @@ mod tests {
     use super::*;
     use crate::annotations::{Pt, Style};
 
-    /// P1-4 回归：只清理超时的 `kurisupdf-work-*.pdf`，别碰别的文件。
+    /// 只清理超时的 `kurisupdf-work-*.pdf`，不碰其它文件。
     #[test]
     fn stale_work_copies_cleanup_only_old_ones() {
         let dir = std::env::temp_dir().join(format!("kurisu_work_p14_{}", std::process::id()));
@@ -1013,8 +977,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// P0-1 回归：加密 PDF 加标注写回后，产物仍然加密；
-    /// 错密码打不开，正确密码能解密并读到标注。
+    /// 加密 PDF 加标注写回后产物仍加密，错密码打不开、正确密码可读出标注。
     #[test]
     fn write_annotations_keeps_encryption() {
         let src = Path::new("test_bookmarks.pdf");
@@ -1086,9 +1049,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R-2 回归：加密 PDF 有未保存页面改动、经明文暂存文件另存时，
-    /// 只要传入从原文件读到的加密信息，产物仍保留原 `/P` 与 `/O`；
-    /// 不传（旧行为）会落回默认权限位并重算 owner。
+    /// 加密 PDF 经明文暂存文件另存时，传入原文件加密信息应保留原 `/P` 与 `/O`；
+    /// 不传则会落回默认权限位并重算 owner。
     #[test]
     fn save_as_from_plain_staging_keeps_original_permissions() {
         let dir = std::env::temp_dir().join(format!(
@@ -1119,12 +1081,10 @@ mod tests {
         }));
         let catalog = plain.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
         plain.trailer.set("Root", Object::Reference(catalog));
-        // 自定义权限位 -1028（允许打印等），与默认值不同
         crate::pdfcrypt::save_encrypted_with(&plain, &src, "pw", None, Some(-1028))
             .expect("生成加密样本");
         let inherited = crate::pdfcrypt::read_encryption_info(&src).expect("读出原加密信息");
         assert_eq!(inherited.0, -1028);
-        // 模拟 dirty 时的明文暂存文件（不带加密字典）
         plain.save(&staging).expect("落明文暂存");
         let symbols = crate::symbols::SymbolLibrary::builtin();
 
@@ -1145,7 +1105,6 @@ mod tests {
         assert_eq!(out.1, inherited.1, "/O 必须保留（owner 口令不变）");
         assert!(Document::load_with_password(&dst, "pw").is_ok());
 
-        // 对照：旧行为（不传原文件加密信息）会落回默认权限位
         write_annotations(
             &staging,
             &dst_old,
@@ -1168,7 +1127,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// P0-2 回归：写盘失败时原文件字节不变，临时文件被清掉。
+    /// 写盘失败时原文件字节不变，临时文件被清掉。
     #[test]
     fn atomic_save_failure_leaves_original_untouched() {
         let dir = std::env::temp_dir().join(format!(
@@ -1183,7 +1142,6 @@ mod tests {
         let dst = dir.join("original.pdf");
         let sentinel = b"%PDF-1.4 ORIGINAL BYTES";
         std::fs::write(&dst, sentinel).expect("造原文件");
-        // tmp 传一个目录路径：写临时文件必然失败，原文件不能被碰
         let bad_tmp = dir.clone();
         let mut doc = Document::with_version("1.4");
         let err = save_pdf_atomic_via(&mut doc, &bad_tmp, &dst, None)

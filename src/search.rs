@@ -22,16 +22,15 @@ pub struct SearchState {
     pub hits: Vec<SearchHit>,
     pub current_hit: usize,
     pub trigger_search: bool,
-    /// 防抖：上次搜索时间
     last_search: Option<std::time::Instant>,
-    /// 后台搜索在途（"搜索中…"）
+    /// 后台搜索在途
     pub pending: bool,
     /// 最近发出去那一次搜索的 tag / 原文（过滤旧结果用）
     pub issued_tag: u64,
     pub issued_query: String,
-    /// 上一帧见过的 query（检测"输入变了"用）
+    /// 上一帧见过的 query
     pub prev_query: String,
-    /// 这次搜索是什么时候发出去的（量"首次抽取 vs 二次命中"用）
+    /// 本次搜索发出时间
     pub issued_at: Option<std::time::Instant>,
     tag_seq: u64,
 }
@@ -156,8 +155,7 @@ pub struct SearchReply {
 }
 
 /// 把一页的 pdfium 文本抽成 `PageText`（字符 + 包围盒）。
-///
-/// 这是唯一碰 pdfium 的一步，也是"首次数秒"的来源；之后搜索全在内存里做。
+/// 这是唯一碰 pdfium 的一步（首次数秒）；之后搜索全在内存里做。
 pub fn extract_page(tp: &PdfPageText) -> PageText {
     let mut chars = String::new();
     let mut boxes: Vec<[f32; 4]> = Vec::new();
@@ -256,9 +254,7 @@ fn search_loop(rx: &mpsc::Receiver<SearchCmd>, reply_tx: mpsc::Sender<SearchRepl
 }
 
 /// 一页的文本层，外加按需折出的小写副本。
-///
-/// `folded` 与 `text` 同生同改（只在这里造、只在 `text` 不变时留着），
-/// 所以「换文档就整层丢掉重建」时缓存不会过期——`gen` 变就 `layers = Vec::new()`。
+/// `folded` 必须与 `text` 同生同改：`gen` 变时整个 layers 会被清空重建。
 struct PageLayer {
     text: PageText,
     folded: Option<FoldedText>,
@@ -292,13 +288,12 @@ fn ensure_layers(doc: &Arc<PdfDocument<'static>>, layers: &mut Vec<Option<PageLa
         if layers[i].is_some() {
             continue;
         }
-        // 整页渲染/区域图在等锁（或用户刚在操作）：先让路，别把它们挤到后面
+        // 整页渲染/区域图在忙时让路，别把它们挤到后面
         while !kurisupdf::pdfguard::background_allowed(400) {
             thread::sleep(std::time::Duration::from_millis(20));
         }
         let _g = kurisupdf::pdfguard::lock();
-        // 注意：`PdfPageText` 借用 page，所以抽取必须在闭包里做完，
-        // 不能把 `text()` 的结果带出闭包。
+        // `PdfPageText` 借用 page，抽取必须在闭包内完成。
         let pt = doc
             .pages()
             .get(i as i32)
@@ -318,9 +313,8 @@ fn search_layers(layers: &mut [Option<PageLayer>], query: &str, ci: bool) -> Vec
     for (page, layer) in layers.iter_mut().enumerate() {
         if let Some(pl) = layer {
             for b in pl.search(query, ci) {
-                // `b` 是 [left, top, right, bottom]，PDF 的 y 向上 → top > bottom。
-                // 而 `egui::Rect` 要求 min ≤ max，所以 min 用 bottom、max 用 top，
-                // 这样 `draw_search_highlights` 里那套换算（min.y 当下边）才对得上。
+                // `b` 是 [left, top, right, bottom]，PDF y 向上；
+                // egui::Rect 要求 min≤max，故 min.y 取 bottom、max.y 取 top。
                 hits.push(SearchHit {
                     page,
                     rect: egui::Rect::from_min_max(

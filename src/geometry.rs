@@ -47,7 +47,6 @@ pub fn has_self_intersection(poly: &[egui::Pos2]) -> bool {
         for j in (i + 1)..n {
             let ni = (i + 1) % n;
             let nj = (j + 1) % n;
-            // 跳过相邻或共享端点的边
             if ni == j || nj == i {
                 continue;
             }
@@ -89,11 +88,9 @@ pub fn triangulate_ear_clipping(poly: &[egui::Pos2]) -> Vec<[u32; 3]> {
             let i1 = idx[i];
             let i2 = idx[(i + 1) % m];
             let (a, b, c) = (poly[i0], poly[i1], poly[i2]);
-            // 凹角略过
             if cross2(a, b, c) <= 1e-6 {
                 continue;
             }
-            // 三角形内若有其他顶点则不是耳朵
             let mut contains = false;
             for &j in &idx {
                 if j == i0 || j == i1 || j == i2 {
@@ -150,7 +147,7 @@ mod tests {
 
     #[test]
     fn triangulates_concave_l_shape() {
-        // L 形（凹多边形），面积 = 100*50 + 50*50 = 7500
+        // L 形（凹多边形）
         let poly = vec![
             pos2(0.0, 0.0),
             pos2(100.0, 0.0),
@@ -219,7 +216,7 @@ mod tests {
 
     #[test]
     fn fill_mesh_self_intersecting_nonzero() {
-        // 蝴蝶结（自交）：非零环绕规则下填满整个外框 100x100 = 10000
+        // 蝴蝶结（自交）：非零环绕规则下填满整个外框
         let poly = vec![
             pos2(0.0, 0.0),
             pos2(100.0, 100.0),
@@ -228,13 +225,12 @@ mod tests {
         ];
         let mesh = fill_mesh(&poly, egui::Color32::RED, false).expect("应产生填充网格");
         let a = mesh_area(&mesh);
-        // 不跨界即可：填充面积应在 (0, 10000] 内
         assert!(a > 0.0 && a <= 10000.5, "填充面积越界: {a}");
     }
 
     #[test]
     fn fill_mesh_self_intersecting_even_odd() {
-        // 同样蝴蝶结，奇偶规则下只填两个三角共 5000
+        // 同样蝴蝶结，奇偶规则下只填两个三角
         let poly = vec![
             pos2(0.0, 0.0),
             pos2(100.0, 100.0),
@@ -261,18 +257,13 @@ use lyon_tessellation::{
 };
 
 /// 用 lyon 对任意多边形（含自交）做路径填充，返回 egui Mesh。
-///
-/// `even_odd` 为 true 时用奇偶规则（自交重叠区挖空），
-/// 否则用非零环绕规则（自交区域仍填充），与 PDF/SVG 默认一致。
+/// `even_odd` 为 true 用奇偶规则，否则用非零环绕规则（PDF/SVG 默认）。
 pub fn fill_mesh(poly: &[egui::Pos2], color: egui::Color32, even_odd: bool) -> Option<egui::Mesh> {
     fill_mesh_sampled(poly, color, even_odd, |_| egui::Color32::WHITE)
 }
 
 /// 正片叠底用的颜色相乘（保留 a 的透明度）。
-///
-/// 注意：`Color32` 内部是**预乘 alpha** 存储的，直接读 `.r()` 拿到的是预乘值。
-/// 这里必须用未预乘的通道相乘再重建，否则半透明颜色会被二次预乘而变暗
-/// （填充色偏暗就是这个问题）。
+/// `Color32` 内部是预乘 alpha，必须用未预乘通道相乘再重建，否则颜色会二次预乘变暗。
 pub fn multiply_color(a: egui::Color32, b: egui::Color32) -> egui::Color32 {
     let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();
     let [br, bg, bb, _] = b.to_srgba_unmultiplied();
@@ -281,9 +272,7 @@ pub fn multiply_color(a: egui::Color32, b: egui::Color32) -> egui::Color32 {
 }
 
 /// 填充网格 + 页面纹理：顶点 UV 映射到页面位图，颜色用填充色。
-///
-/// epaint 渲染带纹理的网格时是 `纹理色 × 顶点色`，所以这里等于**逐像素**
-/// 把填充色乘到页面像素上——这才是真正的「正片叠底」，而不是按顶点取色的近似。
+/// epaint 按 `纹理色 × 顶点色` 逐像素相乘，实现真正的正片叠底。
 pub fn fill_mesh_uv(
     poly: &[egui::Pos2],
     color: egui::Color32,

@@ -1,4 +1,4 @@
-//! 画布坐标换算、视口/缩放/工具状态、放大镜与吸附（从 `main.rs` 搬出的 11.7 第五批）。
+//! 画布坐标换算、视口/缩放/工具状态、放大镜与吸附。
 
 use crate::{
     loupe_cross_offset, loupe_uv, rot_in_page, translate_shape, unrot_in_page, PdfApp,
@@ -13,7 +13,6 @@ impl PdfApp {
         self.scroll_y = self.scroll_y.clamp(0.0, max);
     }
 
-    // ===== 坐标换算（PDF 点 <-> 屏幕像素） =====
 
     /// 某页左上角在屏幕上的坐标。
     pub(crate) fn page_origin(&self, page: usize, avail: egui::Rect) -> Option<egui::Pos2> {
@@ -60,7 +59,6 @@ impl PdfApp {
         ))
     }
 
-    /// 屏幕位置落在哪一页上。
     pub(crate) fn page_at_screen(&self, pos: egui::Pos2, avail: egui::Rect) -> Option<usize> {
         if !self.continuous_mode {
             return Some(self.page_index);
@@ -80,7 +78,6 @@ impl PdfApp {
         None
     }
 
-    /// 删除当前选中的顶点（折线/多边形）。
     pub(crate) fn delete_selected_vertex(&mut self) {
         if let SubSel::Vertex(v) = self.annot.sub {
             let mut ok = false;
@@ -101,7 +98,6 @@ impl PdfApp {
         if let Some(a) = self.annot.selected_mut() {
             new_idx = a.shape.insert_vertex_on_edge(edge);
         }
-        // 插完把新节点选中，方便接着拖它
         if let Some(i) = new_idx {
             self.annot.sub = SubSel::Vertex(i);
         }
@@ -145,7 +141,6 @@ impl PdfApp {
         if curved {
             if let Some((p, q, _)) = a.shape.edge(edge) {
                 let len = p.dist(&q);
-                // 默认弧高约为边长的 15%
                 a.shape.set_edge_bulge(edge, len * 0.15);
             }
         } else {
@@ -184,7 +179,6 @@ impl PdfApp {
         self.request_render();
     }
 
-    // ===== 标注复制/粘贴 =====
 
     pub(crate) fn copy_annots(&mut self) {
         let ids = self.annot.selected_ids();
@@ -245,9 +239,7 @@ impl PdfApp {
     }
 
     /// 调整选中标注的图层顺序（数组末尾 = 最上层）。
-    ///
-    /// 先问一句「还能不能再挪」，不能就只提示一下：直接压上去再改成空，
-    /// 会把撤销栈白占一格（而且 undo 会顺手清掉选中，看着像"按坏了"）。
+    /// 不能挪就只提示：先压上去再改回会占用一格撤销栈并清掉选中。
     pub(crate) fn move_layer(&mut self, dir: LayerMove) {
         let ids = self.annot.selected_ids();
         if ids.is_empty() {
@@ -269,10 +261,7 @@ impl PdfApp {
         self.toast(dir.label());
     }
 
-    /// 标定比例尺时，把尺寸标注的两个端点画出来。
-    ///
-    /// 尺寸线离它被测的两个点偏了一个 `gap`，图上**没有任何可见标记**落在 a/b 上，
-    /// 不给提示根本点不准；这里画空心圈，吸上了就实心 + 光圈。
+    /// 标定比例尺时画出尺寸标注两端点（空心圈，吸附后实心加光圈），否则图上没有可见标记点不准。
     pub(crate) fn paint_calibrate_targets(&self, painter: &egui::Painter, avail: egui::Rect) {
         let accent = egui::Color32::from_rgb(240, 160, 40);
         let hit = self.snap_hint;
@@ -296,12 +285,8 @@ impl PdfApp {
         }
     }
 
-    /// 放大镜：标定比例尺时看清落点（6 倍）。
-    ///
-    /// 内容取自页面纹理的 `uv` 子区域，所以视图旋转、缩放都不影响；
-    /// 十字画在**吸附后**的位置上——看到的十字就是最终落点。
-    /// 吸附放大镜要不要出现：只要吸上了就出（任何工具下，便于确认顶点/线中心），
-    /// 标定比例尺时全程出（没吸上也要看准落点）。
+    /// 放大镜：标定比例尺时看清落点；取页面纹理 uv 子区域，十字画在吸附后的最终落点。
+    /// 吸上就显示（任何工具，便于确认顶点/线中心）；标定比例尺时全程显示。
     pub(crate) fn loupe_wanted(&self) -> bool {
         self.snap_hint.is_some() || self.annot.tool == Tool::Calibrate
     }
@@ -328,9 +313,7 @@ impl PdfApp {
         const SIZE: f32 = 138.0;
         const ZOOM: f32 = 6.0;
         let half = SIZE * 0.5;
-        // 放大镜**不能压住属性条**：属性条就贴在选中图形旁边，放大镜默认也在光标旁，
-        // 两个浮层一叠就看不清了。八个候选方位逐一打分：既不压属性条、也不出画布的
-        // 直接用；都不行就挑"压得最少 + 出界最少"的那个。
+        // 放大镜不能压住属性条：八个候选方位打分，优先不压属性条且不出画布的。
         let gap = 30.0;
         let g = half + gap;
         let props = self.props_rect;
@@ -352,7 +335,6 @@ impl PdfApp {
         let mut best: Option<(f32, egui::Rect)> = None;
         for off in offsets {
             let mut r = egui::Rect::from_center_size(cursor + off, egui::vec2(SIZE, SIZE));
-            // 先夹进画布（夹完还可能压住属性条，那就靠打分挑最不碍事的）
             let dx = (avail.left() + 4.0 - r.left()).max(0.0)
                 - (r.right() - (avail.right() - 4.0)).max(0.0);
             let dy = (avail.top() + 4.0 - r.top()).max(0.0)
@@ -377,8 +359,7 @@ impl PdfApp {
             .map(|(_, r)| r)
             .unwrap_or_else(|| egui::Rect::from_center_size(cursor, egui::vec2(SIZE, SIZE)));
 
-        // 取图以光标与吸附点的**中点**为心：两边都留在视野里（顶点容差 12 屏幕像素，
-        // 全按光标取图时十字会被顶到边缘），同时十字偏离中心多少就是吸附拉动了多少
+        // 以光标与吸附点中点取图，两边都留在视野里，十字偏移即吸附拉动量。
         let ext = SIZE / (self.scale.max(1e-6) * ZOOM);
         let mid = Pt::new((raw.x + target.x) * 0.5, (raw.y + target.y) * 0.5);
         let uv = loupe_uv(mid, ext, w_pt, h_pt);
@@ -387,14 +368,11 @@ impl PdfApp {
             eprintln!("LOUPE cursor={cursor:?} raw={:?} target={:?} uv=({u0:.4},{v0:.4})-({u1:.4},{v1:.4}) ext={ext} rect={rect:?}", (raw.x, raw.y), (target.x, target.y));
         }
         painter.rect_filled(rect.expand(2.0), 5.0, egui::Color32::from_gray(250));
-        let (px0, py1) = (mid.x - ext * 0.5, mid.y + ext * 0.5); // 左上（PDF，y 向上）
-        let (px1, py0) = (mid.x + ext * 0.5, mid.y - ext * 0.5); // 右下
-        let top = h_pt - py1; // 图像坐标（v 向下）
+        let (px0, py1) = (mid.x - ext * 0.5, mid.y + ext * 0.5);
+        let (px1, py0) = (mid.x + ext * 0.5, mid.y - ext * 0.5);
+        let top = h_pt - py1;
         let bottom = h_pt - py0;
-        // 放大镜单独渲一小块高清图（自己一条渲染线程，见 `request_loupe`）：
-        // 放大 6 倍还拿 1:1 的整页图去拉，看到的只是一团糊。
-        // 分辨率取**显示像素的 2 倍**（再配 mipmap 缩回去）：比 1:1 锐，
-        // 又不像以前的 6 倍那样"渲大 6 倍只抽 1/6 的纹素"——细线会闪、会断。
+        // 放大镜单独渲一小块高清图（显示像素 2 倍 + mipmap），1:1 整页图放大 6 倍会糊。
         let need_px = (SIZE * self.ppp.max(1.0) * 2.0).round() as i32;
         let wanted = Region {
             x: px0,
@@ -402,16 +380,13 @@ impl PdfApp {
             w: px1 - px0,
             h: bottom - top,
         };
-        // 每帧都把"想要哪一块"记下来：`request_loupe` 自己判断够不够清、要不要重渲
-        // （不能只在"没画成"时记——用旧图顶着的时候更需要赶紧补一块新的）
+        // 每帧记录想要的区域，request_loupe 自行判断是否够清；用旧图顶着时也要补新块。
         self.loupe_want.set(Some((page, wanted, need_px)));
         let mut drawn = false;
         if let Some(lt) = &self.loupe_tex {
             if lt.page == page && lt.gen == self.doc_gen {
                 let r = lt.region;
-                // 指针挪了一点点、旧图还没完全盖住这一小块时，**照样用旧图**：
-                // 边缘几像素靠夹取采样顶着，总比退回糊的整页图强。
-                // 跑得太远（超过两块）才退回，免得整屏都是拉出来的色带。
+                // 旧图未完全盖住时可继续用旧图（夹取采样顶着），跑太远（超过两块）才退回。
                 let far = (wanted.x + wanted.w * 0.5 - (r.x + r.w * 0.5)).abs() > r.w * 2.0
                     || (wanted.y + wanted.h * 0.5 - (r.y + r.h * 0.5)).abs() > r.h * 2.0;
                 if !far {
@@ -429,9 +404,7 @@ impl PdfApp {
             }
         }
         if !drawn {
-            // 一块高清图都没有：先用区域图（1:1 屏幕像素）或整页图顶着。
-            // 整页纹理不在（低内存被淘汰/还没出图）时，只要区域图盖住了就用区域图，
-            // 不要因为整页纹理缺席就把放大镜整个吞掉。
+            // 没有高清图时用区域图或整页图顶着；别因整页纹理缺席就吞掉放大镜。
             let mut used = false;
             if let Some(rt) = self.region_tex.get(&page) {
                 let r = rt.region;
@@ -461,7 +434,6 @@ impl PdfApp {
                 self.paint_page_uv_in_rect(&painter, rect, tex, (u0, v0, u1, v1));
             }
         }
-        // 边框 + 十字（十字的位置 = 最终落点）
         let accent = egui::Color32::from_rgb(240, 160, 40);
         painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
         // 吸附点相对光标的偏移（PDF 的 y 向上，屏幕向下）
@@ -488,8 +460,7 @@ impl PdfApp {
         if !self.snap_enabled || mods.alt {
             return (pt, None);
         }
-        // 顶点容差比像素大：尺寸标注的 a/b 在图上**没有可见标记**（尺寸线离它偏了
-        // 一个 gap），半径给小了点上去也够不着，所以给 12 屏幕像素
+        // 尺寸标注端点无可见标记，顶点容差取 12 屏幕像素。
         let vtx_tol = 12.0 / self.scale.max(0.05);
         let px_tol = 9.0 / self.scale.max(0.05);
 
@@ -511,18 +482,12 @@ impl PdfApp {
             return (cp, Some(cp));
         }
 
-        // 2) 页面像素边缘（全分辨率 + 亚像素，吸到线的中心而不是边）
-        //
-        // 图源有两种：**区域图**（深度放大时屏幕上真正看到的那张，1 纹理像素 ≈ 1 屏幕像素）
-        // 和整页图（放大时只是占位底图，分辨率按窗口来）。
-        // 旧实现要求整页图宽度**正好等于**当前需要的宽度才肯吸——深度放大下这个条件
-        // 永远不成立（整页图停在窗口宽度上），于是放大看图纸时吸附整个失效。
+        // 图源优先区域图（1 纹理像素 ≈ 1 屏幕像素），其次整页占位图；整页图宽度不必正好匹配当前宽度。
         let mut snapped: Option<Pt> = None;
         if let Some((w_pt, h_pt)) = self.page_dims.get(page).copied() {
             if w_pt > 1.0 && h_pt > 1.0 {
                 let v_down = h_pt - pt.y;
                 let debug = std::env::var("KURISU_SNAP_DEBUG").is_ok();
-                // 2a) 区域图：最清晰，优先
                 if let Some(rt) = self.region_tex.get(&page) {
                     let r = rt.region;
                     if let Some(color) = rt.color.as_ref() {
@@ -555,7 +520,6 @@ impl PdfApp {
                         }
                     }
                 }
-                // 2b) 整页图：区域图没覆盖（或还没渲好）时用；太糊就别硬吸
                 if snapped.is_none() {
                     match self.page_textures.get(&page) {
                         Some(tex) => match tex.color.as_ref() {
@@ -563,9 +527,8 @@ impl PdfApp {
                             None => self.color_refill_cell.set(Some(page)),
                             Some(color) => {
                                 let tw = color.resolution()[0] as f32;
-                                let precision = (w_pt / tw) * self.scale; // 1 像素 ≈ 多少屏幕像素
-                                // 精度阈值放到 4：慢机上区域图可能还在路上，原先要求
-                                // 宽度正好匹配，放大一点后吸附就彻底失效、放大镜也不出来。
+                                let precision = (w_pt / tw) * self.scale;
+                                // 精度阈值放到 4：慢机区域图可能还在路上，避免宽度稍不匹配就失效。
                                 if tw >= 32.0 && precision <= 4.0 {
                                     let u = (pt.x / w_pt).clamp(0.0, 1.0);
                                     let v = (v_down / h_pt).clamp(0.0, 1.0);
@@ -594,7 +557,6 @@ impl PdfApp {
         }
 
         let mut out = snapped.unwrap_or(pt);
-        // 3) 正交约束
         if mods.shift {
             if let Some(a) = anchor {
                 let (dx, dy) = (out.x - a.x, out.y - a.y);

@@ -1,6 +1,6 @@
     use super::*;
 
-    /// 文字/标签的「更多」里要有行距，而且面板高度得跟着长。
+    /// 文字/标签「更多」含行距，且面板高度随之增长。
     #[test]
     fn text_more_panel_shows_line_spacing() {
         fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -61,7 +61,7 @@
         assert!(h <= est + 2.0, "实际 {h} 超过估算 {est}（会画到框外）");
     }
 
-    /// 按参考点缩放：三下点完，图片宽度正好等于两点距离，基点不动。
+    /// 按参考点缩放：三下点完图片宽度等于两点距离，基点不动。
     #[test]
     fn scale_ref_three_clicks_resize_the_image() {
         let mut app = test_app();
@@ -76,10 +76,10 @@
             Style::default(),
         );
         app.begin_scale_ref(id);
-        // 基点：图片左下角 —— 缩放后这个点必须原地不动
+        // 基点图片左下角，缩放后须原地不动
         app.scale_ref_click(0, Pt::new(100.0, 100.0));
         app.scale_ref_click(0, Pt::new(0.0, 500.0));
-        // 参考点 1→2 相距 400：图片宽度从 200 变成 400（2 倍）
+        // 参考点相距 400：图片宽度 200 → 400
         app.scale_ref_click(0, Pt::new(400.0, 500.0));
 
         assert!(app.scale_ref.is_none(), "第三下之后应该退出取点");
@@ -90,7 +90,7 @@
         assert!((b.x - a.x - 400.0).abs() < 1e-3, "宽度应等于参考距离：{}", b.x - a.x);
         assert!((b.y - a.y - 320.0).abs() < 1e-3, "高度按同一比例：{}", b.y - a.y);
         assert!((a.x - 100.0).abs() < 1e-3 && (a.y - 100.0).abs() < 1e-3, "基点不能动");
-        // 撤销要能回退整次缩放
+        // 撤销须回退整次缩放
         app.annot.undo();
         let (a2, b2) = match &app.annot.get(id).unwrap().shape {
             Shape::Image { a, b, .. } => (*a, *b),
@@ -115,7 +115,7 @@
         );
         app.begin_scale_ref(id);
         app.scale_ref_click(0, Pt::new(100.0, 100.0));
-        app.scale_ref = None; // Esc 走的就是这一句
+        app.scale_ref = None; // Esc 即清除 scale_ref
         let (a, b) = match &app.annot.get(id).unwrap().shape {
             Shape::Image { a, b, .. } => (*a, *b),
             other => panic!("形状变了：{other:?}"),
@@ -124,7 +124,7 @@
         assert!((a.x - 100.0).abs() < 1e-3);
     }
 
-    /// 参考点重合（距离 0）要拒绝，不能把图片缩成一条线。
+    /// 参考点重合（距离 0）须拒绝，不能缩成一条线。
     #[test]
     fn zero_length_reference_is_rejected() {
         let mut app = test_app();
@@ -150,12 +150,9 @@
         assert!(app.scale_ref.is_none(), "但也要退出取点，别卡住");
     }
 
-    // ---- 离屏光栅化：不开窗口、不用显卡驱动 ----
+    // 离屏光栅化：纯 CPU，不开窗口、不依赖显卡驱动
 
-    /// 跑几帧界面，把最后一帧光栅化成图片。
-    ///
-    /// 用 `softrender`（纯 CPU）而不是真窗口：不打扰用户，也不依赖驱动。
-    /// 跑 3 帧是为了让字体图集、主题、面板位置都稳定下来。
+    /// 跑 3 帧后用 softrender（纯 CPU）光栅化最后一帧，字体/主题/面板位置才稳定。
     fn offscreen(size: [f32; 2], mut draw: impl FnMut(&mut egui::Ui)) -> kurisupdf::softrender::Canvas {
         let ctx = egui::Context::default();
         fonts::setup_chinese_fonts(&ctx);
@@ -174,7 +171,7 @@
         canvas.expect("至少要跑一帧")
     }
 
-    /// 给离屏测试造一个属性面板环境（不打开 PDF，只测界面）。
+    /// 造一个属性面板环境（不打开 PDF，只测界面）。
     fn props_demo_app(shape: Shape) -> PdfApp {
         let mut app = test_app();
         app.page_dims = vec![(400.0, 400.0)];
@@ -187,7 +184,7 @@
         app
     }
 
-    /// 面板矩形里"内容最靠下的一行"（比较两种面板的高度）。
+    /// 面板矩形中「内容最靠下的一行」（比较两种面板高度）。
     fn content_bottom(img: &image::RgbaImage, rect: egui::Rect) -> u32 {
         let (x0, y0) = (rect.left().max(0.0) as u32, rect.top().max(0.0) as u32);
         let (x1, y1) = (
@@ -211,9 +208,7 @@
         bottom
     }
 
-    /// 折线选中时，属性面板必须真的多画出「节点 插点 删点 成弧」那一行。
-    ///
-    /// 纯 CPU 离屏渲染：不开窗口、不抢焦点、不需要显卡。
+    /// 折线选中时属性面板须多画出「节点 插点 删点 成弧」一行（CPU 离屏）。
     #[test]
     fn offscreen_node_row_is_really_painted() {
         let mut poly_app = props_demo_app(Shape::polyline(vec![
@@ -228,7 +223,6 @@
         let poly = offscreen([440.0, 460.0], |ui| poly_app.props_window(ui.ctx())).image();
         let rect = offscreen([440.0, 460.0], |ui| rect_app.props_window(ui.ctx())).image();
 
-        // 真的画了东西
         let distinct = poly
             .pixels()
             .map(|p| [p[0], p[1], p[2]])
@@ -250,13 +244,13 @@
         }
     }
 
-    /// 整个界面（工具栏 + 画布 + 面板）都要能离屏渲染。
+    /// 整个界面（工具栏+画布+面板）都能离屏渲染。
     #[test]
     fn offscreen_full_ui_renders() {
         let mut app = test_app();
         app.page_dims = vec![(400.0, 400.0)];
         app.scale = 1.0;
-        // test_app 默认深色，这里验浅栗色主题
+        // test_app 默认深色，这里验证浅栗色主题
         app.theme_dark = false;
         app.theme_applied = None;
         app.pointer_pos = Some(egui::pos2(300.0, 300.0));
@@ -267,7 +261,7 @@
             .map(|p| [p[0], p[1], p[2]])
             .collect::<std::collections::HashSet<_>>();
         assert!(distinct.len() > 100, "界面没画出来：{} 种颜色", distinct.len());
-        // 工具栏区域的底色应该是浅栗色系（不是纯白/纯黑）
+        // 工具栏底色应为浅栗色系（非纯白/纯黑）
         let bar = img.get_pixel(400, 12);
         assert!(
             bar[0] > 150 && bar[2] < bar[0],
@@ -279,7 +273,7 @@
         }
     }
 
-    /// 没有位图时画"渲染中"转圈：页面太小就不画，够大就有东西。
+    /// 无位图时画「渲染中」转圈：页面太小不画，够大才有东西。
     #[test]
     fn rendering_hint_respects_room() {
         let app = test_app();
@@ -298,39 +292,39 @@
         assert_eq!(draw(tiny), 0, "页面太小时不该画提示");
         let big = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(600.0, 400.0));
         assert!(draw(big) >= 3, "大页面要画出转圈 + 文字");
-        // 整页比视口大时，提示要落在看得见的那部分
+        // 整页比视口大时提示要落在可见部分
         let huge = egui::Rect::from_min_size(egui::pos2(-400.0, -2000.0), egui::vec2(1684.0, 2384.0));
         assert!(draw(huge) >= 3, "超大页面也要画（画在可见部分）");
     }
 
-    /// 放大到很深时，请求的位图要有限制（否则一张几百 MB、渲好几秒）。
+    /// 深度放大的请求位图须有限制，否则一张几百 MB、渲好几秒。
     #[test]
     fn render_width_is_capped() {
         let mut app = test_app();
-        // 一个 1000 宽（页面区）的窗口：整页图最多渲到屏幕的两倍 = 2000px
+        // 1000 宽窗口：整页图最多渲到屏幕两倍 = 2000px
         app.last_viewport =
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
         app.page_dims = vec![(1684.0, 2384.0)]; // A1，长宽比 1.415
         app.scale = 1.0;
         assert_eq!(app.page_width_px(0), 1684, "正常缩放不裁");
 
-        // 1200%：想要 20208px。先被"总像素"和"绝对宽度"压，再被**屏幕两倍**压到 2000
+        // 1200% 想要 20208px，依次被总像素/绝对宽度/屏幕两倍压到 2000
         app.scale = 12.0;
         let w = app.page_width_px(0) as f32;
         assert!(w < 20208.0, "不能真按 1200% 整页渲：{w}");
         assert_eq!(w, 2000.0, "整页图不该超过屏幕的两倍（多出来的分辨率显示不出来）");
         let h = app.page_height_px(0);
         assert!(w * h <= max_render_pixels() * 1.02, "总像素超上限：{w}x{h}");
-        // 长宽比必须和页面一致（否则画出来会变形）
+        // 长宽比须与页面一致，否则变形
         assert!((h / w - 2384.0 / 1684.0).abs() < 0.01, "长宽比变了：{w}x{h}");
 
-        // 窗口很宽时，"屏幕两倍"就不再是瓶颈，回到总像素/绝对宽度的上限
+        // 宽窗口时屏幕两倍不再是瓶颈，回到总像素/绝对宽度上限
         app.last_viewport =
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(5000.0, 3000.0));
         let w = app.page_width_px(0) as f32;
         assert!(w < 20208.0 && w <= 8000.0, "绝对宽度上限也生效：{w}");
 
-        // 很窄很长的页面：总像素上限才是真正起作用的那条
+        // 窄长页面时总像素上限起作用
         app.page_dims = vec![(100.0, 5000.0)];
         app.scale = 32.0;
         let w = app.page_width_px(0) as f32;
@@ -341,7 +335,7 @@
         );
     }
 
-    /// 缩放时不能把已画好的位图清掉：清了就只剩白底，"过了很久还没有清晰结果"。
+    /// 缩放时不能清掉已画位图，否则只剩白底、长期无清晰结果。
     #[test]
     fn zooming_keeps_the_old_bitmap_as_backdrop() {
         let ctx = egui::Context::default();
@@ -362,7 +356,7 @@
         );
     }
 
-    /// 区域渲染用不了时，必须退回整页渲染（否则永远停在糊的状态）。
+    /// 区域渲染不可用时必须退回整页渲染，否则永远模糊。
     #[test]
     fn deep_zoom_falls_back_when_region_render_is_unavailable() {
         let mut app = test_app();
@@ -374,10 +368,7 @@
         assert!(!app.deep_zoom(0), "区域渲染不可用时不该再算深度放大");
     }
 
-    /// 放大以后必须重新渲染区域图：已有那块"更大、但每点像素更少"的图不能拿来顶。
-    ///
-    /// 回归用例：旧实现比较的是纹理总宽度（≈视口宽度，与缩放无关），
-    /// 于是第一块区域图出来之后就再也不请求了——用户看到的"放大到某一档就不重绘"。
+    /// 回归：放大后须重渲区域图（旧实现比较纹理总宽度，首块区域图后再不请求）。
     #[test]
     fn deeper_zoom_asks_for_a_sharper_region() {
         let ctx = egui::Context::default();
@@ -390,7 +381,7 @@
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 760.0));
         let avail = egui::Rect::from_min_size(egui::pos2(200.0, 120.0), egui::vec2(1000.0, 760.0));
 
-        // 先来一块"覆盖整页、但只有 0.5 像素/点"的区域图（相当于 400% 时渲的）
+        // 先给覆盖整页、仅 0.5px/pt 的区域图（相当于 400% 渲染）
         let img = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
         let tex = ctx.load_texture("region-old", img, egui::TextureOptions::LINEAR);
         app.region_tex.insert(
@@ -408,7 +399,7 @@
             },
         );
 
-        // 放大到 1200%：屏幕像素/点 变成 ~0.59，旧图只有 0.5 —— 不够清，必须重渲
+        // 放大到 1200%：需要 ~0.59px/pt，旧图 0.5 不够清，必须重渲
         app.scale = 12.0;
         app.region_requested.clear();
         let _ = app.region_request_if_needed(0, avail);
@@ -418,7 +409,7 @@
         );
     }
 
-    /// 反过来：已有的区域图分辨率够、也盖得住，就不该重复请求（别把渲染线程压死）。
+    /// 反过来：已有区域图分辨率够且覆盖整页时不应重复请求。
     #[test]
     fn sharp_enough_region_is_not_re_requested() {
         let ctx = egui::Context::default();
@@ -431,8 +422,7 @@
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 760.0));
         let avail = egui::Rect::from_min_size(egui::pos2(200.0, 120.0), egui::vec2(1000.0, 760.0));
 
-        // 12 像素/点（正好是 1200% 需要的密度），盖住整页。
-        // 纹理本身给个小的就行：判断只读 width_px / region 这两个元数据。
+        // 12px/pt（1200% 所需密度）覆盖整页；判断只读 width_px / region 元数据，纹理可小
         let img = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
         let tex = ctx.load_texture("region-sharp", img, egui::TextureOptions::LINEAR);
         app.region_tex.insert(
@@ -459,7 +449,7 @@
         );
     }
 
-    /// 低内存：非当前页的 CPU 位图会被省掉；切过去时按已有宽度补渲一次（只发一次请求）。
+    /// 低内存：省掉非当前页 CPU 位图；切过去按已有宽度补渲一次（只发一次请求）。
     #[test]
     fn switching_page_refills_missing_cpu_image_once() {
         let ctx = egui::Context::default();
@@ -472,22 +462,22 @@
         let tex = ctx.load_texture("p1", img, egui::TextureOptions::LINEAR);
         app.page_textures.insert(
             1,
-            PageTex::single(tex, 400, 566, None), // 省掉了 CPU 位图
+            PageTex::single(tex, 400, 566, None), // 省掉 CPU 位图
         );
         app.page_index = 1;
-        // 吸附发现没有 CPU 像素 → 记在 Cell 里
+        // 吸附无 CPU 像素 → 记在 Cell
         app.color_refill_cell.set(Some(1));
         app.request_single();
         assert_eq!(app.color_refill, Some(1), "应该记下要补像素");
-        // 这一页的纹理还不够清（400 < 595），所以会先请一张整页图——它同时带来 CPU 像素
+        // 纹理不够清（400 < 595）→ 先请整页图，同时带来 CPU 像素
         let first = *app.requested.get(&1).expect("应该发过请求");
         assert!(first >= 400, "请求宽度不合理：{first}");
-        // 再跑一帧不会重复发
+        // 再跑一帧不重复发请求
         app.request_single();
         assert_eq!(app.requested.get(&1), Some(&first), "同一页不该重复请求");
     }
 
-    /// 低内存：连续模式翻开几十页后，页面位图总和不能无限涨。
+    /// 低内存：连续模式翻几十页后页面位图总和不能无限涨。
     #[test]
     fn many_pages_do_not_pile_up_textures() {
         let ctx = egui::Context::default();
@@ -523,7 +513,7 @@
         assert!(app.page_textures.contains_key(&30), "当前页不能删");
     }
 
-    /// 深度放大：要把"屏幕视口"换成"页面上那一块"，且输出像素≈屏幕像素（1:1）。
+    /// 深度放大：屏幕视口换成页面上那一块，输出像素≈屏幕像素（1:1）。
     #[test]
     fn deep_zoom_maps_the_viewport_to_a_page_region() {
         let mut app = test_app();
@@ -535,7 +525,7 @@
         assert!(app.deep_zoom(0), "1200% 应该算深度放大");
 
         let (r, out_w) = app.visible_page_region(0, avail).expect("应该能算出区域");
-        // 视口在页面坐标里是 1060/12 ≈ 88pt；再加余量（可能被页面边界夹住）
+        // 视口在页面坐标中为 1060/12 ≈ 88pt，再加余量（可能被页面边界夹住）
         let viewport_pt = 1060.0 / 12.0;
         assert!(
             r.w >= viewport_pt - 0.5,
@@ -548,31 +538,31 @@
             r.w
         );
         assert!(r.right() <= 1684.5 && r.bottom() <= 2384.5, "区域跑出页面了：{r:?}");
-        // 输出宽度 = 区域在屏幕上的物理像素（1:1，ppp=1）
+        // 输出宽度 = 区域屏幕物理像素（1:1，ppp=1）
         assert!(
             (out_w as f32 - (r.w * 12.0)).abs() < 8.0,
             "输出宽度应该≈区域像素：{out_w}"
         );
 
-        // 旋转 90°：区域仍然落在页面内，长宽比对调
+        // 旋转 90°：区域仍在页面内，长宽比对调
         app.rotation = 90;
         let (r2, _) = app.visible_page_region(0, avail).expect("旋转后也要能算");
         assert!(r2.right() <= 1684.5 && r2.bottom() <= 2384.5, "旋转后跑出页面：{r2:?}");
         assert!(r2.h > r2.w, "旋转 90° 后区域应该更高而不是更宽：{r2:?}");
 
-        // 100%：整页图就是清晰的，不该走区域渲染
+        // 100% 整页图已清晰，不应走区域渲染
         app.rotation = 0;
         app.scale = 1.0;
         assert!(!app.deep_zoom(0), "100% 不该算深度放大");
     }
 
-    /// 页面网格必须铺满屏幕上的页面矩形——高位图宽度有上限，但显示不能变形。
+    /// 页面网格须铺满屏幕上的页面矩形：位图宽度有上限但显示不能变形。
     #[test]
     fn page_mesh_fills_the_view_rect() {
         let ctx = egui::Context::default();
         let mut app = test_app();
         app.page_dims = vec![(1684.0, 2384.0)];
-        app.scale = 12.0; // 1200%：请求宽度会被压到 ~4750，但屏幕上是 20208×28608
+        app.scale = 12.0; // 1200%：请求宽度压到 ~4750，屏幕为 20208×28608
         app.offset = egui::Vec2::ZERO;
         let img = egui::ColorImage::filled([4, 6], egui::Color32::WHITE);
         let tex = ctx.load_texture("page", img.clone(), egui::TextureOptions::LINEAR);
@@ -589,7 +579,7 @@
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.draw_single(ui.painter(), avail);
         });
-        // 找画页面纹理的那个 mesh（顶点数 4）
+        // 找画页面纹理的 mesh（4 顶点）
         let mut checked = false;
         for c in &out.shapes {
             if let egui::Shape::Mesh(m) = &c.shape {
@@ -616,7 +606,7 @@
         assert!(checked, "没找到页面纹理的 mesh");
     }
 
-    /// 缩放时**不丢**旧纹理：新图还没出来之前先拉伸顶上，避免闪白屏。
+    /// 缩放时不丢旧纹理：新图未到先拉伸顶上，避免闪白屏。
     #[test]
     fn zooming_keeps_the_old_texture() {
         let ctx = egui::Context::default();
@@ -636,7 +626,7 @@
             app.page_textures.contains_key(&0),
             "缩放后旧纹理必须留着，否则会先白屏"
         );
-        // 内存里的原始像素也要在（吸附/吸管用）
+        // 内存原始像素也要在（吸附/吸管用）
         assert!(app.page_textures[&0].color.as_ref().unwrap().width() == 595);
     }
 
@@ -646,36 +636,36 @@
         let mut app = test_app();
         app.page_dims = vec![(1684.0, 2384.0)];
 
-        // 布局还没跑过（刚 open）：直接按需要宽度，不猜
+        // 布局未跑过（刚 open）：按需要宽度，不猜
         app.last_viewport = egui::Rect::NOTHING;
         assert_eq!(app.first_render_width(1684), 1684);
 
-        // 常见情况：页面宽度和窗口差不多 → 一次画到位，没有"先糊后清"
+        // 页面宽度与窗口相近 → 一次画到位，无「先糊后清」
         app.last_viewport =
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 900.0));
         assert_eq!(app.first_render_width(1500), 1500);
 
-        // 深度放大（页面宽度远超窗口）：先给一屏宽的图顶上，但要 ≥ 900
+        // 深度放大：先给一屏宽的图顶上，但须 ≥ 900
         app.last_viewport =
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 900.0));
         let w = app.first_render_width(9000);
         assert_eq!(w, 1200, "先用一屏宽度的图顶上");
         assert!(w < 9000);
 
-        // 窗口很窄时预览图不要小到 900 以下（否则糊得离谱）
+        // 窗口很窄时预览图不要小于 900，否则太糊
         app.last_viewport =
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 600.0));
         assert_eq!(app.first_render_width(9000), 900);
     }
 
-    /// 快速判断加密：只扫尾部，不能整份解析（打开大图纸时这点很关键）。
+    /// 快速判断加密：只扫尾部，不能整份解析（打开大图纸关键）。
     #[test]
     fn looks_encrypted_scans_only_the_tail() {
         let dir = std::env::temp_dir().join(format!("kurisu_enc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 普通 PDF（尾部没有 /Encrypt）
+        // 普通 PDF：尾部无 /Encrypt
         let plain = dir.join("plain.pdf");
         let mut body = b"%PDF-1.7\n".to_vec();
         body.extend(std::iter::repeat_n(b'x', 200_000));
@@ -696,7 +686,7 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 空画布上点一下 → 记下"该弹打开对话框了"（真正弹窗在下一帧统一处理）。
+    /// 空画布点击记下「该弹打开对话框」（下一帧统一处理）。
     #[test]
     fn clicking_empty_canvas_asks_to_open() {
         assert!(!empty_click_opens(true, true), "有文档时点画布不该弹打开");
@@ -739,14 +729,14 @@
             out.textures_delta.clear();
         };
 
-        // 先把指针挪进来（交互是以上一帧的 hover 为准），再按下、松开
+        // 先把指针挪进来（交互以上一帧 hover 为准），再按下、松开
         press(None);
         press(Some(true));
         press(Some(false));
         assert!(app.open_requested, "点空画布应该请求打开文件");
     }
 
-    /// 应用图标就是 DSH kurisu 皮肤里的 Amadeus 徽记：绯红→青绿渐变 + 白色 A。
+    /// 应用图标是 Amadeus 徽记：绯红→青绿 135° 渐变 + 白色 A。
     #[test]
     fn app_icon_is_the_kurisu_badge() {
         let img = image::load_from_memory(include_bytes!("../../assets/icon.png"))
@@ -761,7 +751,7 @@
         let br = img.get_pixel(204, 204);
         assert!(tl[3] == 255 && tl[0] > tl[2], "左上应是绯红：{tl:?}");
         assert!(br[3] == 255 && br[2] > br[0], "右下应是青绿：{br:?}");
-        // 中部有白色的 A
+        // 中部有白色 A
         let white = (0..256)
             .flat_map(|y| (0..256).map(move |x| (x, y)))
             .filter(|(x, y)| {
@@ -771,12 +761,12 @@
             .count();
         assert!(white > 800, "中间的白色字母太小：{white} 个像素");
 
-        // 每个尺寸都预渲染过，16px 也要有该有的样子
+        // 每个尺寸都预渲染，16px 也有应有样子
         for s in APP_ICON_SIZES {
             let bytes = app_icon_bytes(*s);
             let im = image::load_from_memory(bytes).unwrap().to_rgba8();
             assert_eq!(im.dimensions(), (*s, *s), "{s}px 图标尺寸不对");
-            // 预乘/去预乘没做对时会出现"半透明黑边"：alpha 很低但 RGB 全黑
+            // 预乘/去预乘出错会出现半透明黑边：alpha 很低但 RGB 全黑
             let mut dark = 0;
             for px in im.pixels() {
                 if px[3] > 8 && px[3] < 200 && px[0] < 60 && px[1] < 60 && px[2] < 60 {
@@ -786,7 +776,7 @@
             assert_eq!(dark, 0, "{s}px 图标边缘发黑（预乘 alpha 没处理对）");
         }
 
-        // 多尺寸 ico：头 6 字节是 ICONDIR，之后每 16 字节一个 ICONDIRENTRY
+        // 多尺寸 ico：头 6 字节 ICONDIR，之后每 16 字节一个 ICONDIRENTRY
         let ico = include_bytes!("../../assets/icon.ico");
         assert_eq!(&ico[0..4], &[0, 0, 1, 0], "ico 魔数不对");
         let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
@@ -798,11 +788,7 @@
         }
     }
 
-    /// 区域渲染"等超时"以后不能一票否决：一次超时只是重新发一次请求，
-    /// 连着三次都没有任何结果才退回整页渲染。
-    ///
-    /// 回归用例：旧代码第一次超时就 `region_unavailable = true`，
-    /// 于是整份文档再也不会清晰化 —— 用户看到的就是"放大到某一档之后不再重绘"。
+    /// 区域渲染连续 3 次无结果才退回整页渲染；单次超时只重发（旧实现首次超时就永久禁用）。
     #[test]
     fn region_timeout_is_retried_before_falling_back() {
         let mut app = test_app();
@@ -824,7 +810,7 @@
         assert!(app.region_unavailable, "连续三次一条结果都没有，才退回整页");
     }
 
-    /// 换缩放级别时，之前"因为慢而放弃"的结论要作废，重新给区域渲染一个机会。
+    /// 换缩放级别时，之前「因慢放弃」的结论作废，重新给区域渲染机会。
     #[test]
     fn zoom_change_retries_slow_region_rendering() {
         let mut app = test_app();
@@ -836,7 +822,7 @@
         assert_eq!(app.region_stall, 0);
     }
 
-    /// 硬失败（区域渲染明确返回失败：打不开第二份文档、页面带 /Rotate）不该反复重试。
+    /// 硬失败（明确返回失败：打不开第二份文档、页面带 /Rotate）不应反复重试。
     #[test]
     fn hard_region_failure_is_not_retried_on_zoom() {
         let mut app = test_app();
@@ -848,14 +834,14 @@
         assert!(app.region_unavailable);
     }
 
-    /// 结果回来了（哪怕是被顶掉的那一条）就说明管道是活的：卡住计数清零。
+    /// 结果回来（哪怕已被顶掉）即说明管道活着：卡住计数清零。
     #[test]
     fn any_region_result_clears_the_stall_counter() {
         let mut app = test_app();
         app.region_stall = 3;
         app.region_requested.insert(7, (Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 100));
         app.region_sent_at = Some(std::time::Instant::now());
-        // 被顶掉的那条（is_current = false）也算"管道活着"
+        // 被顶掉的（is_current=false）也算管道活着
         app.region_result_arrived(false, false, 900);
         assert_eq!(app.region_stall, 0, "有结果回来就不该再算卡住");
         assert!(
@@ -864,8 +850,7 @@
         );
     }
 
-    /// 一次慢了 1.6 秒的区域渲染，会把"等多久算太久"的阈值放宽到 6.4 秒，
-    /// 免得下一次正常但慢的结果又被误判成卡住。
+    /// 慢区渲 1.6s 后阈值放宽到 6.4s，免得下次正常但慢的结果被误判卡住。
     #[test]
     fn slow_region_result_widens_the_timeout() {
         let mut app = test_app();
@@ -873,13 +858,12 @@
         app.region_result_arrived(true, true, 1600);
         assert!(app.region_wait_s > 6.0, "阈值应随实测往返放宽：{}", app.region_wait_s);
         assert_eq!(app.region_rtt_ms, 1600);
-        // 有上限，别放到天荒地老
+        // 有上限，不能无限放宽
         app.region_result_arrived(true, true, 60_000);
         assert!(app.region_wait_s <= 30.0);
     }
 
-    /// 整页渲染失败后要退避：否则每帧重发一次请求，把正在渲的那一次顶掉，
-    /// 页面永远渲不完（只看到「渲染中…」）。
+    /// 整页渲染失败后须退避，否则每帧重发会顶掉正在渲染的请求，永远停在「渲染中」。
     #[test]
     fn failed_full_render_backs_off_before_retrying() {
         let mut app = test_app();
@@ -892,7 +876,7 @@
             !app.render_backoff_active(0, 400),
             "别的宽度是另一次尝试，不该被牵连"
         );
-        // 把时间往前拨到退避期之外
+        // 把时间拨到退避期之外
         app.render_retry_at.insert(
             (0, 800),
             std::time::Instant::now() - std::time::Duration::from_millis(800),
@@ -900,7 +884,7 @@
         assert!(!app.render_backoff_active(0, 800), "过了退避期要允许重试");
     }
 
-    /// 量一下 PDFium 的渲染耗时（首屏快慢的根因判断）。
+    /// 测量 PDFium 渲染耗时（用于判断首屏慢的原因）。
     #[test]
     #[ignore = "needs pdfium.dll"]
     fn measure_render_cost() {
@@ -920,7 +904,7 @@
         }
     }
 
-    /// 文字工具：单击 → 生成 Text 标注 + 立刻打开编辑框（"文字没法输入"的回归）。
+    /// 文字工具：单击生成 Text 标注并立刻打开编辑框（文字无法输入的回归）。
     #[test]
     fn text_tool_creates_annotation_and_opens_editor() {
         let mut app = test_app();
@@ -936,7 +920,7 @@
         assert_eq!(ed.id, id);
     }
 
-    /// 标签工具：单击 → 生成 Label（有引线锚点）+ 打开编辑框。
+    /// 标签工具：单击生成 Label（有引线锚点）并打开编辑框。
     #[test]
     fn label_tool_creates_annotation_and_opens_editor() {
         let mut app = test_app();
@@ -960,7 +944,7 @@
         assert!(app.text_editor.is_some());
     }
 
-    /// 核心行为：页面编辑**只改内存**，原文件在「保存」之前必须一个字节都不变。
+    /// 核心行为：页面编辑只改内存，保存前原文件一字节不变。
     #[test]
     fn page_edit_is_in_memory_until_save() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
@@ -987,19 +971,19 @@
 
         app.insert_blank_page(&ctx);
 
-        // 1) 原文件没被动过
+        // 1) 原文件未动
         assert_eq!(
             std::fs::read(&work).unwrap(),
             before,
             "没点保存之前，原文件必须一个字节都不变"
         );
-        // 2) 内存里确实多了一页，且标记为脏
+        // 2) 内存多一页且标记为脏
         let mem_pages = app.working.as_ref().unwrap().doc.get_pages().len();
         assert_eq!(mem_pages, pages_before + 1);
         assert!(app.working.as_ref().unwrap().dirty);
         assert!(app.tab_dirty(app.active_tab));
 
-        // 3) 保存之后才落盘
+        // 3) 保存后才落盘
         app.save_all();
         let after = std::fs::read(&work).unwrap();
         assert_ne!(after, before, "保存后文件应该变了");
@@ -1008,13 +992,13 @@
             pages_before + 1
         );
         assert!(!app.working.as_ref().unwrap().dirty, "保存后不该还是脏的");
-        // 4) 第一次保存会留一份备份
+        // 4) 首次保存留一份备份
         assert!(dir.join("drawing.bak.pdf").exists(), "应该生成 .bak.pdf 备份");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 表单填写：懒加载 AcroForm → 改内存模型 → flush 写回工作副本 → 保存才落盘。
+    /// 表单填写：懒加载 AcroForm → 改内存 → flush 写工作副本 → 保存才落盘。
     #[test]
     fn forms_edit_flush_and_save_roundtrip() {
         use lopdf::{dictionary, Document, Object, ObjectId, Stream};
@@ -1103,7 +1087,7 @@
         let fields = kurisupdf::form::extract_fields(&saved);
         assert_eq!(fields[0].value, "Bob", "保存后 PDF 里应是新值");
         assert!(dir.join("form.bak.pdf").exists(), "保存应留备份");
-        // 有 pdfium 时顺手确认保存出来的 PDF 仍能被真实内核打开
+        // 有 pdfium 时确认保存出的 PDF 仍能被真实内核打开
         if let Some(p) = locate_pdfium() {
             if let Ok(b) = Pdfium::bind_to_library(&p) {
                 let pdfium = Pdfium::new(b);
@@ -1116,7 +1100,7 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 表单字段命中测试：点在 PDF 矩形换算后的屏幕位置才算命中。
+    /// 表单字段命中：点在 PDF 矩形换算后的屏幕位置才算命中。
     #[test]
     fn form_field_hit_test() {
         use kurisupdf::form::{FormField, FormKind, FormWidget};
@@ -1159,8 +1143,7 @@
         assert_eq!(app.form_field_at(1, inside, avail), None, "别的页不命中");
     }
 
-    /// 端到端：我们加密出来的 PDF，**pdfium（Chrome 同款内核）必须能用密码打开**。
-    /// 这是唯一有说服力的判据 —— lopdf 自己读加密文件是懒加载的。
+    /// 端到端：加密 PDF 须能由 pdfium 用密码打开（lopdf 读加密文件是懒加载）。
     #[test]
     #[ignore = "needs pdfium.dll"]
     fn pdfium_can_open_our_encrypted_pdf() {
@@ -1172,7 +1155,6 @@
             eprintln!("跳过：没有 pdfium.dll");
             return;
         };
-        // 用一个真实文件当素材
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
         if !src.exists() {
             eprintln!("跳过：缺少 test_bookmarks.pdf");
@@ -1184,17 +1166,17 @@
         let out = std::env::temp_dir().join(format!("kurisupdf_e2e_enc_{}.pdf", std::process::id()));
         kurisupdf::pdfcrypt::save_encrypted(&doc, &out, "kai-1234").unwrap();
 
-        // 1) 不给密码：打不开
+        // 1) 无密码：打不开
         assert!(
             pdfium.load_pdf_from_file(&out, None).is_err(),
             "没有密码不该能打开加密 PDF"
         );
-        // 2) 密码错：打不开
+        // 2) 错密码：打不开
         assert!(
             pdfium.load_pdf_from_file(&out, Some("nope")).is_err(),
             "错密码不该能打开"
         );
-        // 3) 正确密码：能打开，页数一致，而且能真的渲染出内容
+        // 3) 正确密码：能打开、页数一致、能渲染内容
         let opened = pdfium
             .load_pdf_from_file(&out, Some("kai-1234"))
             .expect("pdfium 应该能用正确密码打开我们加密的文件");
@@ -1206,16 +1188,16 @@
         let dark = rgba.pixels().filter(|p| p.0[0] < 200).count();
         assert!(dark > 20, "渲染出来应该有内容（深色像素 {dark}）");
 
-        // 4) 解密后重新保存（不加密）也该正常
+        // 4) 解密重存（不加密）也正常
         let _ = std::fs::remove_file(&out);
 
-        // 顺带：明文保存路径不受影响
+        // 明文保存路径同样正常
         doc.save(&out).unwrap();
         assert!(pdfium.load_pdf_from_file(&out, None).is_ok());
         let _ = std::fs::remove_file(&out);
     }
 
-    /// 页码范围解析："1-3,5"，空串=全部，越界/乱写要报错。
+    /// 页码范围解析："1-3,5"、空串=全部、越界/乱写报错。
     #[test]
     fn page_range_parsing() {
         assert_eq!(PdfApp::parse_page_range("", 5).unwrap(), vec![1, 2, 3, 4, 5]);
@@ -1229,7 +1211,7 @@
         assert!(PdfApp::parse_page_range("abc", 5).is_err());
     }
 
-    /// 拖动换页序后，标注的页码要跟着这个置换走。
+    /// 拖动换页序后，标注页码跟着置换走。
     #[test]
     fn page_move_remaps_annotations() {
         // 第 1 页挪到最后
@@ -1249,8 +1231,7 @@
         assert_eq!(permute_index(1, 1, 1), 1);
     }
 
-    /// 标签页切换必须把「一个文档的全部状态」整体换出换入：
-    /// 页码、缩放、标注都要各自独立，不能串台。
+    /// 标签页切换整体换出/换入文档状态：页码、缩放、标注各自独立不串台。
     #[test]
     fn tabs_swap_document_state() {
         let mut app = test_app();
@@ -1269,7 +1250,7 @@
         };
         app.annot.add(3, shape, Style::default());
 
-        // 第二个标签：一开始是空的
+        // 第二个标签初始为空
         app.tabs.push(Tab {
             title: "b.pdf".into(),
             path: Some("b.pdf".into()),
@@ -1283,7 +1264,7 @@
         app.page_index = 7;
         app.scale = 0.5;
 
-        // 切回第一个：页码/缩放/标注都要回来
+        // 切回第一个：页码/缩放/标注都恢复
         app.switch_tab(0);
         assert_eq!(app.page_index, 3);
         assert_eq!(app.scale, 2.0);
@@ -1291,7 +1272,7 @@
         assert_eq!(app.annot.items[0].page, 3);
         assert_eq!(app.doc_path.as_deref(), Some(std::path::Path::new("a.pdf")));
 
-        // 关掉当前（第一个）标签：应落到剩下的 b.pdf，且状态是 b 的
+        // 关闭第一个标签：落到 b.pdf 并恢复其状态
         app.close_tab(0);
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.active_tab, 0);
@@ -1300,7 +1281,7 @@
         assert!(app.annot.items.is_empty());
     }
 
-    /// 工具栏上出现的每个图标名都必须真的存在，否则会画出"看不见的按钮"。
+    /// 工具栏每个图标名都必须真实存在，否则画出「看不见的按钮」。
     #[test]
     fn every_toolbar_icon_exists() {
         let app = test_app();
@@ -1313,7 +1294,7 @@
             }
         }
         assert!(used.len() > 25, "工具栏图标太少，可能没收集到：{used:?}");
-        // 下拉菜单里用到的图标（menu_body 里是字面量，这里列表保持一致）
+        // 下拉菜单用到的图标（menu_body 中为字面量，列表保持一致）
         for name in [
             "open", "save_as", "photo", "export", "close", "undo", "redo", "select_all",
             "copy", "paste", "delete", "clear", "page_new", "page_import", "rotate", "next",
@@ -1349,12 +1330,12 @@
                 );
             }
         }
-        // 90°：页面右上角 (612,0) 应转到右下角 (792, 612)（尺寸已互换为 792x612）
+        // 90°：右上角 (612,0) 转到右下角 (792,612)（尺寸互换为 792x612）
         let r = rot_in_page(size, 90, egui::pos2(612.0, 0.0));
         assert!((r.x - 792.0).abs() < 1e-3 && (r.y - 612.0).abs() < 1e-3, "{r:?}");
     }
 
-    /// 旋转后 pdf↔屏幕 往返必须一致（否则标注会画歪、点不中）
+    /// 旋转后 pdf↔屏幕往返必须一致，否则标注画歪、点不中。
     #[test]
     fn pdf_screen_roundtrip_under_rotation() {
         let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
@@ -1377,7 +1358,7 @@
         }
     }
 
-    /// 旋转 90° 后页面屏幕矩形宽高互换
+    /// 旋转 90° 后页面屏幕矩形宽高互换。
     #[test]
     fn rotated_page_rect_swaps_size() {
         let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 1000.0));
@@ -1388,7 +1369,7 @@
         let r90 = app.page_screen_rect(0, avail).unwrap();
         assert!((r0.width() - 612.0).abs() < 1.0 && (r0.height() - 792.0).abs() < 1.0);
         assert!((r90.width() - 792.0).abs() < 1.0 && (r90.height() - 612.0).abs() < 1.0);
-        // 适合页面也要跟着旋转后的尺寸算
+        // 适合页面也按旋转后尺寸算
         app.set_scale(1.0);
         app.fit_page(792.0, 612.0);
         assert!((app.scale - 1.0).abs() < 0.01, "旋转后刚好铺满，scale={}", app.scale);
@@ -1404,7 +1385,7 @@
         assert_eq!(mode_cursor(Tool::Polygon, false), egui::CursorIcon::Crosshair);
     }
 
-    /// 端到端：真的跑一帧，检查平台输出里的光标
+    /// 端到端：真跑一帧，检查平台输出里的光标。
     #[test]
     fn apply_cursor_requests_expected_icons() {
         for (tool, want, want_image) in [

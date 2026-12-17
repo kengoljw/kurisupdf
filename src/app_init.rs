@@ -1,4 +1,4 @@
-//! `PdfApp::new` 启动装配、收件箱轮询与压测种子（11.7 第十一批搬出）。
+//! `PdfApp::new` 启动装配、收件箱轮询与压测种子。
 
 use crate::{
     defaults_path, diag, fonts, locate_pdfium, render, search, shortcuts, shortcuts_path, sidebar,
@@ -20,7 +20,7 @@ impl PdfApp {
             eprintln!("已清理 {removed} 个残留工作副本");
         }
         fonts::setup_chinese_fonts(&_cc.egui_ctx);
-        // 记下显卡/驱动，卡顿日志里能看到（老 Intel 驱动 / 软件渲染一目了然）
+        // 记下显卡/驱动，卡顿日志里能看到。
         if let Some(gl) = &_cc.gl {
             use eframe::glow::HasContext as _;
             let (r, v, ver) = unsafe {
@@ -33,7 +33,6 @@ impl PdfApp {
             diag::set_gl(&r, &v, &ver);
         }
 
-        // 读取用户保存的默认标注样式
         let mut annot = AnnotStore::new();
         if let Some(path) = defaults_path() {
             if let Ok(text) = std::fs::read_to_string(&path) {
@@ -80,7 +79,7 @@ impl PdfApp {
             renderer: render::Renderer::new(),
             region_renderer: render::RegionRenderer::new(),
             symbols: {
-                // 内置几个当示例，再叠加程序目录 symbols/ 里的（用户存进去的）
+                // 内置示例 + 程序目录 symbols/ 里的用户符号。
                 let mut lib = kurisupdf::symbols::SymbolLibrary::builtin();
                 if let Some(dir) = kurisupdf::symbols::SymbolLibrary::dir_near_exe() {
                     if let Ok(n) = lib.load_dir(&dir) {
@@ -254,7 +253,6 @@ impl PdfApp {
 
     /// 性能自测：塞入若干点线标注，并估算旧参数下每帧要画的虚线小段数量。
     pub(crate) fn bench_seed(&mut self) {
-        // 云线线型的截图演示
         if std::env::var("KURISU_CLOUD_DEMO")
             .map(|v| v == "1")
             .unwrap_or(false)
@@ -307,8 +305,6 @@ impl PdfApp {
             self.show_shortcuts = true;
             self.shortcuts_filter = f;
         }
-        // 制图标准的截图演示（放在 NO_SEED 之前，单独核对用）
-        // 截图核对制图标准：一条水平尺寸 + 一条垂直尺寸 + 一个面积
         if std::env::var("KURISU_STD_DEMO")
             .map(|v| v == "1")
             .unwrap_or(false)
@@ -359,14 +355,12 @@ impl PdfApp {
                 _ => Tool::Select,
             };
         }
-        // 只看页面本身（不塞示例标注）时用 KURISU_NO_SEED=1
         if std::env::var("KURISU_NO_SEED").map(|v| v == "1").unwrap_or(false) {
             return;
         }
         if let Ok(r) = std::env::var("KURISU_BENCH_ROTATE") {
             self.rotation = r.parse::<u16>().unwrap_or(0) % 360;
         }
-        // 截图时指定主题：浅栗（默认）/ 深栗
         if std::env::var("KURISU_BENCH_DARK")
             .map(|v| v == "1")
             .unwrap_or(false)
@@ -385,7 +379,6 @@ impl PdfApp {
         {
             self.show_settings = true;
         }
-        // 截图用：直接把某个对话框打开
         match std::env::var("KURISU_BENCH_DIALOG").as_deref() {
             Ok("extract") => {
                 self.page_dialog = Some(PageDialog {
@@ -430,7 +423,7 @@ impl PdfApp {
         style.screen_fixed = false;
         style.fill = None;
 
-        // 旧实现：间隔 = off * max(w,1) * scale.min... 实际会缩到 0.4px 以下
+        // 间隔按屏幕像素夹紧，否则线宽 0.5、缩放 0.2 时会缩到 0.4px 以下。
         let old_w = 0.5f32;
         let old_period = (0.8 * old_w.max(1.0) + 2.0 * old_w.max(1.0) * 0.2).max(1e-3);
         let mut legacy_segments = 0usize;
@@ -452,11 +445,9 @@ impl PdfApp {
             legacy_segments += (perimeter / old_period) as usize;
             self.annot.add(0, Shape::polygon(pts), style.clone());
         }
-        // 顺带覆盖其它形状的绘制路径（云线 / 标签 / 文字 / 正片叠底填充）
         let mut cloud_style = style.clone();
         cloud_style.line_style = LineStyle::Solid;
         cloud_style.width = 1.5;
-        // 标签：箭头端点 + 引脚在下方，方便目视验证
         cloud_style.label_anchor = AnchorStyle::Arrow;
         cloud_style.label_pin = PinPos::Bottom;
         cloud_style.line_style = LineStyle::Cloud;
@@ -506,7 +497,6 @@ impl PdfApp {
                 self.text_editor = Some(TextEditor { id: label_id, text });
             }
         }
-        // 普通填充（半透明）对照
         let mut norm_style = cloud_style.clone();
         norm_style.fill = Some([40, 120, 220]);
         norm_style.fill_alpha = 80;
@@ -520,11 +510,10 @@ impl PdfApp {
             norm_style,
         );
 
-        // 测量示例：长度 / 面积 / 尺寸标注（阶段 4 的目视核对）
         let mut measure_style = cloud_style.clone();
         measure_style.line_style = LineStyle::Solid;
         measure_style.decimals = 1;
-        self.annot.scale.mm_per_pt = 0.5; // 1pt = 0.5mm，数值好看一点
+        self.annot.scale.mm_per_pt = 0.5;
         self.annot.scale.desc = "示例：1pt = 0.5mm".to_string();
         self.annot.add(
             0,
@@ -560,7 +549,6 @@ impl PdfApp {
             measure_style,
         );
 
-        // 截图核对旋转：把示例矩形转到 30°，并选中它（能看到旋转手柄）
         match std::env::var("KURISU_ROT_DEMO").as_deref() {
             Ok("1") => {
                 if let Some(a) = self.annot.get_mut(rect_id) {
@@ -568,7 +556,6 @@ impl PdfApp {
                 }
                 self.annot.selected = Some(rect_id);
             }
-            // 选中一个标签，核对属性面板高度够不够装下文字样式那几行
             Ok("label") => {
                 if let Some(a) = self
                     .annot
@@ -581,17 +568,14 @@ impl PdfApp {
             }
             _ => {}
         }
-        // 快照时可以顺便把属性悬浮窗也打开
         if std::env::var("KURISU_BENCH_SELECT").map(|v| v == "1").unwrap_or(false) {
             self.annot.selected = Some(rect_id);
             self.annot.style = mul_style;
-            // 顺便演示「选字」高亮
             let chars = self.page_chars(0);
             if chars.len() > 300 {
                 self.textsel.page = 0;
                 self.textsel.anchor = Some(200);
                 self.textsel.focus = Some(280);
-                // 顺带把「复制成功」提示也展示出来，方便截图核对
                 self.toast("已复制 81 个字");
             }
         }

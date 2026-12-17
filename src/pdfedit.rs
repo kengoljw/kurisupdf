@@ -1,11 +1,5 @@
-//! PDF 页面级编辑：插入空白页、从别的 PDF 插入页面、删除页、旋转页、另存为。
-//!
-//! 设计取舍：
-//! - **不碰原始文件**：所有写操作都落到调用方给的路径上，界面层负责"另存为"或原地改写前的确认。
-//! - **页面树拍平**：插入/删除后把 `/Pages /Kids` 重建成一个扁平的页对象列表。
-//!   嵌套的旧 `Pages` 节点会被留在对象表里（没人引用，不影响显示），换来的是简单可靠。
-//! - **跨文档复制走深拷贝**：从源文档里把页面可达的对象图整棵搬到目标文档并重新编号，
-//!   `/Parent` 不跟着复制（否则会把源文档整棵页面树拖进来），最后由 `rewrite_page_tree` 补上。
+//! PDF 页面级编辑：插入/提取/删除/旋转/合并页面，另存为新文件；不碰原始文件。
+//! 页面树拍平为扁平 /Kids；跨文档复制深拷贝可达对象图，/Parent 不复制，由 `rewrite_page_tree` 补上。
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::HashMap;
@@ -27,11 +21,8 @@ pub fn is_encrypted(path: &Path) -> bool {
     Document::load(path).map(|d| d.is_encrypted()).unwrap_or(false)
 }
 
-/// 快速判断"可能是加密 PDF"：只扫文件**尾部** 64KB 找 `/Encrypt`。
-///
-/// 不整份解析 lopdf——打开图纸时那要几百毫秒，而加密 PDF 的 `/Encrypt`
-/// 一定写在尾部 trailer（或 xref 流）里。返回 false 也可能其实是加密的，
-/// 所以调用方仍要用"pdfium 打不开"这个事实兜底。
+/// 快速判断"可能是加密 PDF"：只扫文件尾部 64KB 找 `/Encrypt`（不整份解析）。
+/// 返回 false 也可能其实是加密的，调用方仍需用打不开的事实兜底。
 pub fn looks_encrypted(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -66,9 +57,8 @@ pub fn load_with_password(path: &Path, password: Option<&str>) -> Res<Document> 
     Ok(doc)
 }
 
-/// 沿 `/Parent` 往上，把页面**继承**的属性（Resources/MediaBox/CropBox/Rotate）补进页面字典。
-///
-/// 不补的话：跨文档复制/提取出来的页面会因为丢掉继承的 `/Resources` 而渲染成空白。
+/// 沿 `/Parent` 把页面继承的属性（Resources/MediaBox/CropBox/Rotate）补进页面字典，
+/// 否则跨文档复制/提取出的页面会缺资源。
 fn fill_inherited(doc: &Document, page_id: ObjectId, page: &mut Dictionary) {
     let keys: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
     let mut cur = Some(page_id);
@@ -259,8 +249,7 @@ fn copy_dict(
 }
 
 /// 从另一个 PDF 把页面插到第 `at` 页之前（`at` 从 0 开始）；
-/// `pages` 是**PDF 页码（从 1 开始）**，`None` 表示全部。
-/// 返回实际插入的页数。
+/// `pages` 是 1 基页码，`None` 表示全部；返回实际插入页数。
 pub fn insert_pages_from(
     doc: &mut Document,
     at: usize,
@@ -301,8 +290,7 @@ pub fn insert_pages_from(
             .as_dict()
             .map_err(|e| err("源页面不是字典", e))?
             .clone();
-        // 不复制 /Parent：不然会把源文档整棵页面树拖进来；
-        // 但继承来的 Resources/MediaBox 要先落到页面自己身上，否则复制出来是空白页
+        // 不复制 /Parent；继承的 Resources/MediaBox 先落到页面自身，否则复制出来是空白页
         let mut page_dict = page_obj;
         fill_inherited(src, src_id, &mut page_dict);
         page_dict.remove(b"Parent");
@@ -329,9 +317,7 @@ pub fn insert_pages_from(
 }
 
 
-/// 按给定顺序把多个 PDF 合并成一份（不写盘，调用方 `save`）。
-///
-/// 加密文件目前要求调用方先提供解锁后的文档；这里直接报错，避免悄悄写出解密副本。
+/// 按给定顺序把多个 PDF 合并成一份（不写盘）；加密文件需先解锁，避免悄悄写出解密副本。
 pub fn merge_files(paths: &[std::path::PathBuf]) -> Res<Document> {
     if paths.is_empty() {
         return Err("没有要合并的 PDF".into());
@@ -538,7 +524,6 @@ mod tests {
         assert_eq!(ids.len(), 5, "2 + 3 = 5 页");
         assert_eq!(page_size(&merged, 0).0, 200.0);
         assert_eq!(page_size(&merged, 4).0, 202.0);
-        // 空列表要报错，而不是 panic
         assert!(merge_files(&[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -550,11 +535,8 @@ mod tests {
         assert_eq!(at, 1);
         let ids = page_ids(&doc);
         assert_eq!(ids.len(), 4);
-        // 新页在第 2 位，尺寸是插入时给的
         assert_eq!(page_size(&doc, 1), (100.0, 150.0));
-        // 原来的第 2 页被挤到第 3 位（宽度 201）
         assert_eq!(page_size(&doc, 2).0, 201.0);
-        // /Count 同步
         let pages_ref = doc.catalog().unwrap().get(b"Pages").unwrap().as_reference().unwrap();
         let count = doc
             .get_object(pages_ref)
@@ -574,10 +556,8 @@ mod tests {
         delete_page(&mut doc, 1).unwrap();
         let ids = page_ids(&doc);
         assert_eq!(ids.len(), 2);
-        // 删掉第 2 页后，剩下的宽是 200 和 202
         assert_eq!(page_size(&doc, 0).0, 200.0);
         assert_eq!(page_size(&doc, 1).0, 202.0);
-        // 最后一页不能删
         assert!(delete_page(&mut doc, 0).is_ok());
         assert!(delete_page(&mut doc, 0).is_err(), "只剩一页时必须拒绝");
     }
@@ -591,12 +571,9 @@ mod tests {
         let ids = page_ids(&dst);
         assert_eq!(ids.len(), 5);
         assert_eq!(page_size(&dst, 0).0, 200.0);
-        // 插入的页保留源尺寸
         assert_eq!(page_size(&dst, 1).0, 200.0);
         assert_eq!(page_size(&dst, 3).0, 202.0);
-        // 原第 2 页仍在最后
         assert_eq!(page_size(&dst, 4).0, 201.0);
-        // 每页 /Parent 都指向同一棵页面树
         let parents: Vec<_> = page_ids(&dst)
             .iter()
             .map(|&id| {
@@ -620,7 +597,6 @@ mod tests {
         let n = insert_pages_from(&mut dst, 1, &src, Some(&[3])).unwrap();
         assert_eq!(n, 1);
         assert_eq!(page_ids(&dst).len(), 2);
-        // 源 PDF 的第 3 页（1 基）宽度是 202
         assert_eq!(page_size(&dst, 1).0, 202.0);
     }
 
@@ -642,7 +618,6 @@ mod tests {
         let out = std::env::temp_dir().join(format!("kurisupdf_pageedit_{}.pdf", std::process::id()));
         save(&mut doc, &out).expect("保存");
 
-        // 换一个渠道核对：重新从磁盘读
         let again = load(&out).expect("重新读取");
         assert_eq!(page_ids(&again).len(), before + 1, "页数应该 +1");
         assert_eq!(page_size(&again, 1), (300.0, 400.0));
@@ -655,13 +630,10 @@ mod tests {
         let out = extract(&src, &[2, 4]).unwrap();
         let ids = page_ids(&out);
         assert_eq!(ids.len(), 2);
-        // 抽的是第 2、4 页（1 基）：宽 201、203
         assert_eq!(page_size(&out, 0).0, 201.0);
         assert_eq!(page_size(&out, 1).0, 203.0);
-        // 必须有 Catalog/Root 和自己的页面树
         let root = out.trailer.get(b"Root").unwrap().as_reference().unwrap();
         assert!(out.get_object(root).is_ok());
-        // 两个页面都挂在同一个 Pages 上
         let p0 = out.get_object(ids[0]).unwrap().as_dict().unwrap()
             .get(b"Parent").unwrap().as_reference().unwrap();
         let p1 = out.get_object(ids[1]).unwrap().as_dict().unwrap()
@@ -683,7 +655,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let files = split_to_files(&src, "drawing.pdf", &dir, 2).unwrap();
         assert_eq!(files.len(), 3, "5 页按 2 页一组应拆成 3 个文件");
-        // 每个文件页数：2 / 2 / 1
         let counts: Vec<usize> = files
             .iter()
             .map(|p| page_ids(&load(p).unwrap()).len())
@@ -696,11 +667,9 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
-    /// 跨文档复制必须把继承的 /Resources /MediaBox 落到页面上，
-    /// 否则搬过去的页会渲染成空白。
+    /// 跨文档复制必须把继承的 /Resources /MediaBox 落到页面上，否则页面空白。
     #[test]
     fn inherited_attributes_are_materialized() {
-        // 造一个把 MediaBox/Resources 放在 Pages 节点上的文档（继承式）
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
         let content = doc.add_object(Stream::new(Dictionary::new(), b"0 0 m".to_vec()));
@@ -740,7 +709,6 @@ mod tests {
             return;
         }
         assert!(!is_encrypted(&src));
-        // 不加密的文件，不给密码也能读
         assert!(load_with_password(&src, None).is_ok());
     }
 

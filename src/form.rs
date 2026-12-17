@@ -1,24 +1,9 @@
-//! AcroForm 表单读取、填写与写回（12.6）。
-//!
-//! 为什么自己解析而不用 pdfium 的表单接口：本程序只读渲染走的是
-//! `FPDF_RenderPageBitmapWithMatrix`（flags=0，不画 Widget 注释），而且页面编辑/
-//! 保存本来就是基于 lopdf 内存工作副本；顺手解析 `/AcroForm` 的字段树可以
-//! **完全不碰 PDFium 锁**，慢机（T450）上也不会因为初始化表单环境卡住渲染线程。
-//!
-//! 支持范围（v1）：
-//! - 文本域 `/Tx`（单行/多行/密码/只读/最大长度）
-//! - 复选框 `/Btn`、单选组 `/Btn`（按 `/AS`/`/AP` 里的开状态识别）
-//! - 下拉框 `/Ch`（Combo）与列表框（List，选项支持 `/Opt` 的 `[导出值, 显示值]`）
-//! - 按钮/签名域只读展示
-//!
-//! 写回时同时更新字段 `/V`、Widget `/AS` 并生成标准 Form XObject 外观流
-//! （`/AP /N`），这样 Acrobat / pdfium 等阅读器打开保存后的 PDF 也能看到新值。
-//! 本程序画布上则用 egui 覆盖层绘制字段（中文也能正常显示）。
+//! AcroForm 表单读取、填写与写回：直接解析 /AcroForm 字段树（lopdf），不碰 PDFium 锁。
+//! 写回更新 /V、/AS 并生成 /AP /N 外观流；画布用 egui 覆盖层绘制。
 
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use std::collections::HashMap;
 
-/// 表单字段类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormKind {
     Text {
@@ -55,7 +40,6 @@ impl FormKind {
         }
     }
 
-    /// 是否支持在本程序里修改。
     pub fn editable(&self) -> bool {
         matches!(
             self,
@@ -75,22 +59,20 @@ pub struct FormOption {
     pub label: String,
 }
 
-/// 一个 Widget 注释（同一字段可以有多块，如单选组的各个选项）。
+/// Widget 注释（一个字段可有多块，如单选组各选项）。
 #[derive(Clone, Debug)]
 pub struct FormWidget {
     pub id: ObjectId,
-    /// 0 起的页码
+    /// 页码（0 起）
     pub page: usize,
     /// PDF 坐标 `[x0, y0, x1, y1]`（左下原点，单位点）
     pub rect: [f32; 4],
-    /// 复选/单选在该 Widget 上的开状态名（关闭永远叫 `Off`）
+    /// 复选/单选在该 Widget 上的开状态名（关闭恒为 `Off`）。
     pub on_state: Option<String>,
 }
 
-/// 一个表单字段。值统一用字符串保存：
-/// - 文本/下拉/列表：文本值（列表多选用换行分隔）
-/// - 复选框：开状态名或 `Off`
-/// - 单选：选中的开状态名或 `Off`
+/// 一个表单字段，值统一用字符串保存：
+/// 文本/下拉/列表为文本值（列表多选用换行分隔），复选框/单选为开状态名或 `Off`。
 #[derive(Clone, Debug)]
 pub struct FormField {
     pub field_id: ObjectId,
@@ -104,7 +86,6 @@ pub struct FormField {
 }
 
 impl FormField {
-    /// 复选框当前是否勾上。
     pub fn is_checked(&self) -> bool {
         !self.value.is_empty()
             && !self.value.eq_ignore_ascii_case("off")
@@ -129,8 +110,6 @@ impl FormField {
     }
 }
 
-// ===== PDF 对象小工具 =====
-
 fn resolve<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Object> {
     doc.dereference(obj).ok().map(|(_, o)| o)
 }
@@ -143,7 +122,7 @@ fn name_of<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'
     resolve(doc, dict.get(key).ok()?).and_then(|o| o.as_name().ok())
 }
 
-/// PDF 文本字符串（单字节 PDFDoc/UTF-8 或 UTF-16）解码成 Rust 字符串。
+/// 解码 PDF 文本串（单字节 PDFDoc/UTF-8 或 UTF-16）。
 fn decode_text_bytes(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let units: Vec<u16> = bytes[2..]
@@ -192,7 +171,7 @@ fn object_text(doc: &Document, obj: &Object) -> String {
     }
 }
 
-/// 值写成 PDF 文本字符串：纯 ASCII 直接用字面串，非 ASCII 用 UTF-16BE + BOM。
+/// 写 PDF 文本串：纯 ASCII 用字面串，非 ASCII 用 UTF-16BE+BOM。
 fn text_object(s: &str) -> Object {
     if s.is_ascii() {
         Object::string_literal(s.as_bytes().to_vec())
@@ -220,7 +199,7 @@ fn parse_rect(doc: &Document, obj: &Object) -> Option<[f32; 4]> {
     Some([x0, y0, x1, y1])
 }
 
-/// 从 Widget 的 `/AP /N` 字典里取开状态名（不是 `Off` 的第一个键）。
+/// 从 /AP /N 取开状态名（首个非 Off 键）。
 fn widget_on_state(doc: &Document, wdict: &Dictionary) -> Option<String> {
     let ap = dict_of(doc, wdict.get(b"AP").ok()?)?;
     let n = dict_of(doc, ap.get(b"N").ok()?)?;
@@ -269,12 +248,10 @@ fn parse_options(doc: &Document, obj: &Object) -> Vec<FormOption> {
     out
 }
 
-// ===== 读取 =====
-
-/// 从文档中提取全部表单字段（按页面注释出现顺序）。
+/// 提取全部表单字段（按页面注释顺序）。
 pub fn extract_fields(doc: &Document) -> Vec<FormField> {
     let pages = doc.get_pages();
-    // 页面对象 id → 0 起页码
+    // 页面对象 id → 页码
     let page_index: HashMap<ObjectId, usize> = pages
         .iter()
         .enumerate()
@@ -316,7 +293,7 @@ pub fn extract_fields(doc: &Document) -> Vec<FormField> {
                 continue;
             };
 
-            // 沿 /Parent 向上找到字段根；chain[0] 是 Widget，最后一个是最上层字段
+            // 沿 /Parent 找到字段根：chain[0] 是 Widget，最后是最上层字段
             let mut chain: Vec<(Option<ObjectId>, &Dictionary)> = vec![(Some(wid), wdict)];
             let mut cur = wdict;
             for _ in 0..32 {
@@ -336,7 +313,7 @@ pub fn extract_fields(doc: &Document) -> Vec<FormField> {
                 .filter(|id| *id != wid)
                 .unwrap_or(wid);
 
-            // 全名：root → widget 各层的 /T 用 . 连接
+            // 全名：各层 /T 用 . 连接
             let mut parts: Vec<String> = Vec::new();
             for (_, d) in chain.iter().rev() {
                 if let Some(t) = d.get(b"T").ok() {
@@ -352,7 +329,7 @@ pub fn extract_fields(doc: &Document) -> Vec<FormField> {
                 parts.join(".")
             };
 
-            // 继承属性：root → widget，子层有就用子层的
+            // 继承属性：子层覆盖父层
             let mut ft: Option<Vec<u8>> = None;
             let mut ff: i64 = 0;
             let mut v_obj: Option<&Object> = None;
@@ -446,7 +423,7 @@ pub fn extract_fields(doc: &Document) -> Vec<FormField> {
                 if !f.widgets.iter().any(|w| w.id == wid) {
                     f.widgets.push(widget);
                 }
-                // 单选组：/V 缺失时可能从后面的 widget /AS 才知道选中项
+                // 单选组 /V 缺失时从后续 widget /AS 推断选中项
                 if matches!(f.kind, FormKind::Radio | FormKind::Checkbox)
                     && (f.value.is_empty() || f.value == "Off")
                     && !value.is_empty()
@@ -471,7 +448,7 @@ pub fn extract_fields(doc: &Document) -> Vec<FormField> {
         }
     }
 
-    // 只在页面注释里找不到时，退回 /AcroForm /Fields 里的字段根（没有 Widget 的跳过）
+    // 页面注释找不到时退回 /AcroForm /Fields（跳过无 Widget 的字段根）
     if order.is_empty() {
         if let Some(acro) = doc
             .catalog()
@@ -496,7 +473,7 @@ pub fn extract_fields(doc: &Document) -> Vec<FormField> {
                     let Some(fd) = doc.get_object(fid).ok().and_then(|o| o.as_dict().ok()) else {
                         continue;
                     };
-                    // 字段根作为 Widget 自身（合并型），页面从 /P 找
+                    // 字段根即 Widget（合并型），页码从 /P 找
                     let page = fd
                         .get(b"P")
                         .ok()
@@ -581,10 +558,8 @@ pub fn extract_fields(doc: &Document) -> Vec<FormField> {
         .collect()
 }
 
-// ===== 写回 =====
-
-/// 把可打印 ASCII 转义成 PDF 字面字符串内容（非 ASCII 在标准 Helvetica 外观里退化成 `?`；
-/// 原值仍完整保存在 `/V` 的 UTF-16 字符串里，Acrobat 会按 NeedAppearances 重新排版）。
+/// 转义 PDF 字面串：非 ASCII 在 Helvetica 外观流退化为 `?`；
+/// 原值仍完整保存在 `/V` 的 UTF-16 串里，Acrobat 可按 NeedAppearances 重排。
 fn escape_pdf_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -593,7 +568,7 @@ fn escape_pdf_text(s: &str) -> String {
             ')' => out.push_str("\\)"),
             '\\' => out.push_str("\\\\"),
             c if c.is_ascii() && (' '..='~').contains(&c) => out.push(c),
-            // Helvetica + WinAnsi 的拉丁扩展（≤ 255）直接按单字节输出
+            // Helvetica/WinAnsi 拉丁扩展（≤255）按单字节输出
             c if (c as u32) >= 0xA0 && (c as u32) <= 0xFF => out.push(c),
             _ => out.push('?'),
         }
@@ -601,7 +576,7 @@ fn escape_pdf_text(s: &str) -> String {
     out
 }
 
-/// 按大概字宽折行（只用于生成外观流，够用即可）。
+/// 按估计字宽折行（仅外观流用）。
 fn wrap_lines(text: &str, size: f32, max_w: f32) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
@@ -652,7 +627,7 @@ fn text_appearance_stream(
         (h * 0.55).clamp(6.0, 12.0)
     };
     let mut ops = String::new();
-    // 白底 + 浅灰边框：覆盖原字段外观，打开别的阅读器也能看到清楚的填写结果
+    // 白底+浅灰边框：覆盖原字段外观，保证其他阅读器显示清楚
     ops.push_str(&format!(
         "q 1 1 1 rg 0 0 {w:.2} {h:.2} re f 0.55 0.55 0.55 RG 0.7 w 0 0 {w:.2} {h:.2} re S Q\n"
     ));
@@ -820,11 +795,10 @@ fn ensure_acroform_font(doc: &mut Document, font_ref: &Object) {
     d.set("DR", Object::Dictionary(dr));
 }
 
-/// 把表单模型里的值写回文档：更新 `/V`、Widget `/AS`，并生成 `/AP /N` 外观流。
-///
-/// 返回实际更新的字段数。调用方负责把文档标记为 dirty 并保存。
+/// 把表单值写回文档：更新 `/V`、Widget `/AS` 并生成 `/AP /N` 外观流；返回更新字段数。
+/// 调用方负责标记 dirty 并保存。
 pub fn apply_to_document(doc: &mut Document, fields: &[FormField]) -> Result<usize, String> {
-    // 所有可见/可填字段共用一个 Helvetica 字体对象
+    // 所有可见/可填字段共用一份 Helvetica 字体对象
     let font_id = doc.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type1",
@@ -838,7 +812,7 @@ pub fn apply_to_document(doc: &mut Document, fields: &[FormField]) -> Result<usi
     let mut any_non_ascii = false;
 
     for field in fields {
-        // 字段根可能被合并进 Widget 自己，所以没有单独字段对象时也能写 widget
+        // 字段根可能合并进 Widget，没有单独字段对象也能写 widget
         let field_dict_exists = doc
             .get_object(field.field_id)
             .ok()
@@ -854,7 +828,7 @@ pub fn apply_to_document(doc: &mut Document, fields: &[FormField]) -> Result<usi
             FormKind::Text { .. } | FormKind::Combo { .. } | FormKind::List { .. } => {
                 let multiline = matches!(field.kind, FormKind::Text { multiline: true, .. });
                 let password = matches!(field.kind, FormKind::Text { password: true, .. });
-                // 文本/下拉/列表的字段根和 Widget 常常是同一个对象：先统一写 /V
+                // 字段根和 Widget 常为同一对象：先统一写 /V
                 let v = text_object(&field.value);
                 if field.field_id != field.widgets.first().map(|w| w.id).unwrap_or(field.field_id)
                     || field.widgets.len() > 1
@@ -970,7 +944,6 @@ pub fn apply_to_document(doc: &mut Document, fields: &[FormField]) -> Result<usi
     Ok(updated)
 }
 
-// ===== 测试素材/回归 =====
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,10 +953,9 @@ mod tests {
         Stream::new(dictionary! {}, Vec::new())
     }
 
-    /// 构造一份包含文本、复选框、单选组、下拉框的迷你 AcroForm PDF。
+    /// 构造含文本、复选框、单选组、下拉框的迷你 AcroForm PDF。
     fn sample_form_pdf() -> Document {
         let mut doc = Document::with_version("1.5");
-        // 字体 + 空外观流
         let font = doc.add_object(dictionary! {
             "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
             "Encoding" => "WinAnsiEncoding",
@@ -1140,15 +1112,13 @@ mod tests {
         let n = apply_to_document(&mut doc, &fields).unwrap();
         assert_eq!(n, 4);
 
-        // 从改后的文档重新提取：值、勾选状态、AP 都必须对得上
-        // （先 clone 是因为 apply 后同对象重新解析）
+        // 重新提取校验：值/勾选状态/AP 均一致（先 clone，因 apply 后需重新解析）
         let after = extract_fields(&doc);
         assert_eq!(after[0].value, "Bob");
         assert!(!after[1].is_checked());
         assert_eq!(after[2].value, "B");
         assert_eq!(after[3].value, "qa");
 
-        // 文本字段有可见外观流（/AP /N 直接指向 Form XObject 流）
         let text_w = &after[0].widgets[0];
         let wd = doc.get_object(text_w.id).unwrap().as_dict().unwrap();
         let n_ref = dict_of(&doc, wd.get(b"AP").unwrap())
@@ -1161,7 +1131,6 @@ mod tests {
         let content = String::from_utf8_lossy(&stream.content);
         assert!(content.contains("(Bob)"), "外观流应画出新值: {content}");
 
-        // 复选框：/AS 变 Off，AP/N 两个状态都在
         let cb = &after[1].widgets[0];
         let cb_d = doc.get_object(cb.id).unwrap().as_dict().unwrap();
         let as_name = resolve(&doc, cb_d.get(b"AS").unwrap())
@@ -1174,7 +1143,6 @@ mod tests {
         assert!(cb_n.get(b"Off").is_ok());
         assert!(cb_n.get(b"Yes").is_ok());
 
-        // 单选组：A 关、B 开
         assert_eq!(
             resolve(&doc, doc.get_object(after[2].widgets[0].id).unwrap().as_dict().unwrap().get(b"AS").unwrap())
                 .unwrap()

@@ -1,12 +1,9 @@
-//! 12.8 自定义快捷键：动作表 + 组合键解析 + 配置文件读写。
-//!
-//! 绿色版原则：配置存在 exe 同目录的 `kurisupdf_keys.conf`（和 `annot_defaults.conf`
-//! 一样，不进 APPDATA/注册表）。没改过的动作沿用默认组合键。
+//! 自定义快捷键：动作表 + 组合键解析 + 配置文件读写。
+//! 绿色版：配置存 exe 同目录 kurisupdf_keys.conf（不进 APPDATA/注册表），未改动作沿用默认。
 
 use eframe::egui;
 use std::path::Path;
 
-/// 可自定义的动作（常见操作 + 浏览/模式快捷键）。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Action {
     Copy,
@@ -161,7 +158,6 @@ impl Action {
     }
 }
 
-/// 一个解析好的组合键（修饰键 + 主键）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Combo {
     pub ctrl: bool,
@@ -436,7 +432,6 @@ impl ShortcutMap {
         Ok(())
     }
 
-    /// 读取本帧按下的主键（用于"按下新快捷键"的捕获界面）。
     pub fn capture_key(ctx: &egui::Context) -> Option<(egui::Key, egui::Modifiers)> {
         ctx.input(|i| {
             i.events.iter().find_map(|e| {
@@ -493,7 +488,6 @@ mod tests {
         assert_eq!(map.combos_text(Action::ModeText), "F");
         assert_eq!(map.combos_text(Action::Continuous), "");
         assert_eq!(map.display(Action::Continuous), "未绑定");
-        // 重做默认有两个组合
         assert_eq!(map.combos_text(Action::Redo), "Ctrl+Y / Ctrl+Shift+Z");
     }
 
@@ -503,11 +497,9 @@ mod tests {
         let c = parse_combo("Ctrl+Shift+H").unwrap();
         map.set(Action::Help, vec![c]);
         assert_eq!(map.combos_text(Action::Help), "Ctrl+Shift+H");
-        // 把同一个组合给另一个动作：旧主人身上的要移除
         map.set(Action::ModeHand, vec![c]);
         assert_eq!(map.combos_text(Action::Help), "");
         assert_eq!(map.combos_text(Action::ModeHand), "Ctrl+Shift+H");
-        // 清空
         map.set(Action::ModeHand, vec![]);
         assert_eq!(map.display(Action::ModeHand), "未绑定");
     }

@@ -1,6 +1,5 @@
 use super::*;
 
-/// 一个标注。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: u64,
@@ -9,39 +8,37 @@ pub struct Annotation {
     pub style: Style,
     pub content: String,
     pub from_pdf: bool,
-    /// 列表里可隐藏（不绘制、不命中）
+    /// 列表中隐藏（不绘制、不命中）
     #[serde(default = "bool_true")]
     pub visible: bool,
-    /// 锁定：不可选中/拖动/删除
+    /// 锁定：不可选/拖/删
     #[serde(default)]
     pub locked: bool,
-    /// 旋转角（弧度，绕自身包围盒中心，正=顺时针）。0 表示没转过。
+    /// 旋转角（弧度，绕自身包围盒中心，正=顺时针）。
     #[serde(default)]
     pub rot: f32,
-    /// 测量文字（长度/面积）相对默认位置的偏移，用户拖动文字改变它。
+    /// 测量文字相对默认位置的偏移（用户拖动文字）。
     #[serde(default)]
     pub label_off: Pt,
 }
 
 impl Annotation {
-    /// 旋转中心：自身包围盒中心（用未旋转的包围盒，转起来才稳定）。
+    /// 旋转中心：未旋转包围盒中心，保证旋转稳定。
     pub fn center(&self) -> Pt {
         let (a, b) = self.shape.bounds();
         Pt::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
     }
 
-    /// 形状坐标 → 旋转后的坐标。
     pub fn rot_pt(&self, p: Pt) -> Pt {
         rotate_pt(p, self.center(), self.rot)
     }
 
-    /// 旋转后的坐标 → 形状坐标（命中检测、拖手柄时用）。
+    /// 旋转坐标 → 形状坐标（命中检测/拖手柄用）。
     pub fn unrot_pt(&self, p: Pt) -> Pt {
         rotate_pt(p, self.center(), -self.rot)
     }
 }
 
-/// 正在绘制中的标注。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Draft {
     pub page: usize,
@@ -57,16 +54,12 @@ pub enum SubSel {
     Edge(usize),
 }
 
-/// 图层顺序的调整方向（数组末尾 = 最上层，画在最上面、也最先被点中）。
+/// 图层调整方向（数组末尾为最上层，先被点中）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerMove {
-    /// 上移一层
     Forward,
-    /// 下移一层
     Backward,
-    /// 置于顶层
     Front,
-    /// 置于底层
     Back,
 }
 
@@ -82,23 +75,21 @@ impl LayerMove {
 }
 
 /// 标注集合与当前工具/样式状态。
-/// 标注集合与当前工具状态。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnnotStore {
     pub items: Vec<Annotation>,
     #[serde(default = "default_tool")]
     pub tool: Tool,
-    /// 当前编辑的样式（跟随选中的标注）。
+    /// 跟随选中标注编辑的样式。
     pub style: Style,
-    /// 新建标注使用的默认样式（可由「存为默认」更新）。
+    /// 「存为默认」保存的新建样式。
     #[serde(default)]
     pub default_style: Style,
-    /// 自动编号设置（序号标注）
     #[serde(default)]
     pub seq: SeqConfig,
     #[serde(default)]
     pub selected: Option<u64>,
-    /// 多选集合（含 `selected`）；单选时只有它自己
+    /// 多选集合（含 `selected`）。
     #[serde(skip)]
     pub multi: std::collections::BTreeSet<u64>,
     #[serde(default = "default_subsel")]
@@ -106,45 +97,38 @@ pub struct AnnotStore {
     #[serde(default)]
     pub draft: Option<Draft>,
 
-    /// 被本程序"接管"（改过）或删掉的 PDF 自带标注：`(页, /Annots 下标)`。
-    ///
-    /// 改过/删掉的标注写进项目文件（用户标注），原件在这里记一笔，
-    /// 下次打开就不再从 PDF 里导入它——否则同一处会叠两份。
+    /// 被接管（改过/删过）的 PDF 自带标注 `(页, /Annots 下标)`，记入项目文件，
+    /// 避免下次打开重新导入而叠两份。
     #[serde(default)]
     pub hidden_pdf: std::collections::BTreeSet<(usize, usize)>,
-    /// 运行时映射：标注 id → `(页, /Annots 下标)`。不写文件（接管时已落到 hidden_pdf）。
+    /// 运行时映射：标注 id → `(页, /Annots 下标)`，不写文件。
     #[serde(skip)]
     pdf_slots: std::collections::HashMap<u64, (usize, usize)>,
 
-    /// 图纸比例尺（1 个 PDF 点 = 多少 mm 实际）
+    /// 图纸比例尺：1 PDF 点 = 多少 mm 实际。
     #[serde(default)]
     pub scale: ScaleCal,
-    /// 测量显示单位
     #[serde(default = "default_measure_unit")]
     pub measure_unit: MeasureUnit,
     #[serde(default)]
     next_id: u64,
-    /// 撤销栈（快照），`#[serde(skip)]`：不写入项目文件
+    /// 撤销栈（快照），不写入项目文件。
     #[serde(skip)]
     pub(super) undo: Vec<AnnotStore>,
     #[serde(skip)]
     redo: Vec<AnnotStore>,
-    /// 样式编辑去抖：最近一次推栈的 (id, 时刻)
+    /// 样式编辑去抖：最近一次推栈的 (id, 时刻)。
     #[serde(skip)]
     style_undo_key: Option<(u64, std::time::Instant)>,
 }
 
 impl AnnotStore {
-    /// 当前状态快照（不含撤销栈本身）。
+    /// 当前状态快照（不含撤销栈）。
     fn snap(&self) -> AnnotStore {
         self.state_clone()
     }
 
-    /// 只拷文档状态，不拷撤销/重做栈。
-    ///
-    /// `#[derive(Clone)]` 会把 `undo`/`redo` 也深拷一遍；栈满 60 层时一次克隆
-    /// 要多拷 60 份快照（实测 2 ms / 3 MB）。快照与导出两边都要求历史栈为空，
-    /// 所以逐字段拷其余字段、历史栈直接给 `Vec::new()`。
+    /// 只拷文档状态，不拷撤销/重做栈（derive Clone 会深拷整栈，慢且占内存），历史栈置空。
     fn state_clone(&self) -> AnnotStore {
         AnnotStore {
             items: self.items.clone(),
@@ -167,8 +151,7 @@ impl AnnotStore {
         }
     }
 
-    /// 在**改动之前**调用：把当前状态压入撤销栈。
-    /// 与栈顶完全相同的快照会被忽略（例如只是点了一下顶点、没真的移动）。
+    /// 改动前压入撤销栈；与栈顶相同的快照忽略。
     pub fn push_undo(&mut self) {
         let h = self.structural_hash();
         if let Some(top) = self.undo.last() {
@@ -183,7 +166,7 @@ impl AnnotStore {
         self.redo.clear();
     }
 
-    /// 样式编辑专用：同一目标 1.2 秒内的连续修改只记一次。
+    /// 样式编辑去抖：同一目标 1.2 秒内的连续修改只记一次。
     pub fn push_undo_style(&mut self, id: u64) {
         let now = std::time::Instant::now();
         if let Some((last_id, last_t)) = self.style_undo_key {
@@ -207,7 +190,7 @@ impl AnnotStore {
         let Some(prev) = self.undo.pop() else {
             return false;
         };
-        // 当前状态进 redo；注意 `*self = prev` 会清掉两个栈，必须先取出来再放回
+        // 当前状态进 redo；`*self = prev` 会清空两栈，先取出再放回
         let cur = self.snap();
         let undo = std::mem::take(&mut self.undo);
         let mut redo = std::mem::take(&mut self.redo);
@@ -272,15 +255,12 @@ impl AnnotStore {
         }
     }
 
-    /// 自动编号：参与编号的文字/标签各是第几号。
-    ///
-    /// 编号**不存进标注**，每次按当前设置算出来——删一条、拖一条，号自己就接上，
-    /// 不需要用户手动重排。返回空表表示编号关着。
+    /// 自动编号结果（不存进标注，按当前设置实时计算；编号关闭返回空表）。
     pub fn seq_numbers(&self) -> std::collections::HashMap<u64, u32> {
         seq_numbers_for(&self.items, &self.seq)
     }
 
-    /// 这一条带序号的实际文字（编号关着 / 这条不参与编号时就是原文）。
+    /// 这一条带序号的实际文字。
     pub fn display_text(
         &self,
         a: &Annotation,
@@ -289,23 +269,16 @@ impl AnnotStore {
         seq_text(a, &self.seq, nums)
     }
 
-    /// 结构哈希：便宜地把「标注内容 + 样式 + 比例尺」压成一个数，
-    /// 用来判断有没有改动（自动保存用）。
-    /// 只看**用户自己的**标注（跳过 PDF 自带的），用于"有没有未保存的改动"。
-    ///
-    /// PDF 自带标注是懒加载的（翻到哪页读哪页），用 `structural_hash` 的话
-    /// 光是多翻两页就会让哈希变化，误报"还没保存"。
+    /// 结构哈希（待保存判定）：只算用户标注，跳过懒加载的 PDF 标注，避免翻页误报。
     pub fn user_hash(&self) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut mix = |v: u64| {
             h ^= v;
             h = h.wrapping_mul(0x100000001b3);
         };
-        // 复用的序列化缓冲：每帧都要算这个哈希，不能每条标注再开一个 String
         let mut buf: Vec<u8> = Vec::new();
         mix(self.scale.mm_per_pt.to_bits() as u64);
         mix(self.measure_unit as u64);
-        // 编号设置也是文档内容的一部分：改了就该触发自动保存
         buf.clear();
         if serde_json::to_writer(&mut buf, &self.seq).is_ok() {
             for b in &buf {
@@ -319,7 +292,7 @@ impl AnnotStore {
             mix(a.page as u64);
             mix(a.shape.points_count() as u64);
             mix(a.rot.to_bits() as u64);
-            // 样式/内容：用序列化数据算，加了新字段也不会漏（字节与 to_string 一致）
+            // 样式/内容用序列化数据哈希，新增字段不会漏
             buf.clear();
             if serde_json::to_writer(&mut buf, &(&a.style, &a.shape, &a.content)).is_ok() {
                 for b in &buf {
@@ -330,9 +303,7 @@ impl AnnotStore {
         h
     }
 
-    /// 逐页读取 PDF 自带的标注（懒加载用：翻到哪页读哪页）。
-    /// 读某页 PDF 自带的标注。返回 `true` 表示真的读过（`false` = PDFium 正忙，
-    /// 调用方下一帧再试）。
+    /// 读某页 PDF 标注；返回 false 表示 PDFium 正忙，调用方下一帧重试。
     pub fn load_page_from_pdf(
         &mut self,
         doc: &PdfDocument<'_>,
@@ -340,7 +311,7 @@ impl AnnotStore {
         infos: Option<&PageAnnots>,
         disp_size: (f32, f32),
     ) -> bool {
-        // PDFium 不是线程安全的（见 pdfguard）：主线程只 try，拿不到就放弃这次
+        // PDFium 非线程安全：主线程只 try，忙时放弃本次
         let Some(_guard) = crate::pdfguard::try_lock() else {
             return false;
         };
@@ -352,7 +323,7 @@ impl AnnotStore {
             None => (0, None),
         };
         for (i, annot) in page.annotations().iter().enumerate() {
-            // 这一条已经被用户改过/删过：以项目文件里的版本为准
+            // 已被接管：以项目文件里的版本为准
             if self.hidden_pdf.contains(&(page_idx, i)) {
                 continue;
             }
@@ -392,7 +363,7 @@ impl AnnotStore {
             ]) as u64);
             mix(a.style.line_style as u64);
             mix(a.style.font_size.to_bits() as u64);
-            // 边框/填充开关也算结构变化（否则改了框线颜色也不进撤销、不算待保存）
+            // 边框/填充开关也算结构变化，需进撤销并触发保存
             mix(a.style.text_frame as u64);
             mix(a.style.text_font.as_index() as u64);
             mix(a.style.len_meters as u64);
@@ -406,11 +377,10 @@ impl AnnotStore {
         h
     }
 
-    /// 序列化成项目文件（JSON）。只保存用户标注（from_pdf=false）与比例尺。
+    /// 序列化成项目文件（JSON），只保存用户标注与比例尺。
     pub fn to_project_json(&self) -> String {
-        // 导出不含撤销/重做栈（`#[serde(skip)]`），所以用 state_clone
+        // 不导出撤销/重做栈；PDF 导入标注每次重新读取，不写入文件
         let mut out = self.state_clone();
-        // PDF 导入的标注每次打开都会重新读取，不写入文件
         out.items.retain(|a| !a.from_pdf);
         out.selected = None;
         out.sub = SubSel::None;
@@ -425,14 +395,13 @@ impl AnnotStore {
         store.selected = None;
         store.sub = SubSel::None;
         store.draft = None;
-        // 保证新 id 不会和已有标注撞车
+        // 新 id 不能和已有标注撞车
         let max_id = store.items.iter().map(|a| a.id).max().unwrap_or(0);
         store.next_id = store.next_id.max(max_id + 1);
         Ok(store)
     }
 
-    /// 从项目文件加载（用户标注 + 比例尺）。文件不存在返回 Err，调用方静默忽略即可。
-    /// 超过 32MB 的侧车直接拒绝，避免一个坏文件把内存拖死。
+    /// 从项目文件加载；文件不存在返回 Err，调用方静默忽略；超 32MB 直接拒绝。
     pub fn load_project(path: &std::path::Path) -> std::result::Result<Self, String> {
         const MAX_SIDECAR_BYTES: u64 = 32 * 1024 * 1024;
         let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -480,7 +449,7 @@ impl AnnotStore {
         if ids.is_empty() {
             return false;
         }
-        // PDF 自带的标注删掉后要记一笔，否则重新打开又从 PDF 导进来
+        // 删除 PDF 标注要记入 hidden_pdf，否则重新打开会再导入
         for id in &ids {
             if let Some(slot) = self.pdf_slots.get(id).copied() {
                 self.hidden_pdf.insert(slot);
@@ -496,7 +465,7 @@ impl AnnotStore {
     }
 
     pub fn clear_user(&mut self) {
-        // 接管过的原件也一起放出来，否则"清空"之后它们就永远看不见了
+        // 一并释放已接管原件，否则「清空」后它们会永远消失
         self.hidden_pdf.clear();
         self.items.retain(|a| a.from_pdf);
         self.selected = None;
@@ -504,7 +473,7 @@ impl AnnotStore {
         self.draft = None;
     }
 
-    /// 当前所有选中的 id（多选优先，没多选就取 selected）。
+    /// 当前所有选中的 id。
     pub fn selected_ids(&self) -> Vec<u64> {
         if !self.multi.is_empty() {
             return self.multi.iter().copied().collect();
@@ -512,14 +481,13 @@ impl AnnotStore {
         self.selected.into_iter().collect()
     }
 
-    /// 单选（清空多选）。
     pub fn select_only(&mut self, id: u64) {
         self.multi.clear();
         self.multi.insert(id);
         self.selected = Some(id);
     }
 
-    /// Shift+点击：切换某个标注是否在多选里。
+    /// Shift+点击：切换多选成员。
     pub fn toggle_multi(&mut self, id: u64) {
         if !self.multi.remove(&id) {
             self.multi.insert(id);
@@ -553,8 +521,7 @@ impl AnnotStore {
             .collect()
     }
 
-    /// 能不能再往这个方向挪（已经到顶/到底就 false）。
-    /// 先问一句再改，是为了不白白压一次撤销栈。
+    /// 能否向该方向移动；避免无效压栈。
     pub fn can_reorder(&self, ids: &[u64], dir: LayerMove) -> bool {
         let sel: std::collections::HashSet<u64> = ids.iter().copied().collect();
         if sel.is_empty() || self.items.is_empty() {
@@ -563,21 +530,16 @@ impl AnnotStore {
         let picked: Vec<bool> = self.items.iter().map(|a| sel.contains(&a.id)).collect();
         let n = picked.len();
         match dir {
-            // 后面还有不选中的 → 还能往上
             LayerMove::Forward => {
                 (0..n.saturating_sub(1)).any(|i| picked[i] && !picked[i + 1])
             }
-            // 前面还有不选中的 → 还能往下
             LayerMove::Backward => (1..n).any(|i| picked[i] && !picked[i - 1]),
-            // 有选中项上面还压着别人 → 还能提到最上面（已经在最上层就是 false）
             LayerMove::Front => (0..n).any(|i| picked[i] && picked[i + 1..].iter().any(|p| !*p)),
-            // 有选中项下面还垫着别人 → 还能压到最下面
             LayerMove::Back => (0..n).any(|i| !picked[i] && picked[i + 1..].iter().any(|p| *p)),
         }
     }
 
-    /// 调整图层顺序（数组末尾 = 最上层）。多选时保持它们之间的相对顺序。
-    /// 返回是否真的变了（没变就不要记撤销）。
+    /// 调整图层顺序（数组末尾=最上层）；多选保持相对顺序，返回是否变化。
     pub fn reorder(&mut self, ids: &[u64], dir: LayerMove) -> bool {
         let sel: std::collections::HashSet<u64> = ids.iter().copied().collect();
         if sel.is_empty() || self.items.is_empty() {
@@ -604,7 +566,7 @@ impl AnnotStore {
                 self.items = out;
             }
             LayerMove::Forward => {
-                // 从后往前：每一块选中的标注整体往上挪一格，不会在整叠里自相残杀
+                // 从后往前整体移块，避免叠内自相干扰
                 for i in (0..self.items.len().saturating_sub(1)).rev() {
                     if sel.contains(&self.items[i].id) && !sel.contains(&self.items[i + 1].id) {
                         self.items.swap(i, i + 1);
@@ -626,9 +588,7 @@ impl AnnotStore {
         self.items.iter().find(|a| a.id == id)
     }
 
-    /// 可变访问 = "要改了"：PDF 自带的标注在这一刻被**接管**——
-    /// 转成用户标注（会写进项目文件），同时把 PDF 里那条原件记进 hidden_pdf，
-    /// 下次打开不会重复导入。撤销栈里也含 hidden_pdf，撤销能一起复原。
+    /// 可变访问即接管：PDF 标注转成用户标注并记入 hidden_pdf，撤销可一起复原。
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Annotation> {
         let slot = self.pdf_slots.get(&id).copied();
         let a = self.items.iter_mut().find(|a| a.id == id)?;
@@ -647,7 +607,6 @@ impl AnnotStore {
         if ids.is_empty() {
             return;
         }
-        // 只要有一个真的变了才压撤销
         let changed = ids.iter().any(|id| {
             self.get(*id)
                 .map(|a| !a.locked && a.style != style)
@@ -666,7 +625,6 @@ impl AnnotStore {
         }
     }
 
-    /// 当前选中标注（可变）。
     pub fn selected_mut(&mut self) -> Option<&mut Annotation> {
         let id = self.selected?;
         self.get_mut(id)
@@ -684,10 +642,7 @@ impl AnnotStore {
         None
     }
 
-    /// 命中**所有**叠在同一位置的标注：最上层在前。
-    ///
-    /// 大框盖住小框时，`hit_test` 只会给出最上面那个，小框就永远点不到；
-    /// 这里把整叠都列出来，交给「候选列表 / Alt+点击 轮换」去选。
+    /// 命中同位置所有标注（最上层在前），供候选/Alt+点击轮换；`hit_test` 只给最上层会漏小框。
     pub fn hit_test_all(&self, page: usize, pt: Pt, tolerance: f32) -> Vec<u64> {
         self.items
             .iter()
@@ -698,8 +653,7 @@ impl AnnotStore {
             .collect()
     }
 
-    /// 旋转手柄在形状坐标里的位置：包围盒上边中点再往上一点（PDF 单位）。
-    /// 屏幕距离由调用方决定，传进来一个 PDF 单位的偏移。
+    /// 旋转手柄位置：包围盒上边中点上方 offset（PDF 单位，由调用方定）。
     pub fn rotation_handle(&self, page: usize, up: f32) -> Option<(u64, Pt)> {
         let id = self.selected?;
         let a = self.get(id)?;
@@ -741,8 +695,7 @@ impl AnnotStore {
         None
     }
 
-    /// 命中边中点手柄。返回 (id, edge_idx, 是否弧线)。
-    /// 直线边的手柄用于「单击插点」，弧线边的手柄用于「拖动调曲率」。
+    /// 命中边中点手柄，返回 (id, edge_idx, 是否弧线)；直线边单击插点，弧线边拖动调曲率。
     pub fn hit_edge_midpoint(
         &self,
         page: usize,
@@ -765,7 +718,7 @@ impl AnnotStore {
         None
     }
 
-    /// 命中边线本身（用于选中某条边）。返回最近边的 (id, edge_idx)。
+    /// 命中边线（选中边），返回最近 (id, edge_idx)。
     pub fn hit_edge_line(&self, page: usize, pt: Pt, tolerance: f32) -> Option<(u64, usize)> {
         let id = self.selected?;
         let a = self.get(id)?;
@@ -783,7 +736,6 @@ impl AnnotStore {
         best.map(|(i, _)| (id, i))
     }
 
-    /// 从 PDF 文档读取全部现有标注。
     pub fn load_from_pdf(&mut self, doc: &PdfDocument<'_>) {
         let page_count = doc.pages().len();
         for page_idx in 0..page_count {

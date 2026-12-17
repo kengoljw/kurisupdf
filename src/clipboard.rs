@@ -1,8 +1,5 @@
-//! 系统剪贴板（只做「写文本」）。
-//!
-//! 不用 egui 的 `copy_text`：那需要 eframe 的 `clipboard` feature，而它会把
-//! Linux 侧的 `smithay-clipboard` 拉进依赖树（本项目只做 Windows，且当前
-//! 环境离线）。这里直接调 Win32 剪贴板 API，零依赖。
+//! 系统剪贴板（只写文本）。
+//! 直接调 Win32 剪贴板 API：egui copy_text 需 clipboard feature，会引入 Linux 依赖。
 
 #![allow(dead_code)]
 
@@ -72,7 +69,6 @@ pub fn set_text(text: &str) -> bool {
     }
 }
 
-/// 其它平台：不做处理（本项目只发布 Windows 版）。
 #[cfg(not(target_os = "windows"))]
 pub fn set_text(_text: &str) -> bool {
     false
@@ -126,7 +122,6 @@ pub fn get_text() -> Option<String> {
     }
 }
 
-/// 其它平台不实现。
 #[cfg(not(target_os = "windows"))]
 pub fn get_text() -> Option<String> {
     None

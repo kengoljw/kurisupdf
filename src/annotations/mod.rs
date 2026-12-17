@@ -1,7 +1,5 @@
-//! 标注系统：数据模型、外观样式、绘制工具、从 PDF 读取现有标注。
-//!
-//! 坐标约定：所有几何数据都存放在 **PDF 页面坐标系**（单位：点 = 1/72 英寸，
-//! 原点在页面左下角，x 向右、y 向上）。
+//! 标注系统：数据模型、样式、绘制工具与 PDF 标注读取。
+//! 几何数据均为 PDF 页面坐标（点，原点左下，x 向右、y 向上）。
 
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -45,7 +43,7 @@ impl Pt {
     }
 }
 
-/// 两线段是否相交（不含共享端点的情形由调用方排除）。
+/// 两线段是否相交（共享端点由调用方排除）。
 fn seg_intersect(a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
     let cross = |p: Pt, q: Pt, r: Pt| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
     let d1 = cross(a, b, c);
@@ -55,7 +53,6 @@ fn seg_intersect(a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
     (d1 * d2 < 0.0) && (d3 * d4 < 0.0)
 }
 
-/// 点到线段的距离。
 fn dist_point_segment(a: Pt, b: Pt, p: Pt) -> f32 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let len2 = dx * dx + dy * dy;
@@ -67,7 +64,6 @@ fn dist_point_segment(a: Pt, b: Pt, p: Pt) -> f32 {
     proj.dist(&p)
 }
 
-/// 绘制工具。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tool {
     Select,
@@ -75,17 +71,14 @@ pub enum Tool {
     Hand,
     /// 文字选中：拖拽选择页面上的文字
     TextSelect,
-    /// 测量长度（折线）
     MeasureLen,
-    /// 测量面积（闭合多边形）
     MeasureArea,
-    /// 尺寸标注（两点 + 尺寸线）
     Dimension,
-    /// 三点角度测量：a、c 是两条边上的点，b 是顶点
+    /// 三点角度：a、c 在两条边上，b 是顶点
     MeasureAngle,
-    /// 圆/弧半径：图上点三个点定一个圆，标中心到第一点的半径
+    /// 三点定圆，标中心到第一点的半径
     MeasureRadius,
-    /// 点坐标标注：点一个点，标它相对页面左下角的坐标
+    /// 标相对页面左下角的坐标
     MeasureCoord,
     /// 比例尺两点标定
     Calibrate,
@@ -125,7 +118,7 @@ impl Tool {
         }
     }
 
-    /// 是否需要页面坐标来做标注操作（手型/选字不参与标注点击）。
+    /// 手型/选字不参与标注点击。
     pub fn uses_page_annotation(self) -> bool {
         !matches!(self, Tool::Hand | Tool::TextSelect)
     }
@@ -150,7 +143,7 @@ impl Tool {
         )
     }
 
-    /// 点选式测量工具需要点几下（0 = 不是点选式）。
+    /// 点选式测量工具需要的点击数；非点选式返回 None。
     pub fn pick_count(self) -> Option<usize> {
         match self {
             Tool::MeasureAngle | Tool::MeasureRadius => Some(3),
@@ -189,11 +182,8 @@ impl Tool {
     ];
 }
 
-/// 标注的几何形状。
-///
-/// `Polyline` / `Polygon` 的 `bulges[i]` 表示第 i 条边的弧高（点）：
-/// 0 为直线，正值/负值表示向法线两侧弯曲。长度始终等于 `points.len()`，
-/// 折线最后一条边（不存在的连接）忽略。
+/// 标注的几何形状。`bulges[i]` 是第 i 条边的弧高（0 为直线，正负表示弯曲方向），
+/// 长度等于 `points.len()`；折线最后一项无效。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Shape {
     Rect { a: Pt, b: Pt },
@@ -206,36 +196,31 @@ pub enum Shape {
     Label { pos: Pt, anchor: Pt, text: String },
     Freehand { points: Vec<Pt> },
     Text { pos: Pt, text: String },
-    // ===== 测量（阶段 4）=====
-    /// 测长：折线总长（显示值 = 点数 × 比例尺，随缩放实时重算）。
+    /// 显示值随比例尺实时重算。
     MeasureLen { points: Vec<Pt> },
-    /// 测面积：闭合多边形（弧线边按采样轮廓算）。
+    /// 弧线边按采样轮廓计算面积。
     MeasureArea { points: Vec<Pt>, bulges: Vec<f32> },
-    /// 尺寸标注：`a`,`b` 是被测两点，`gap` 是尺寸线偏移（点，正=法线正侧）。
+    /// `gap` 是尺寸线偏移（点，正=法线正侧）。
     Dimension { a: Pt, b: Pt, gap: f32 },
-    /// 三点角度：`b` 是顶点，`a`、`c` 是两条边上的点。
+    /// `b` 是顶点，`a`、`c` 在两条边上。
     Angle { a: Pt, b: Pt, c: Pt },
-    /// 圆/弧半径：`center` 是圆心，`on` 是圆周上一点（长度 = 半径）。
+    /// `center` 是圆心，`on` 是圆周上一点。
     Radius { center: Pt, on: Pt },
-    /// 点坐标标注：`p` 是要标坐标的点（相对页面左下角，按比例尺换算）。
+    /// `p` 相对页面左下角，按比例尺换算。
     Coord { p: Pt },
-    /// 图章（文字章）：`a`,`b` 是章框的两个角，`text` 是章上的字（如「已审」「作废」）。
+    /// `a`/`b` 是章框两角。
     Stamp { a: Pt, b: Pt, text: String },
-    /// 建筑图库符号：`id` 是符号库里的名字，`a`/`b` 是放置框的两个对角。
-    /// 几何来自符号库（归一化路径），sidecar 里**只存 id**，改路径不用重存文档。
+    /// 符号只存 id，几何来自符号库；`a`/`b` 是放置框对角。
     Symbol { id: String, a: Pt, b: Pt },
-    /// 插入的图片：`asset` 是内容哈希，图片本体在 `<pdf>.kurisu-assets/<hash>.png`。
-    /// 侧车只存哈希——换一份同名图不会因为路径变了而对不上。
+    /// `asset` 是内容哈希，图片本体在 `<pdf>.kurisu-assets/<hash>.png`；只存哈希以保持兼容。
     Image { asset: String, a: Pt, b: Pt },
-    // ===== PDF 文字标记 =====
-    /// 高亮 / 删除线：`rects` 是每行文字的范围（(min, max)）。
+    /// `rects` 是每行文字的范围（(min, max)）。
     TextMark {
         kind: TextMarkKind,
         rects: Vec<(Pt, Pt)>,
     },
 }
 
-/// 文字标记种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextMarkKind {
     Highlight,
@@ -249,7 +234,7 @@ impl TextMarkKind {
             TextMarkKind::Strikeout => "删除线",
         }
     }
-    /// 写回 PDF 时的注解子类型
+    /// 写回 PDF 时的注解子类型。
     pub fn pdf_subtype(self) -> &'static [u8] {
         match self {
             TextMarkKind::Highlight => b"Highlight",
@@ -293,9 +278,8 @@ fn csv_field(s: &str) -> String {
     }
 }
 
-/// 导出**标注清单**（整改单用）：序号 / 图上编号 / 页 / 类型 / 坐标 / 测量值 / 说明。
-///
-/// 按图纸阅读顺序排（页 → 上到下 → 左到右），坐标和测量值都用当前比例尺与显示单位。
+/// 导出标注清单 CSV（序号/编号/页/类型/坐标/测量值/说明）。
+/// 按图纸阅读顺序排，坐标与测量值用当前比例尺和显示单位。
 pub fn annot_list_csv(
     items: &[Annotation],
     scale: &ScaleCal,
@@ -399,9 +383,7 @@ pub fn annot_list_csv(
     out
 }
 
-/// 两点对顶点 `b` 张成的夹角（弧度，0..π）。
-///
-/// `a`、`c` 的先后不影响大小（取绝对值），画面上标的就是这个内角。
+/// 两点对顶点 `b` 张成的夹角（弧度 0..π），与 `a`/`c` 顺序无关。
 pub fn angle_between(a: Pt, b: Pt, c: Pt) -> f32 {
     let u = (a.x - b.x, a.y - b.y);
     let v = (c.x - b.x, c.y - b.y);
@@ -490,9 +472,8 @@ mod symbol_tests {
         assert!(store.hit_test(0, Pt::new(400.0, 400.0), 2.0).is_none(), "框外不该命中");
     }
 
-    /// 符号**不烘焙**旋转：`rotated()` 要返回 None，交给 `SymbolDef::place()`
-    /// 绕放置框中心刚性旋转。烘焙 a/b 会把放置框变成"旋转后的包围盒"，
-    /// place() 再按 min/max 归一化 → 门被拉歪、转错方向。
+    /// 符号不烘焙旋转：`rotated()` 返回 None，由 `SymbolDef::place()` 绕放置框中心刚性旋转，
+    /// 否则放置框经 min/max 归一化会变形。
     #[test]
     fn symbol_rotation_is_not_baked() {
         let s = Shape::Symbol {
@@ -505,7 +486,6 @@ mod symbol_tests {
             s.rotated(Pt::new(5.0, 5.0), 90.0f32.to_radians()).is_none(),
             "符号的 rotated() 必须返回 None"
         );
-        // 其它形状照旧烘焙
         assert!(Shape::Rect {
             a: Pt::new(0.0, 0.0),
             b: Pt::new(10.0, 10.0)
@@ -520,10 +500,9 @@ mod standard_tests {
 
     #[test]
     fn area_text_is_sqm_after_scale() {
-        // 1m 比例尺下（mm_per_pt = 25.4/72*100），100pt² 换算成平方米
+        // 1m 比例尺（mm_per_pt = 25.4/72*100）：100pt² ≈ 0.124 m²
         let mm_per_pt = 25.4 / 72.0 * 100.0; // 1:100
         let t = area_text(100.0, mm_per_pt, 1);
-        // 100pt² = (100*3.5278 mm)² = 352.78mm 见方 ≈ 0.124 m²
         assert!(t.starts_with("面积 "), "{t}");
         assert!(t.ends_with(" sqm"), "{t}");
         assert!(t.contains("0.12"), "{t}");
@@ -531,7 +510,6 @@ mod standard_tests {
 
     #[test]
     fn area_text_gives_small_areas_more_decimals() {
-        // 1:1 比例尺下一个小多边形：不能显示成 0.00
         let t = area_text(17_000.0, 25.4 / 72.0, 2);
         assert!(!t.contains("0.00 sqm"), "{t}");
         assert!(t.contains("面积"), "{t}");
@@ -558,7 +536,6 @@ mod standard_tests {
         let id = store.add(0, s, Style::default());
         assert_eq!(store.hit_test(0, Pt::new(30.0, 26.0), 0.5), Some(id));
         assert_eq!(store.hit_test(0, Pt::new(30.0, 60.0), 0.5), None);
-        // 没有可拖的控制点
         assert!(store.get(id).unwrap().shape.control_points().is_empty());
     }
 
@@ -586,7 +563,6 @@ mod scale_tests {
             a: Pt::new(0.0, 0.0),
             b: Pt::new(100.0, 50.0),
         };
-        // 拖右上角（b 角，索引 2）到 (200, 30)：宽为主 → 缩放 2 倍，高也跟着 2 倍
         assert!(s.scale_control_point(2, Pt::new(200.0, 30.0)));
         let (a, b) = match &s {
             Shape::Rect { a, b } => (*a, *b),
@@ -595,11 +571,10 @@ mod scale_tests {
         assert!((a.x - 0.0).abs() < 0.01 && (a.y - 0.0).abs() < 0.01);
         assert!((b.x - 200.0).abs() < 0.01, "宽应到 200");
         assert!((b.y - 100.0).abs() < 0.01, "高按比例到 100，实际 {}", b.y);
-        // 宽高比保持 2:1
         assert!(((b.x - a.x) / (b.y - a.y) - 2.0).abs() < 0.01);
     }
 
-    /// 矩形有四个角手柄：拖任意一个角都是"这个角走到鼠标，对角不动"。
+    /// 矩形四角手柄：拖任意角，对角不动。
     #[test]
     fn rect_has_four_corner_handles() {
         let mut s = Shape::Rect {
@@ -613,17 +588,14 @@ mod scale_tests {
         assert_eq!(cps[2], Pt::new(100.0, 50.0));
         assert_eq!(cps[3], Pt::new(0.0, 50.0));
 
-        // 拖 (100, 0) 这个角到 (120, -10)：x 归右边界、y 归下边界，对角 (0,50) 不动
         assert!(s.set_control_point(1, Pt::new(120.0, -10.0)));
         assert_eq!(
             s.bounds(),
             (Pt::new(0.0, -10.0), Pt::new(120.0, 50.0)),
             "另一个角 (0,50) 应保持不动"
         );
-        // 拖 (0, 50) 这个角到 (-20, 80)
         assert!(s.set_control_point(3, Pt::new(-20.0, 80.0)));
         assert_eq!(s.bounds(), (Pt::new(-20.0, -10.0), Pt::new(120.0, 80.0)));
-        // 其它形状还是两点
         let line = Shape::Line {
             a: Pt::new(0.0, 0.0),
             b: Pt::new(1.0, 1.0),
@@ -682,7 +654,7 @@ mod rotation_tests {
 
     #[test]
     fn rotation_is_clockwise_on_screen() {
-        // PDF 的 y 轴向下，正角度应该把右边的点转到下边（视觉顺时针）
+        // PDF y 轴向下，正角为视觉顺时针
         let c = Pt::new(0.0, 0.0);
         let p = rotate_pt(Pt::new(10.0, 0.0), c, std::f32::consts::FRAC_PI_2);
         assert!(p.x.abs() < 1e-3 && (p.y - 10.0).abs() < 1e-3, "{p:?}");
@@ -692,11 +664,8 @@ mod rotation_tests {
     fn hit_test_respects_rotation() {
         let mut store = AnnotStore::new();
         let id = store.add(0, rect(), Style::default());
-        // 转 90°：原来横着的矩形变成竖着（中心 (50,20)）
         store.get_mut(id).unwrap().rot = std::f32::consts::FRAC_PI_2;
-        // 点 (50, 60)：没旋转时在矩形外（y>40），旋转后在矩形内
         assert_eq!(store.hit_test(0, Pt::new(50.0, 60.0), 0.5), Some(id));
-        // 点 (95, 20)：没旋转时在内，旋转后在外
         assert_eq!(store.hit_test(0, Pt::new(95.0, 20.0), 0.5), None);
     }
 
@@ -707,10 +676,8 @@ mod rotation_tests {
         store.selected = Some(id);
         let (_, hp) = store.rotation_handle(0, 20.0).unwrap();
         assert!((hp.x - 50.0).abs() < 0.01 && (hp.y + 20.0).abs() < 0.01, "{hp:?}");
-        // 转 90° 后手柄跑到右边（原上方 → 右方）
         store.get_mut(id).unwrap().rot = std::f32::consts::FRAC_PI_2;
         let (_, hp) = store.rotation_handle(0, 20.0).unwrap();
-        // 上边中点 (50,0) 绕 (50,20) 转 90° → (70,20)，再上移 20 → 也就是先偏移再旋转
         assert!(hp.x > 55.0, "手柄应转到右侧：{hp:?}");
     }
 
@@ -720,7 +687,6 @@ mod rotation_tests {
         let id = store.add(0, rect(), Style::default());
         store.selected = Some(id);
         store.get_mut(id).unwrap().rot = std::f32::consts::FRAC_PI_2;
-        // 顶点 b=(100,40)（四角里的第 3 个，索引 2）绕中心 (50,20) 顺时针 90° → (30,70)
         let turned = rotate_pt(Pt::new(100.0, 40.0), Pt::new(50.0, 20.0), std::f32::consts::FRAC_PI_2);
         let (hid, idx) = store.hit_control_point(0, turned, 3.0).unwrap();
         assert_eq!(hid, id);
@@ -734,7 +700,7 @@ mod rotation_tests {
         let json = serde_json::to_string(&a).unwrap();
         let back: Annotation = serde_json::from_str(&json).unwrap();
         assert!((back.rot - 1.234).abs() < 1e-6);
-        // 老文件没有 rot 字段也要能读
+        // 兼容缺少 rot 字段的旧文件
         let old = json.replace(","
             , ",");
         assert!(old.contains("rot"));
@@ -767,13 +733,10 @@ mod tests {
             Pt::new(50.0, 80.0),
         ]);
         assert_eq!(s.edge_count(), 3);
-        // 闭合边：第 3 条连接 (50,80) -> (0,0)
         let (a, b, _) = s.edge(2).unwrap();
         assert!(approx(a.x, 50.0) && approx(b.x, 0.0));
-        // 设置第 1 条边弧高
         assert!(s.set_edge_bulge(1, 15.0));
         assert!(approx(s.edge(1).unwrap().2, 15.0));
-        // 弧线中点应偏离直线
         let m = s.edge_midpoint(1).unwrap();
         assert!(m.y.abs() > 3.0);
     }
@@ -791,7 +754,6 @@ mod tests {
         if let Shape::Polygon { points, bulges } = &s {
             assert_eq!(points.len(), 4);
             assert_eq!(bulges.len(), 4);
-            // 新点应在边 0 中点
             assert!(approx(points[1].x, 50.0) && approx(points[1].y, 0.0));
         }
     }
@@ -818,7 +780,6 @@ mod tests {
             Pt::new(10.0, 0.0),
             Pt::new(5.0, 10.0),
         ]);
-        // 三角形删除会低于 3 点，应拒绝
         assert!(!tri.remove_vertex(0));
         assert_eq!(tri.vertex_count(), 3);
 
@@ -851,7 +812,6 @@ mod tests {
             Pt::new(100.0, 0.0),
             Pt::new(50.0, 80.0),
         ]);
-        // 边 0 从 (0,0)->(100,0)，法向为 +y
         assert!(s.set_edge_bulge_from_handle(0, Pt::new(50.0, 25.0)));
         assert!(approx(s.edge(0).unwrap().2, 25.0));
     }
@@ -901,7 +861,7 @@ mod tests {
             },
             st,
         );
-        // 叠在一起的位置：整叠都给出来，最上层在前（小框盖在大框里面也选得到）
+        // 叠放处整叠返回，最上层在前
         assert_eq!(store.hit_test_all(0, Pt::new(30.0, 30.0), 0.0), vec![id2, id1]);
         assert_eq!(store.hit_test_all(0, Pt::new(5.0, 5.0), 0.0), vec![id1]);
         assert!(store.hit_test_all(0, Pt::new(500.0, 500.0), 0.0).is_empty());
@@ -924,7 +884,6 @@ mod tests {
         let a = mk(&mut store, 0.0);
         let b = mk(&mut store, 1.0);
         let c = mk(&mut store, 2.0);
-        // 栈底 → 栈顶：a b c
         assert_eq!(
             store.items.iter().map(|x| x.id).collect::<Vec<_>>(),
             vec![a, b, c]
@@ -956,7 +915,6 @@ mod tests {
         );
         assert!(!store.can_reorder(&[a], LayerMove::Back), "已经在底层");
 
-        // 多选：一起挪，内部顺序不变
         assert!(store.reorder(&[a, b], LayerMove::Front));
         assert_eq!(
             store.items.iter().map(|x| x.id).collect::<Vec<_>>(),
@@ -979,7 +937,7 @@ mod tests {
 
     #[test]
     fn insert_vertex_tolerates_short_bulges() {
-        // 模拟“只 push points 没 push bulges”的历史数据
+        // 兼容只有 points、没有 bulges 的旧数据
         let mut s = Shape::Polygon {
             points: vec![
                 Pt::new(0.0, 0.0),
@@ -989,7 +947,6 @@ mod tests {
             ],
             bulges: vec![0.0],
         };
-        // 不应 panic
         let idx = s.insert_vertex_on_edge(2).unwrap();
         assert_eq!(idx, 3);
         if let Shape::Polygon { points, bulges } = &s {
@@ -1006,16 +963,12 @@ mod tests {
             Pt::new(100.0, 100.0),
             Pt::new(0.0, 100.0),
         ]);
-        // 1) 在边 0 插点
         let idx = s.insert_vertex_on_edge(0).unwrap();
         assert_eq!(s.vertex_count(), 5);
-        // 2) 把边 1 变弧线
         assert!(s.set_edge_bulge(1, 20.0));
         assert!(s.edge_is_curved(1));
-        // 3) 删除刚插入的点
         assert!(s.remove_vertex(idx));
         assert_eq!(s.vertex_count(), 4);
-        // 仍不 panic，包围盒可算
         let _ = s.bounds();
     }
 
@@ -1032,24 +985,19 @@ mod tests {
             ]),
             Style::default(),
         );
-        // 内部点命中
         assert_eq!(store.hit_test(0, Pt::new(50.0, 50.0), 0.0), Some(id));
-        // 外部点不命中
         assert_eq!(store.hit_test(0, Pt::new(200.0, 200.0), 0.0), None);
     }
 
     #[test]
     fn hit_test_polyline_uses_edge_distance() {
         let mut store = AnnotStore::new();
-        // 一条横跨的细折线
         let id = store.add(
             0,
             Shape::polyline(vec![Pt::new(0.0, 0.0), Pt::new(100.0, 0.0)]),
             Style::default(),
         );
-        // 线上命中
         assert_eq!(store.hit_test(0, Pt::new(50.0, 0.0), 2.0), Some(id));
-        // 远离线（但仍在旧包围盒附近的 y 方向）不命中
         assert_eq!(store.hit_test(0, Pt::new(50.0, 50.0), 2.0), None);
     }
 
@@ -1061,9 +1009,7 @@ mod tests {
             text: "hello world".to_string(),
         };
         let id = st.add(0, text, Style::default());
-        // 文字中心应该能选中（之前只有左上角几个像素能选中）
         assert_eq!(st.hit_test(0, Pt::new(140.0, 490.0), 1.0), Some(id));
-        // 文字框外不应命中
         assert_eq!(st.hit_test(0, Pt::new(300.0, 490.0), 1.0), None);
 
         let mut st2 = AnnotStore::new();
@@ -1073,9 +1019,7 @@ mod tests {
             text: "标签".to_string(),
         };
         let id2 = st2.add(0, label, Style::default());
-        // 标签文字框内部
         assert_eq!(st2.hit_test(0, Pt::new(112.0, 393.0), 1.0), Some(id2));
-        // 引线端点附近
         assert_eq!(st2.hit_test(0, Pt::new(60.0, 340.0), 3.0), Some(id2));
     }
 
@@ -1123,17 +1067,12 @@ mod tests {
 
     #[test]
     fn measure_math_and_units() {
-        // 1pt = 0.5mm 时，10pt 折线 = 5mm
         assert!((pt_to_units(0.5, MeasureUnit::Mm, 10.0) - 5.0).abs() < 1e-4);
-        // 换算到 cm
         assert!((pt_to_units(0.5, MeasureUnit::Cm, 10.0) - 0.5).abs() < 1e-4);
-        // 面积：10x10pt 的正方形 = 100pt² = 25mm²（0.5mm/pt）
         let a = pt2_to_units(0.5, MeasureUnit::Mm, 100.0);
         assert!((a - 25.0).abs() < 1e-3, "area={a}");
-        // 逆运算
         assert!((units_to_mm(5.0, MeasureUnit::Mm) - 5.0).abs() < 1e-4);
         assert!((units_to_mm(1.0, MeasureUnit::Meter) - 1000.0).abs() < 1e-3);
-        // 格式化
         assert_eq!(fmt_value(5.25, 1, MeasureUnit::Mm), "5.3 mm");
         assert_eq!(fmt_value(5.25, 0, MeasureUnit::Mm), "5 mm");
     }
@@ -1207,7 +1146,7 @@ mod tests {
             Shape::MeasureLen { points } => assert_eq!(points.len(), 2),
             other => panic!("形状类型丢了：{other:?}"),
         }
-        // 新加的标注 id 不能和旧的冲突
+        // 新 id 不能与旧标注冲突
         let mut back = back;
         let id = back.add(0, Shape::Freehand { points: vec![Pt::new(1.0, 1.0), Pt::new(2.0, 2.0)] }, Style::default());
         assert!(back.items.iter().filter(|a| a.id == id).count() == 1);
@@ -1228,14 +1167,12 @@ mod tests {
         assert_eq!(st.selected_ids().len(), 2);
         assert_eq!(st.selected, Some(b), "主选中取集合里最后一个");
 
-        // 批量改样式
         st.style.stroke = [1, 2, 3];
         st.apply_style_to_selected();
         assert_eq!(st.get(a).unwrap().style.stroke, [1, 2, 3]);
         assert_eq!(st.get(b).unwrap().style.stroke, [1, 2, 3]);
         assert_ne!(st.get(c).unwrap().style.stroke, [1, 2, 3], "未选中的不应变");
 
-        // 批量删除
         assert!(st.delete_selected());
         assert_eq!(st.items.len(), 1);
         assert_eq!(st.items[0].id, c);
@@ -1263,7 +1200,6 @@ mod tests {
         st.get_mut(c).unwrap().locked = true;
         let ids = st.ids_in_rect(0, Pt::new(-5.0, -5.0), Pt::new(60.0, 20.0));
         assert_eq!(ids, vec![a], "隐藏/锁定的不应被框选");
-        // 锁定的也不能点中
         assert_eq!(st.hit_test(0, Pt::new(45.0, 5.0), 1.0), None);
     }
 
@@ -1276,7 +1212,6 @@ mod tests {
             bulges: vec![0.0; 3],
         };
         assert!((shape_length_pt(&line).unwrap() - 70.0).abs() < 1e-3);
-        // 面积形状的周长也能算
         let poly = Shape::Polygon {
             points: vec![
                 Pt::new(0.0, 0.0),
@@ -1289,7 +1224,6 @@ mod tests {
         assert!((shape_length_pt(&poly).unwrap() - 40.0).abs() < 1e-3);
         assert!((shape_area_pt2(&poly).unwrap() - 100.0).abs() < 1e-3);
 
-        // CSV：1pt = 0.5mm，100x60pt → 50x30mm = 1500mm²
         let mut st = AnnotStore::new();
         st.scale.mm_per_pt = 0.5;
         st.add(0, Shape::MeasureArea { points: vec![
@@ -1319,23 +1253,19 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let back: Shape = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, Shape::Stamp { .. }));
-        // 旋转不烘焙（章里的字要跟着整体转）
+        // 旋转不烘焙（章内文字随整体旋转）
         assert!(!s.bakes_rotation());
         assert!(s.rotated(Pt::new(60.0, 40.0), 0.5).is_none());
     }
 
     #[test]
     fn angle_and_circumcircle_math() {
-        // 直角：b 是顶点
         let deg = angle_between(Pt::new(10.0, 0.0), Pt::new(0.0, 0.0), Pt::new(0.0, 10.0)).to_degrees();
         assert!((deg - 90.0).abs() < 1e-3, "应算出 90°，实际 {deg}");
-        // 180°（三点共线）
         let deg2 = angle_between(Pt::new(-5.0, 0.0), Pt::new(0.0, 0.0), Pt::new(5.0, 0.0)).to_degrees();
         assert!((deg2 - 180.0).abs() < 1e-3);
-        // 三点定圆：圆心 (0,0) 半径 10
         let c = circumcenter(Pt::new(10.0, 0.0), Pt::new(0.0, 10.0), Pt::new(-10.0, 0.0)).unwrap();
         assert!(c.dist(&Pt::new(0.0, 0.0)) < 1e-3, "圆心不对：{c:?}");
-        // 共线定不出圆
         assert!(circumcenter(Pt::new(0.0, 0.0), Pt::new(5.0, 0.0), Pt::new(10.0, 0.0)).is_none());
     }
 
@@ -1399,7 +1329,6 @@ mod tests {
         assert_eq!(lines.len(), 3, "表头 + 2 行：{csv}");
         assert!(lines[0].contains("图上编号"), "表头缺列：{}", lines[0]);
         assert!(csv.contains("文字,10.0,20.0,,,① 要改"), "文字行不对：{csv}");
-        // 面积 100x60pt × 0.5mm/pt = 50x30mm = 1500mm²
         assert!(csv.contains("测面积,"), "面积行缺失：{csv}");
         assert!(csv.contains("mm²,1500.0,"), "面积值不对：{csv}");
     }
@@ -1493,7 +1422,6 @@ mod tests {
         assert_eq!(back.text_italic, st.text_italic);
         assert_eq!(back.text_align, st.text_align);
 
-        // 填充关闭也要能还原
         let mut no_fill = Style::default();
         no_fill.fill = None;
         assert_eq!(Style::from_conf(&no_fill.to_conf()).fill, None);
@@ -1551,7 +1479,6 @@ mod tests {
         ]);
         let out = s.outline_points();
         assert!(out.len() >= 4);
-        // 首尾不应重复
         assert!(out.first().unwrap().dist(out.last().unwrap()) > 1e-3);
     }
 
@@ -1568,10 +1495,8 @@ mod tests {
             Style::default(),
         );
         store.selected = Some(id);
-        // 边 0 中点 (50,0)，直线边
         assert_eq!(store.hit_edge_midpoint(0, Pt::new(50.0, 0.0), 2.0), Some((id, 0, false)));
         assert_eq!(store.hit_edge_midpoint(0, Pt::new(500.0, 500.0), 2.0), None);
-        // 边线命中
         assert_eq!(store.hit_edge_line(0, Pt::new(50.0, 1.0), 2.0), Some((id, 0)));
         assert_eq!(store.hit_edge_line(0, Pt::new(50.0, 40.0), 2.0), None);
     }
@@ -1611,7 +1536,6 @@ mod seq_tests {
     #[test]
     fn numbers_follow_page_then_top_to_bottom() {
         let mut s = store();
-        // 故意乱序加：y 大的（上面）应该先编号
         let bottom = s.add(0, label(0, 100.0, 50.0).shape, Style::default());
         let top = s.add(0, label(0, 900.0, 700.0).shape, Style::default());
         let mid = s.add(0, label(0, 500.0, 400.0).shape, Style::default());
@@ -1676,7 +1600,6 @@ mod seq_tests {
     fn created_order_uses_insertion_sequence() {
         let mut s = store();
         s.seq.order = SeqOrder::Created;
-        // 位置反着来：先加的在下、后加的在上
         let first = s.add(0, label(0, 100.0, 100.0).shape, Style::default());
         let second = s.add(0, label(0, 100.0, 700.0).shape, Style::default());
         let nums = s.seq_numbers();
@@ -1690,7 +1613,7 @@ mod seq_tests {
         assert_eq!(SeqFormat::Dot.render(3), "3. ");
         assert_eq!(SeqFormat::Paren.render(3), "(3) ");
         assert_eq!(SeqFormat::Circled.render(3), "③ ");
-        // 圈码只到 20，超了退回括号，别输出空白
+        // 圈码只到 20，超出退回括号
         assert_eq!(SeqFormat::Circled.render(21), "(21) ");
     }
 

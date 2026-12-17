@@ -1,9 +1,5 @@
-//! 标注绘制（形状/文字/测量/尺寸线），从 `app_view.rs` 拆出。
-
 //! 画布上的标注绘制（形状/文字/测量标签/尺寸线/填充）。
-//!
-//! 从 `main.rs` 搬出来的第二阶段：这些方法只读 `PdfApp` 的状态、只往 painter 上画，
-//! 不改变交互状态，所以搬走以后行为不变（有既有测试兜底）。
+
 
 use crate::annotations;
 use crate::dash_param;
@@ -28,7 +24,6 @@ use kurisupdf::annotations::{
 use kurisupdf::geometry;
 
 impl PdfApp {
-    // ===== 标注绘制 =====
 
     pub(crate) fn draw_annotations(&self, painter: &egui::Painter, avail: egui::Rect, mouse_pdf: Option<(usize, Pt)>) {
         for a in &self.annot.items {
@@ -65,9 +60,8 @@ impl PdfApp {
             }
         }
 
-        // 正在绘制的草稿 + 橡皮筋预览（半透明虚线，明确区分于已完成标注）
+        // 正在绘制的草稿 + 橡皮筋预览（半透明虚线，区别于已完成标注）。
         if let Some(draft) = &self.annot.draft {
-            // 多点工具：从最后一点到鼠标位置的预览线
             if let Some((mpage, mpt)) = mouse_pdf {
                 if mpage == draft.page {
                     match &draft.shape {
@@ -85,7 +79,6 @@ impl PdfApp {
                                         (5.0, 4.0),
                                     );
                                 }
-                                // 多边形：闭合段预览（首点）
                                 if matches!(draft.shape, Shape::Polygon { .. })
                                     && points.len() >= 2
                                 {
@@ -108,7 +101,6 @@ impl PdfApp {
                     }
                 }
             }
-            // 草稿本体用半透明虚线风格绘制
             let mut preview = draft.style.clone();
             preview.opacity = 150;
             preview.line_style = LineStyle::Dashed;
@@ -126,13 +118,11 @@ impl PdfApp {
             );
         }
 
-        // 选中标注的控制点、边中点手柄、弧线手柄
         if let Some(id) = self.annot.selected {
             if let Some(a) = self.annot.get(id) {
                 let blue = egui::Color32::from_rgb(0, 150, 255);
                 let orange = egui::Color32::from_rgb(255, 140, 0);
 
-                // 顶点手柄（选中的顶点高亮）
                 for (idx, cp) in a.shape.control_points().iter().enumerate() {
                     if let Some(sp) = self.pdf_to_screen(a.page, a.rot_pt(*cp), avail) {
                         let sel = matches!(self.annot.sub, SubSel::Vertex(i) if i == idx);
@@ -145,8 +135,6 @@ impl PdfApp {
                     }
                 }
 
-                // 边中点手柄（折线/多边形）
-                // 直线边：小方块（单击=插入节点）；弧线边：橙色圆点（拖动=调曲率）
                 for i in 0..a.shape.edge_count() {
                     if let Some(m) = a.shape.edge_midpoint(i) {
                         if let Some(sp) = self.pdf_to_screen(a.page, a.rot_pt(m), avail) {
@@ -183,7 +171,6 @@ impl PdfApp {
                     }
                 }
 
-                // 选中边：蓝色高亮该边
                 if let SubSel::Edge(e) = self.annot.sub {
                     if let Some((p, q, bulge)) = a.shape.edge(e) {
                         let pts: Vec<egui::Pos2> = Shape::sample_arc(p, q, bulge)
@@ -200,14 +187,12 @@ impl PdfApp {
                     }
                 }
 
-                // 线段/箭头的单弧线手柄
                 if let Some(h) = a.shape.arc_handle() {
                     if let Some(sp) = self.pdf_to_screen(a.page, a.rot_pt(h), avail) {
                         painter.circle_filled(sp, 5.0, orange);
                     }
                 }
 
-                // 旋转手柄：包围盒上边中点正上方 26px 的圆，一根细线吊着
                 let up = 26.0 / self.scale.max(1e-6);
                 if let Some((_, hp)) = self.annot.rotation_handle(a.page, up) {
                     let (min, maxb) = a.shape.bounds();
@@ -219,7 +204,6 @@ impl PdfApp {
                         painter.line_segment([ep, sp], egui::Stroke::new(1.2, blue));
                         painter.circle_filled(sp, 6.0, egui::Color32::WHITE);
                         painter.circle_stroke(sp, 6.0, egui::Stroke::new(1.8, blue));
-                        // 圆弧箭头示意"可旋转"
                         let r = 3.4;
                         let mut pts = Vec::new();
                         for k in 0..=12 {
@@ -233,7 +217,6 @@ impl PdfApp {
         }
     }
 
-    /// 吸管：从当前页面的位图上取一个点的颜色。
     pub(crate) fn pick_color_at(&self, page: usize, pos: egui::Pos2, avail: egui::Rect) -> Option<egui::Color32> {
         let rect = self.page_screen_rect(page, avail)?;
         let tex = self.page_textures.get(&page)?;
@@ -251,7 +234,6 @@ impl PdfApp {
         img.pixels().get(y * img.width() + x).copied()
     }
 
-    /// 测量文字（长度/面积）在屏幕上的中心点与字高，用于拖动和提示框。
     pub(crate) fn measure_label_box(&self, a: &annotations::Annotation, avail: egui::Rect) -> Option<(egui::Pos2, f32)> {
         let pts: Vec<Pt> = match &a.shape {
             Shape::MeasureArea { points, .. } => points.clone(),
@@ -270,7 +252,6 @@ impl PdfApp {
         Some((sp, (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0)))
     }
 
-    /// 应用不透明度/叠加模式后的描边色。
     pub(crate) fn stroke_color(&self, style: &Style) -> egui::Color32 {
         let (r, g, b) = match style.blend {
             BlendMode::Normal => (style.stroke[0], style.stroke[1], style.stroke[2]),
@@ -293,7 +274,6 @@ impl PdfApp {
         egui::Color32::from_rgba_unmultiplied(r, g, b, style.opacity)
     }
 
-    /// 标注文字用哪个字体族（见 `annotations::TextFont` / `fonts.rs`）。
     pub(crate) fn text_family(&self, style: &Style) -> egui::FontFamily {
         match style.text_font {
             TextFont::Sans => egui::FontFamily::Proportional,
@@ -318,7 +298,6 @@ impl PdfApp {
         page: usize,
         shape: &Shape,
         style: &Style,
-        // 自动编号里这条是第几号（没参与编号就是 None）
         seq: Option<u32>,
         selected: bool,
         _zoom_hint: Option<f32>,
@@ -334,9 +313,7 @@ impl PdfApp {
         };
         let stroke = egui::Stroke::new(w, color);
         let dash = dash_param(style.line_style, w);
-        // 旋转：直接把旋转烘焙进几何再画（矩形/椭圆变成多边形，
-        // 这样 from_two_pos 那种"轴对齐"画法才不会把形状画歪）
-        // 包围盒只在真要时算（旋转烘焙、选中框）；弧线多边形的包围盒要逐边采样，每帧白算一次太贵
+        // 旋转直接烘焙进几何再画（轴对齐画法才不会歪）；包围盒只在需要时算，弧线多边形逐边采样太贵。
         let bb = if rot != 0.0 || selected {
             Some(shape.bounds())
         } else {
@@ -377,7 +354,6 @@ impl PdfApp {
                     let rect = egui::Rect::from_two_pos(sa, sb);
                     let corners = rect_pts_closed(rect);
                     if style.line_style == LineStyle::Cloud {
-                        // 云线 = 沿矩形轮廓生成一圈半圆浪
                         let pts = cloud_path(&corners, cloud_bump(self.scale, style));
                         if style.fill.is_some() {
                             self.paint_fill(painter, page, avail, &corners, style);
@@ -398,7 +374,6 @@ impl PdfApp {
                     paint_path(pts, true);
                 }
             }
-            // 建筑图库符号：几何来自符号库（归一化路径），放置框是 a→b，再按 rot 旋转
             Shape::Symbol { id, a, b } => {
                 if let Some(def) = self.symbols.get(id) {
                     let rot = rot_rad;
@@ -420,7 +395,6 @@ impl PdfApp {
                             paint_path(screen, false);
                         }
                     }
-                    // 符号自带的文字（标高数值、索引号等）
                     for (pos, text, size) in def.place_texts(*a, *b, rot) {
                         if let Some(sp) = conv(pos) {
                             painter.text(
@@ -449,7 +423,6 @@ impl PdfApp {
                 }
             }
             Shape::Polyline { .. } => {
-                // 逐边采样，支持每条边独立弧线
                 let mut screen: Vec<egui::Pos2> = Vec::new();
                 for i in 0..shape.edge_count() {
                     if let Some((a, b, bulge)) = shape.edge(i) {
@@ -461,7 +434,6 @@ impl PdfApp {
                     }
                 }
                 paint_path(dedup_pos(screen), false);
-                // 显示长度（替代原来的"测长"工具）
                 if style.show_measure {
                     if let Shape::Polyline { points, bulges } = shape {
                         if points.len() >= 2 {
@@ -482,7 +454,6 @@ impl PdfApp {
                         .collect();
                     self.paint_fill(painter, page, avail, &outline, style);
                 }
-                // 描边：逐边采样弧线
                 let mut screen: Vec<egui::Pos2> = Vec::new();
                 for i in 0..shape.edge_count() {
                     if let Some((a, b, bulge)) = shape.edge(i) {
@@ -499,7 +470,6 @@ impl PdfApp {
                 } else {
                     paint_path(dedup_pos(screen), true);
                 }
-                // 显示面积（替代原来的"测面"工具）
                 if style.show_measure {
                     if let Shape::Polygon { points, bulges } = shape {
                         if points.len() >= 3 {
@@ -512,18 +482,15 @@ impl PdfApp {
             }
             Shape::Label { pos, anchor, text } => {
                 if let (Some(sp), Some(sa)) = (conv(*pos), conv(*anchor)) {
-                    // 只有参与编号的标签才需要拼前缀，没编号直接用原文（省一次 clone）
                     let shown = seq.map(|n| format!("{}{}", self.annot.seq.format.render(n), text));
                     let galley = self
                         .layout_text(painter, shown.as_deref().unwrap_or(text), style, color);
                     let pad = egui::vec2(6.0, 3.0);
                     let box_rect = egui::Rect::from_min_size(sp, galley.size() + pad * 2.0);
-                    // 引线：从文字框边先横/竖走一小段"肩"，再斜着指向落点——
-                    // 和制图习惯一致，也从根上避免引线斜斜地插进字里
+                    // 引线从文字框边沿横/竖直肩段再斜指落点，避免斜插进字里。
                     let shoulder = (self.font_px(style) * 1.2).clamp(10.0, 30.0);
                     let leader = label_leader(box_rect, sa, shoulder);
                     let elbow = leader[leader.len() - 2];
-                    // 引线画在文字框下面
                     paint_path(leader, false);
                     match style.label_anchor {
                         AnchorStyle::None => {}
@@ -540,7 +507,6 @@ impl PdfApp {
                         }
                         AnchorStyle::Arrow => paint_arrow_head(painter, elbow, sa, stroke),
                     }
-                    // 标签框：有填充色就用它，没有就是半透白（保证字能看清）
                     let box_fill = self
                         .fill_color(style)
                         .unwrap_or(egui::Color32::from_white_alpha(235));
@@ -575,11 +541,9 @@ impl PdfApp {
                 }
             }
             Shape::Image { asset, a, b } => {
-                // 放置框四个角（旋转已经烘焙进 shape，见 paint_shape 开头）
                 if let (Some(sa), Some(sb)) = (conv(*a), conv(*b)) {
                     let rect = egui::Rect::from_two_pos(sa, sb);
                     if style.fill.is_some() {
-                        // 图片底下的填充色当作"衬底"，和别的形状一致
                         self.paint_fill(painter, page, avail, &rect_pts(rect), style);
                     }
                     if let Some(tex) = self.image_texture(asset, style.blend) {
@@ -654,7 +618,6 @@ impl PdfApp {
                     let r = egui::Rect::from_two_pos(sa, sb);
                     match kind {
                         annotations::TextMarkKind::Highlight => {
-                            // 半透明荧光笔：能透出底下的字
                             let c = egui::Color32::from_rgba_unmultiplied(
                                 color.r(),
                                 color.g(),
@@ -676,8 +639,7 @@ impl PdfApp {
         }
 
         if selected {
-            // 选中框用"原形状的包围盒 + 旋转"来画（不能用烘焙后形状的包围盒，
-            // 那是旋转后的轴对齐外框，会再转一次）
+            // 选中框用原形状包围盒 + 旋转，不能用烘焙后形状的包围盒（会再转一次）。
             let (ob0, ob1) = bb.unwrap();
             let spin_c = Pt::new((ob0.x + ob1.x) * 0.5, (ob0.y + ob1.y) * 0.5);
             let corners = [
@@ -701,15 +663,12 @@ impl PdfApp {
     }
 
     /// 生成文字布局（支持倾斜；加粗用重复绘制模拟）。
-    /// 叠放候选列表开着的时候，在画布上给每个候选标号（① ② …）：
-    /// 列表里两行都写着「矩形」，不标号根本分不清谁是谁。
-    /// 指针停在某一行上，对应的那个就亮起来。
+    /// 候选列表打开时在画布给每个候选标号（①②…），指针悬停项高亮，避免两行「矩形」分不清。
     pub(crate) fn paint_pick_marks(&self, painter: &egui::Painter, avail: egui::Rect) {
         let Some(pick) = &self.pick_list else { return };
         let accent = egui::Color32::from_rgb(240, 160, 40);
         for (i, id) in pick.ids.iter().enumerate().take(9) {
             let Some(a) = self.annot.get(*id) else { continue };
-            // 文字/标签的 bounds 只覆盖一个点，用估算文字框补全（和属性条一致）
             let (mut min, mut max) = a.shape.bounds();
             if let Some((p0, p1)) = a.shape.text_box(a.style.font_size) {
                 min = Pt::new(min.x.min(p0.x).min(p1.x), min.y.min(p0.y).min(p1.y));
@@ -776,7 +735,6 @@ impl PdfApp {
                 font_id: egui::FontId::new(px, self.text_family(style)),
                 color,
                 italics: style.text_italic,
-                // 行距：多行标签才有意义；单行时不影响
                 line_height: Some(px * style.line_spacing.clamp(0.8, 3.0)),
                 ..Default::default()
             },
@@ -784,10 +742,7 @@ impl PdfApp {
         painter.layout_job(job)
     }
 
-    /// 给一段已经排好版的文字画下划线（每一行一条）。
-    ///
-    /// 用 `rect_without_leading_space()`：那是"逻辑行"的矩形，去掉了段前空格，
-    /// 下划线才会贴着字走，不会被行距撑出去。
+    /// 给排版文字画下划线：用逻辑行矩形，去掉段前空格，避免被行距撑出去。
     pub(crate) fn paint_underline(
         painter: &egui::Painter,
         galley: &std::sync::Arc<egui::Galley>,
@@ -811,7 +766,6 @@ impl PdfApp {
         }
     }
 
-    /// 画普通文字（按对齐方式定位，可加粗）。
     pub(crate) fn paint_text(
         &self,
         painter: &egui::Painter,
@@ -828,8 +782,7 @@ impl PdfApp {
             TextAlign::Right => -w,
         };
         let p = pos + egui::vec2(dx, 0.0);
-        // 文字框：填充用 fill（PDF 的 FreeText 用 /C 当底色，浅黄便签），
-        // 边框用 stroke + width——和矩形/多边形是同一套属性。
+        // 文字框填充用 fill、边框用 stroke+width（与其它形状同一套属性）。
         let pad = egui::vec2(4.0, 2.0);
         let frame = egui::Rect::from_min_size(p, galley.size()).expand2(pad);
         if let Some(fc) = self.fill_color(style) {
@@ -852,7 +805,6 @@ impl PdfApp {
         }
     }
 
-    /// 填充（支持正常覆盖 / 正片叠底）。
     pub(crate) fn paint_fill(
         &self,
         painter: &egui::Painter,
@@ -863,8 +815,7 @@ impl PdfApp {
     ) {
         let Some(fc) = self.fill_color(style) else { return };
 
-        // 正片叠底：把填充网格的 UV 贴到页面位图上，epaint 会做「纹理 × 顶点色」，
-        // 也就是页面像素 × 填充色，真正逐像素相乘。
+        // 正片叠底：填充网格 UV 贴到页面位图，epaint 用「纹理 × 顶点色」实现逐像素相乘。
         if style.fill_blend == BlendMode::Multiply {
             if let (Some(page_rect), Some(tex)) =
                 (self.page_screen_rect(page, avail), self.page_textures.get(&page))
@@ -893,9 +844,7 @@ impl PdfApp {
         }
     }
 
-    /// 长度数字（不带前缀）：毫米取整不带单位，或米一位小数带 `m`。
-    ///
-    /// 建筑制图里尺寸数字就是数字本身，`L=` 这种前缀是软件的味道。
+    /// 长度数字：毫米取整不带单位，或米一位小数带 m（建筑制图尺寸数字不带 L= 前缀）。
     pub(crate) fn length_number(&self, len_pt: f32, style: &Style) -> String {
         let mm = len_pt * self.annot.scale.mm_per_pt;
         if style.len_meters {
@@ -905,15 +854,7 @@ impl PdfApp {
         }
     }
 
-    /// 一条**符合建筑制图标准**的尺寸标注（GB/T 50001-2017）：
-    ///
-    /// - 尺寸界线：自被注点向外 2mm 起，越过尺寸线 2mm（细线）
-    /// - 尺寸线：与被注线段平行，偏移 3mm（粗线）
-    /// - 起止符号：45° 中粗斜线（建筑制图不用箭头）
-    /// - 尺寸数字：字高 3.5mm；横向字头朝上、竖向字头朝左、斜向沿尺寸线放
-    ///   （放不下时移到尺寸线外并加引出线）
-    ///
-    /// `nrm` 指向尺寸线所在的一侧。
+    /// 按建筑制图标准画尺寸标注（界线2mm、尺寸线偏移3mm、45°中粗斜线、字高3.5mm；nrm 为尺寸线所在侧）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_standard_dim(
         &self,
@@ -933,23 +874,19 @@ impl PdfApp {
         let da = sa + nrm * gap;
         let db = sb + nrm * gap;
 
-        // 尺寸界线：两端各从被注点往外 2mm 起，越过尺寸线 2mm
         let g0 = mm(dimstd::WITNESS_GAP_MM);
         let over = mm(dimstd::WITNESS_OVER_MM);
         painter.line_segment([sa - dir * g0, da + nrm * over], thin);
         painter.line_segment([sb + dir * g0, db + nrm * over], thin);
 
-        // 尺寸线
         painter.line_segment([da, db], stroke);
 
-        // 45° 起止斜线（建筑制图的中粗斜线，不用箭头）
         let half = mm(dimstd::TICK_MM) * 0.5;
         let tdir = (dir + nrm).normalized();
         for p in [da, db] {
             painter.line_segment([p - tdir * half, p + tdir * half], stroke);
         }
 
-        // 尺寸数字
         let galley = painter.layout_no_wrap(value.to_owned(), font, color);
         let vertical = dir.y.abs() > dir.x.abs();
         // 竖向字头朝左（-90°）；斜向沿尺寸线，且不能倒着
@@ -969,7 +906,6 @@ impl PdfApp {
         let (target, leader) = if fits {
             (da.lerp(db, 0.5) + lift, None)
         } else {
-            // 尺寸线太短放不下：数字移到尺寸线外，用引出线指回来
             let outside = da - dir * (half_size.x + mm(1.5)) + lift;
             (outside, Some((da, outside)))
         };
@@ -988,14 +924,7 @@ impl PdfApp {
         });
     }
 
-    /// 折线/测长的长度标注：**按建筑制图标准**画成分段尺寸标注。
-    ///
-    /// 每一段一条尺寸线（界线 + 45° 起止斜线 + 数字），数字就是数字本身。
-    /// **总长不画在图上**，选中后在属性面板里查。
-    /// 折线/测长的长度标注：**按建筑制图标准**画成分段尺寸标注。
-    ///
-    /// 每一段一条尺寸线（界线 + 45° 起止斜线 + 数字），数字就是数字本身。
-    /// **总长不画在图上**，选中后在属性面板里查。
+    /// 折线/测长长度标注按建筑制图标准画成分段尺寸：每段尺寸线（界线+45°斜线+数字），总长不上图。
     pub(crate) fn paint_measure_len(
         &self,
         painter: &egui::Painter,
@@ -1019,7 +948,6 @@ impl PdfApp {
         };
         let stroke = egui::Stroke::new(w, color);
         let thin = egui::Stroke::new((w * 0.6).max(0.6), color);
-        // 尺寸数字的字高按图幅毫米算（3.5mm），和「尺寸标注」工具一致
         let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
         let font = egui::FontId::new(px, self.text_family(style));
 
@@ -1032,7 +960,6 @@ impl PdfApp {
             let (Some(sa), Some(sb)) = (conv(a), conv(b)) else {
                 continue;
             };
-            // 尺寸线放在"上方"（屏幕坐标：向右的线段 → 尺寸线在上）
             let dir = (sb - sa) / (sb - sa).length().max(1e-6);
             let nrm = egui::vec2(dir.y, -dir.x);
             let value = self.length_number(len_pt, style);
@@ -1091,19 +1018,17 @@ impl PdfApp {
             (style.width * self.scale).clamp(0.5, 24.0),
             color,
         );
-        // 浅填充 + 描边
         let fill_color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40);
         if let Some(mesh) = geometry::fill_mesh(&pts, fill_color, false) {
             painter.add(egui::Shape::mesh(mesh));
         }
-        // 面积值画在质心
         let mut csum = egui::Vec2::ZERO;
         for p in &pts {
             csum += p.to_vec2();
         }
         let centroid = csum / pts.len() as f32;
         let area_pt2 = self.measure_area_screen(&pts);
-        // 面积文字：3.5mm 字高（A3 图幅）、Arial Black、单位 sqm
+        // 面积文字：3.5mm 字高、Arial Black（粗黑体），单位 sqm。
         let t = annotations::area_text(
             area_pt2,
             self.annot.scale.mm_per_pt,
@@ -1122,7 +1047,6 @@ impl PdfApp {
                 if style.text_font != TextFont::Sans {
                     self.text_family(style)
                 } else {
-                    // 面积标注按制图标准用粗黑体（Arial Bold，见 fonts.rs）
                     egui::FontFamily::Name(std::sync::Arc::from(fonts::HEAVY_FAMILY))
                 },
             ),
@@ -1142,11 +1066,7 @@ impl PdfApp {
         a.abs() * 0.5 / (self.scale * self.scale).max(1e-6)
     }
 
-    /// 尺寸标注（按建筑制图标准）：
-    /// - 尺寸界线：与被注位置垂直，离图形 2mm 起笔，越过尺寸线 2mm 收笔
-    /// - 尺寸线：平行于被注长度，端部用 45° 中粗斜线（不用箭头）
-    /// - 数字：在尺寸线上方居中；水平尺寸字头朝上，垂直尺寸字头朝左（旋转 90°）
-    /// - 字高 3.5mm（A3 图幅），数值默认按 mm 写、不带单位
+    /// 尺寸标注（建筑制图标准）：界线距图形2mm越线2mm、尺寸线平行、45°中粗斜线、数字居中无单位（默认 mm）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_dimension(
         &self,
@@ -1174,30 +1094,25 @@ impl PdfApp {
         let dir = (sb - sa) / (sb - sa).length().max(1e-6);
         let nrm0 = egui::vec2(-dir.y, dir.x);
         let sgn = if gap < 0.0 { -1.0 } else { 1.0 };
-        // 指向尺寸线所在的那一侧
         let nrm = nrm0 * sgn;
         let off = gap * self.scale;
         let da = sa + nrm0 * off;
         let db = sb + nrm0 * off;
 
-        // 尺寸界线
         let g0 = mm(dimstd::WITNESS_GAP_MM);
         let over = mm(dimstd::WITNESS_OVER_MM);
         for (base, end) in [(sa, da), (sb, db)] {
             painter.line_segment([base + nrm * g0, end + nrm * over], thin);
         }
 
-        // 尺寸线
         painter.line_segment([da, db], stroke);
 
-        // 45° 起止斜线（建筑制图的中粗斜线，不用箭头）
         let half = mm(dimstd::TICK_MM) * 0.5;
         let tdir = (dir + nrm).normalized();
         for p in [da, db] {
             painter.line_segment([p - tdir * half, p + tdir * half], stroke);
         }
 
-        // 尺寸数字
         let t = self.dimension_text(a.dist(&b), style);
         let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
         let galley = painter.layout_no_wrap(t, egui::FontId::new(px, self.text_family(style)), color);
@@ -1221,15 +1136,13 @@ impl PdfApp {
         });
     }
 
-    /// 尺寸数字：默认按 mm 写、不带单位、整数（建筑制图习惯）；
-    /// 用户把单位改成其它时才附单位，避免歧义。
+    /// 尺寸数字默认按 mm 写、整数不带单位；用户改单位时才附单位避免歧义。
     pub(crate) fn dimension_text(&self, len_pt: f32, style: &Style) -> String {
         let unit = self.annot.measure_unit;
         let mm_per_pt = self.annot.scale.mm_per_pt;
         let v = pt_to_units(mm_per_pt, unit, len_pt);
         let d = style.decimals;
         let mut t = format!("{v:.d$}", d = d as usize);
-        // 去掉多余的 .0（1500.0 → 1500），符合"尺寸数字取整数"的习惯
         if t.contains('.') {
             while t.ends_with('0') {
                 t.pop();
@@ -1245,7 +1158,6 @@ impl PdfApp {
         }
     }
 
-    /// 在屏幕上画尺寸（草稿预览用，gap 固定 20 屏幕像素）。
     pub(crate) fn paint_dimension_draft(
         &self,
         painter: &egui::Painter,
@@ -1260,7 +1172,6 @@ impl PdfApp {
         self.paint_dimension(painter, page, avail, a, b, 20.0 / self.scale.max(1e-6), style, w, color);
     }
 
-    /// 三点角度：两条边 + 一段圆弧 + 角度文字。
     pub(crate) fn paint_angle(
         &self,
         painter: &egui::Painter,
@@ -1290,7 +1201,6 @@ impl PdfApp {
         let thin = egui::Stroke::new((w * 0.6).max(0.6), color);
         painter.line_segment([sb, sa], thin);
         painter.line_segment([sb, sc], thin);
-        // 圆弧半径跟着边长走，但别小到看不清
         let r = (0.32 * lu.min(lv)).clamp(10.0, 160.0);
         let ang1 = u.y.atan2(u.x);
         let mut d = v.y.atan2(v.x) - ang1;
@@ -1322,7 +1232,6 @@ impl PdfApp {
         );
     }
 
-    /// 半径：圆心十字符 + 到圆周上一点的半径线 + `R=...`。
     pub(crate) fn paint_radius(
         &self,
         painter: &egui::Painter,
@@ -1342,7 +1251,6 @@ impl PdfApp {
         };
         let stroke = egui::Stroke::new(w, color);
         let thin = egui::Stroke::new((w * 0.6).max(0.6), color);
-        // 圆心十字
         let arm = 5.0;
         painter.line_segment([sc - egui::vec2(arm, 0.0), sc + egui::vec2(arm, 0.0)], thin);
         painter.line_segment([sc - egui::vec2(0.0, arm), sc + egui::vec2(0.0, arm)], thin);
@@ -1363,7 +1271,6 @@ impl PdfApp {
         );
     }
 
-    /// 点坐标：十字标记 + `X=...  Y=...`（相对页面左下角，按比例尺换算）。
     pub(crate) fn paint_coord(
         &self,
         painter: &egui::Painter,
@@ -1392,7 +1299,6 @@ impl PdfApp {
         );
     }
 
-    /// 文字章：双线框 + 居中大字；可旋转（文字跟着章一起转）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_stamp(
         &self,
@@ -1464,7 +1370,6 @@ impl PdfApp {
             angle: -rot,
         };
         painter.add(shape.clone());
-        // 章字默认加粗：偏移一点再描一遍（和文字标注的加粗模拟一致）
         if style.text_bold {
             let mut second = shape;
             second.pos += egui::vec2(0.6, 0.0);

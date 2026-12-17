@@ -1,4 +1,4 @@
-//! 主界面事件循环 `ui_impl`（从 `main.rs` 搬出的 11.7 第三批）。
+//! 主界面事件循环 ui_impl。
 
 use crate::{
     app_icon_bytes, clipboard, demo, demo_stamp_png, diag, empty_click_opens, icons, mode_cursor,
@@ -14,10 +14,6 @@ use pdfium_render::prelude::Pdfium;
 use std::path::PathBuf;
 
 impl PdfApp {
-    /// 界面主体。
-    ///
-    /// 不含任何 eframe 专属操作（窗口标题、边框、截图），所以测试可以拿
-    /// `egui_kittest` 把它离屏渲染出来——不需要真的开一个窗口。
     pub(crate) fn ui_impl(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         diag::heartbeat();
@@ -30,12 +26,10 @@ impl PdfApp {
                 self.render_spawn_warned = true;
             }
         }
-        // 自动编号：每帧重算一遍（几十条标注的排序，代价可以忽略），
-        // 好处是增删/拖动/改顺序时号自己就接上，不需要任何"重新编号"按钮
+        // 自动编号每帧重算（几十条排序代价可忽略），增删/拖动时自动接号，无需「重新编号」按钮。
         self.seq_nums = self.annot.seq_numbers();
         self.sync_image_textures(&ctx);
-        // 排障：KURISU_PAN_DEMO=1 —— 第 30 帧平移到别处、第 45 帧再移回来。
-        // 用来量区域缓存到底省了多少（配合 KURISU_REGION_LOG 看日志）。
+        // 排障 KURISU_PAN_DEMO=1：第 30 帧平移、第 45 帧移回，用于验证区域缓存（配 KURISU_REGION_LOG）。
         if std::env::var("KURISU_PAN_DEMO").is_ok() {
             let n = PAN_DEMO_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             match n {
@@ -51,9 +45,8 @@ impl PdfApp {
             }
         }
         self.poll_search(&ctx);
-        // 会话快照：状态变了才写盘，且最多 2 秒一次（崩了/被强杀之后能原样回来）
         self.save_session_throttled(false);
-        // 关窗口时后台写盘的结果：保存完自动关，失败就把工作副本放回去
+        // 关窗口时后台写盘的结果：保存完自动关，失败就把工作副本放回去。
         if self.close_save_rx.is_some() {
             let done = self.close_save_rx.as_ref().and_then(|rx| match rx.try_recv() {
                 Ok(v) => Some(Ok(v)),
@@ -80,7 +73,7 @@ impl PdfApp {
                 }
                 Some(Ok((Err(e), w))) => {
                     self.close_save_rx = None;
-                    // 线程正常返回但写盘失败：工作副本由 channel 带回来
+                    // 写盘失败或线程 panic（超出 catch_unwind）时，从 channel/共享槽捡回工作副本。
                     self.working = w.or_else(|| {
                         self.close_save_slot
                             .take()
@@ -93,7 +86,6 @@ impl PdfApp {
                 }
                 Some(Err(())) => {
                     self.close_save_rx = None;
-                    // 线程异常终止（panic 超出 catch_unwind 范围）：从共享槽捡回工作副本
                     let recovered = self.close_save_slot.take().and_then(|s| {
                         s.lock().unwrap_or_else(|p| p.into_inner()).take()
                     });
@@ -109,7 +101,6 @@ impl PdfApp {
                 None => {}
             }
         }
-        // 后台导出 PNG 的结果
         if self.export_rx.is_some() {
             match self.export_rx.as_ref().map(|rx| rx.try_recv()) {
                 Some(Ok(res)) => {
@@ -127,16 +118,14 @@ impl PdfApp {
                 }
             }
         }
-        // 点窗口关闭：有没保存的页面改动就先问一句
+        // 点关窗：有未保存改动先问；后台还在保存则别让窗口先走；没有改动直接关并记干净退出。
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.close_save_rx.is_some() {
-                // 后台还在保存：别让窗口先跑掉
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else if self.any_unsaved() && !self.close_allowed {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_confirm = true;
             } else if !self.clean_exit_saved && self.close_allowed {
-                // 没有未保存改动，直接关：这也是正常退出
                 self.mark_clean_exit();
                 self.clean_exit_saved = true;
             } else if !self.clean_exit_saved {
@@ -161,7 +150,6 @@ impl PdfApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            // 丢文件进来也是用户操作：后台缩略图/渲染先让路
             pdfguard::note_input();
             for p in dropped {
                 if !self.pending_open_queue.contains(&p)
@@ -172,8 +160,7 @@ impl PdfApp {
             }
             ctx.request_repaint();
         }
-        // 等锁重试：打开文件 / 页面编辑后的视图重载。
-        // 绝不在 UI 线程等 PDFium 锁（慢机上整页渲染一占就是几秒到几十秒）。
+        // 等锁重试：打开文件 / 页面编辑后的视图重载；绝不在 UI 线程等 PDFium 锁。
         if let Some((path, pwd)) = self.pending_view_reload.take() {
             self.load_view_from(&path, pwd.as_deref(), &ctx);
         }
@@ -188,19 +175,16 @@ impl PdfApp {
         if !self.pending_open_queue.is_empty() {
             ctx.request_repaint();
         }
-        // 界面缩放 / 主题
         ctx.set_zoom_factor(self.ui_scale);
         self.ppp = ctx.pixels_per_point().max(1.0);
         if self.theme_applied != Some(self.theme_dark) {
             theme::apply(&ctx, self.theme_dark);
-            // 窗口栏也刷成同一套颜色（Windows 11；老系统忽略）
             if std::env::var("KURISU_NO_TITLEBAR").is_err() {
                 winbar::tint(theme::panel_rgb(self.theme_dark), theme::text_rgb(self.theme_dark));
             }
             self.theme_applied = Some(self.theme_dark);
 
         }
-        // 截图核对用：两个叠放的矩形 + 已经弹出的候选列表（KURISU_PICK_DEMO=1）
         if std::env::var("KURISU_PICK_DEMO").map(|v| v == "1").unwrap_or(false)
             && self.doc_path.is_some()
             && self.last_viewport.is_positive()
@@ -232,7 +216,6 @@ impl PdfApp {
                 });
             }
         }
-        // 截图核对用：加一条尺寸标注并切到标定工具（KURISU_CALIB_DEMO=1）
         if std::env::var("KURISU_CALIB_DEMO").map(|v| v == "1").unwrap_or(false)
             && self.doc_path.is_some()
             && !CALIB_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -249,8 +232,7 @@ impl PdfApp {
             );
             self.annot.tool = Tool::Calibrate;
         }
-        // 用户刚操作过（缩放/平移/点按/按键/拖拽）→ 后台活儿（缩略图）先让路。
-        // 纯悬停移动不算，否则只是动鼠标就会一直推迟缩略图。
+        // 用户刚操作过（缩放/平移/点按/按键/拖拽）时后台缩略图先让路；纯悬停不算，否则一直推迟缩略图。
         let interacting = ctx.input(|i| {
             i.events.iter().any(|ev| match ev {
                 egui::Event::PointerMoved(_) => i.pointer.any_down(),
@@ -260,7 +242,6 @@ impl PdfApp {
         if interacting {
             pdfguard::note_input();
         }
-        // 压测用：每帧滚动 KURISU_SCROLL 像素（测连续模式的内存/翻页）
         if let Ok(v) = std::env::var("KURISU_SCROLL") {
             if let Ok(px) = v.trim().parse::<f32>() {
                 if let Some(a) = self.last_viewport.is_positive().then_some(self.last_viewport) {
@@ -269,9 +250,7 @@ impl PdfApp {
                 }
             }
         }
-        // 截图核对用：直接把缩放设到指定倍数（KURISU_ZOOM=12）
         if let Ok(v) = std::env::var("KURISU_ZOOM") {
-            // 等视口有了再种（首帧 last_viewport 还是空的，对不准页面中心）
             let vp_ok = self.last_viewport.is_positive();
             if vp_ok
                 && self.doc_path.is_some()
@@ -279,7 +258,6 @@ impl PdfApp {
             {
                 if let Ok(z) = v.trim().parse::<f32>() {
                     self.set_scale(z);
-                    // 对准页面中心，不然 1200% 第一眼是空白边距
                     let vp = self.last_viewport.size();
                     if !self.continuous_mode {
                         let size = self.view_size_px(self.page_index);
@@ -294,9 +272,7 @@ impl PdfApp {
                 }
             }
         }
-        // 截图核对用：按顺序逐级放大（KURISU_ZOOM_SEQ=4,8,12），每级停 40 帧。
-        // 用来验证"放大之后会不会重新渲染区域图"——只设一次 KURISU_ZOOM 是测不出来的：
-        // 那时还没有旧区域图可复用，走不到那条判断。
+        // KURISU_ZOOM_SEQ=4,8,12 逐级放大，用于验证放大后区域图是否重渲（只设单级 ZOOM 测不到）。
         if let Ok(seq) = std::env::var("KURISU_ZOOM_SEQ") {
             if self.doc_path.is_some() && self.last_viewport.is_positive() {
                 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -327,7 +303,6 @@ impl PdfApp {
                 }
             }
         }
-        // 截图核对用：在图库符号放上去（KURISU_PLACE_SYMBOL=door-single）
         if let Ok(id) = std::env::var("KURISU_PLACE_SYMBOL") {
             if self.doc_path.is_some()
                 && self.last_viewport.is_positive()
@@ -348,7 +323,6 @@ impl PdfApp {
                 }
             }
         }
-        // 截图核对用：README 说明图用的演示标注（KURISU_DEMO=legend|plan|symbols）
         if let Ok(which) = std::env::var("KURISU_DEMO") {
             if self.doc_path.is_some()
                 && self.last_viewport.is_positive()
@@ -357,13 +331,10 @@ impl PdfApp {
                 demo::seed(self, which.trim());
             }
         }
-        // 截图核对用：把一段"按参考点缩放"的取点点到第二步，看清叠加提示
-        // （配合 KURISU_CURSOR 一起用：能看到基线、参考点 1、橡皮线和缩放预览框）
         if std::env::var("KURISU_SCALE_DEMO").is_ok()
             && !SCALE_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             if let Some(pdf) = self.doc_path.clone() {
-                // 现场生成一张"图章"样的图，不往仓库里塞二进制
                 let bytes = demo_stamp_png();
                 if let Ok(bytes) = bytes {
                     if let Ok(hash) = kurisupdf::assets::store(&pdf, &bytes) {
@@ -381,7 +352,6 @@ impl PdfApp {
                         );
                         self.sync_image_textures(&ctx);
                         self.begin_scale_ref(id);
-                        // 直接补上前两步：基点、参考点 1
                         if let Some(mut pick) = self.scale_ref.clone() {
                             pick.base = Some(Pt::new(120.0, 500.0));
                             pick.p1 = Some(Pt::new(120.0, 380.0));
@@ -391,15 +361,13 @@ impl PdfApp {
                 }
             }
         }
-        // 截图核对用：KURISU_SEARCH=<词> 打开就搜（顺便量"首次抽取 vs 二次命中"）
         if let Ok(q) = std::env::var("KURISU_SEARCH") {
             if self.doc.is_some() && !SEARCH_DEMO.done() {
                 self.search.query = q.clone();
                 self.search.trigger_search = true;
-                self.search.skip_debounce(); // 截图时不等 300ms
+                self.search.skip_debounce();
                 SEARCH_DEMO.set_done();
             }
-            // 结果回来了就打在日志里（KURISU_TIMING/REGION_LOG 都能看见）
             if self.search.has_results() && !SEARCH_DEMO.reported() {
                 SEARCH_DEMO.set_reported();
                 eprintln!(
@@ -407,21 +375,18 @@ impl PdfApp {
                     self.search.hits.len(),
                     self.page_count
                 );
-                // 第二个词：文本层已经建好，这一次应该只剩纯匹配的耗时
                 if let Ok(q2) = std::env::var("KURISU_SEARCH2") {
                     self.search.query = q2;
                     self.search.skip_debounce();
                 }
             }
         }
-        // 截图核对用：假装正从图库拖一个符号（KURISU_DRAG_DEMO=1 + KURISU_CURSOR）
         if std::env::var("KURISU_DRAG_DEMO").is_ok() && self.doc_path.is_some() {
             if self.drag_symbol.is_none() {
                 self.drag_symbol = Some("door-single".to_string());
                 self.pending_symbol = None;
             }
         }
-        // 截图核对用：画三笔再打开「存进图库」弹窗（KURISU_CAPTURE_DEMO=1）
         if std::env::var("KURISU_CAPTURE_DEMO").is_ok()
             && !CAPTURE_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
@@ -452,7 +417,6 @@ impl PdfApp {
             });
             self.begin_capture_symbol();
         }
-        // 截图核对用：把 KURISU_IMAGE_DEMO 指定的图片插进来（正片叠底）
         if let Ok(p) = std::env::var("KURISU_IMAGE_DEMO") {
             if let Some(pdf) = self.doc_path.clone() {
                 if !IMAGE_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -479,8 +443,6 @@ impl PdfApp {
                 }
             }
         }
-        // 截图核对用：先加两条标注，再把底图换成 KURISU_REPLACE_DEMO 指定的 PDF
-        // （验证"标注留在原地"这条路）
         if let Ok(p) = std::env::var("KURISU_REPLACE_DEMO") {
             if self.doc_path.is_some()
                 && !REPLACE_DEMO_SEEDED.load(std::sync::atomic::Ordering::Relaxed)
@@ -507,7 +469,6 @@ impl PdfApp {
                 self.replace_base(std::path::Path::new(p.trim()), &ctx);
             }
         }
-        // 截图核对用：打开自动编号（KURISU_SEQ_DEMO=1），配合 KURISU_DEMO 的标签一起看
         if std::env::var("KURISU_SEQ_DEMO").map(|v| v == "1").unwrap_or(false) {
             if !self.annot.seq.enabled {
                 self.annot.seq.enabled = true;
@@ -515,7 +476,6 @@ impl PdfApp {
                 self.annot.seq.format = kurisupdf::annotations::SeqFormat::Circled;
             }
         }
-        // 截图核对用：放一个折线并选中它（看属性面板的「节点编辑」那两行）
         if std::env::var("KURISU_POLY_DEMO").map(|v| v == "1").unwrap_or(false)
             && self.doc_path.is_some()
             && !POLY_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -532,7 +492,6 @@ impl PdfApp {
                 st,
             );
             self.annot.selected = Some(id);
-            // 选中第一条边，截图里能看到「插点/成弧」是可用状态
             self.annot.sub = SubSel::Edge(0);
         }
         let bench_t0 = self.bench.as_ref().map(|_| std::time::Instant::now());
@@ -543,7 +502,6 @@ impl PdfApp {
             }
         }
         self.collect_render(&ctx);
-        // 后台"打开"对话框的结果
         if let Some(rx) = self.open_dialog_rx.take() {
             match rx.try_recv() {
                 Ok(Some(path)) => self.open_in_tab(&path, &ctx),
@@ -673,7 +631,6 @@ impl PdfApp {
         arc
     }
 
-    /// 文字选中工具的鼠标处理。
     pub(crate) fn handle_text_select(
         &mut self,
         avail: egui::Rect,
@@ -694,7 +651,6 @@ impl PdfApp {
         let Some(pt) = self.screen_to_pdf(page, pos, avail) else {
             return false;
         };
-        // 4 屏幕像素对应的 PDF 点
         let pad = 4.0 / self.scale.max(0.05);
 
         if pressed {
@@ -723,13 +679,11 @@ impl PdfApp {
         false
     }
 
-    /// 显示一条短暂的状态提示（底部浮出，约 1.8 秒后淡出）。
     pub(crate) fn toast(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_time = Some(std::time::Instant::now());
     }
 
-    /// 把当前文字选中复制到系统剪贴板，返回是否复制了内容。
     pub(crate) fn copy_text_selection(&mut self) -> bool {
         let page = self.textsel.page;
         let text = self
@@ -741,8 +695,7 @@ impl PdfApp {
             return false;
         }
         let n = text.chars().count();
-        // egui 的 copy_text 依赖 eframe 的 clipboard feature（会带入 Linux 依赖），
-        // 这里直接用 Win32 剪贴板
+        // 直接用 Win32 剪贴板：egui copy_text 需 clipboard feature，会带入 Linux 依赖。
         if clipboard::set_text(&text) {
             self.toast(format!("已复制 {n} 个字"));
             true
@@ -752,7 +705,6 @@ impl PdfApp {
         }
     }
 
-    /// 底部状态提示（复制成功等），约 1.8 秒后淡出。
     pub(crate) fn draw_toast(&self, painter: &egui::Painter, avail: egui::Rect, ctx: &egui::Context) {
         let Some(t0) = self.status_time else { return };
         let age = t0.elapsed().as_secs_f32();
@@ -799,7 +751,6 @@ impl PdfApp {
         painter.galley(rect.min + pad, galley, theme::error_text(dark));
     }
 
-    /// 画文字选中高亮。
     pub(crate) fn draw_text_selection(&self, painter: &egui::Painter, avail: egui::Rect) {
         if !self.textsel.is_active() {
             return;
@@ -822,7 +773,6 @@ impl PdfApp {
         if over_floating(&[self.props_rect, self.editor_rect, self.menu_rect], Some(pos)) {
             return;
         }
-        // 指针在拾色器/下拉弹层等上层 egui 区域上时，交给它们自己决定光标
         if ctx
             .layer_id_at(pos)
             .map(|l| l != egui::LayerId::background())
@@ -830,7 +780,6 @@ impl PdfApp {
         {
             return;
         }
-        // 手型：用内嵌位图（张开手掌 / 拖动时握拳）
         if self.annot.tool == Tool::Hand {
             let img = self
                 .cursors
@@ -839,7 +788,6 @@ impl PdfApp {
             ctx.set_cursor_icon(egui::CursorIcon::Default);
             return;
         }
-        // 其它模式：清掉自定义光标，回到系统光标
         ctx.set_cursor_image(None);
         ctx.set_cursor_icon(mode_cursor(self.annot.tool, self.pointer_down));
     }
@@ -853,7 +801,7 @@ impl PdfApp {
         else {
             return;
         };
-        // 图已经落盘：这一帧就退出（以前要再等 20 帧，白占着窗口）
+        // 图已落盘：本帧退出。
         if SNAP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
             eprintln!("SNAPSHOT: 完成，退出");
             std::process::exit(0);
@@ -910,7 +858,6 @@ impl PdfApp {
         }
     }
 
-    /// 运行时绑定 pdfium.dll（首次运行引导用）。
     pub(crate) fn try_bind_pdfium(&mut self, path: &std::path::Path) {
         match Pdfium::bind_to_library(path) {
             Ok(b) => {
@@ -925,7 +872,6 @@ impl PdfApp {
         }
     }
 
-    /// 找不到 pdfium.dll 时的引导窗。
     pub(crate) fn empty_state(
         &mut self,
         painter: &egui::Painter,
@@ -933,7 +879,6 @@ impl PdfApp {
         response: &egui::Response,
         ctx: &egui::Context,
     ) {
-        // 鼠标进来就变成"可点"的手型
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -950,7 +895,6 @@ impl PdfApp {
             egui::Color32::from_gray(120)
         };
 
-        // 应用图标（A 徽记）
         // 64 是预渲染档位里真正有的一张：按 1:1 画出来，不做任何缩放
         let badge = 64.0;
         let badge_rect = egui::Rect::from_center_size(
@@ -980,7 +924,6 @@ impl PdfApp {
             egui::FontId::proportional(13.0),
             dim,
         );
-        // 状态行（PDFium 没就绪时显示原因）
         if !self.status.starts_with("就绪") {
             painter.text(
                 egui::pos2(c.x, c.y + 58.0),
@@ -991,20 +934,14 @@ impl PdfApp {
             );
         }
 
-        // 整块画布都能点（用 allocate_rect 的那个 response，避免和画布抢事件）
         if empty_click_opens(self.doc.is_some(), response.clicked()) {
             self.open_requested = true;
-            // 空闲时不会自己重绘下一帧，这里必须主动叫一帧，
-            // 否则点了之后对话框要等到下一次鼠标移动才弹出来
+            // 空闲时不会自动重绘下一帧，必须主动 request_repaint，否则对话框要等鼠标移动才弹出。
             ctx.request_repaint();
         }
     }
 
-    /// 取一张够用的图标纹理（`px` 是逻辑尺寸，内部换算成屏幕像素）。
-    /// 每个尺寸都是单独超采样渲染的，所以 16px 也是清晰的。
-    ///
-    /// 挑「不小于需要的那一档」而不是「最接近的」：宁可把 64 缩到 56，
-    /// 也不要把 48 放大到 56 —— 放大一定糊，那正是空状态徽记看着粗糙的原因。
+    /// 取一张够用的图标纹理（px 逻辑尺寸→屏幕像素）；挑不小于需要的档位而非最接近，避免放大发糊。
     pub(crate) fn app_icon_tex(&mut self, ctx: &egui::Context, px: f32) -> Option<egui::TextureHandle> {
         let want = (px * ctx.pixels_per_point()).round().max(8.0) as u32;
         let bucket = APP_ICON_SIZES
@@ -1042,7 +979,6 @@ impl PdfApp {
             if let Some((page, rect)) = target {
                 self.page_index = page;
                 if self.continuous_mode {
-                    // 滚动到命中的位置
                     let tops = self.page_tops();
                     let page_top = tops.get(page).copied().unwrap_or(0.0);
                     let hit_y = (self.page_dims[page].1 - rect.max.y) * self.scale;

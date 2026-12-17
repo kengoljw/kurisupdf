@@ -1,8 +1,5 @@
 //! 图标：把 Tabler 的 SVG 路径描边成矢量网格，运行时按需着色绘制。
-//!
-//! 为什么不预先生成 PNG 图集：矢量描边能跟着界面缩放（80%–150%）和
-//! DPI 变化保持锐利，而且换主题时直接改顶点颜色，不用换纹理。
-//!
+//! 矢量描边比 PNG 图集更锐利（跟随界面缩放/DPI），换主题直接改顶点颜色。
 //! 依赖 `src/icons_data.rs`（由 `assets/gen_icons.py` 生成）。
 
 use eframe::egui;
@@ -16,13 +13,10 @@ use std::sync::OnceLock;
 
 use crate::icons_data::ICONS;
 
-/// 图标的 24×24 设计画布边长。
 const VIEW: f32 = 24.0;
 
-/// 描边宽度（设计画布内的单位，和 Tabler 原稿一致）。
 const STROKE: f32 = 2.0;
 
-/// 三角化后的图标几何（坐标在 0..24 的画布里）。
 struct Geom {
     pos: Vec<[f32; 2]>,
     idx: Vec<u32>,
@@ -41,13 +35,11 @@ fn cache() -> &'static HashMap<&'static str, Geom> {
     })
 }
 
-/// 该名字是否有对应图标（测试/诊断用）。
 #[allow(dead_code)]
 pub fn exists(name: &str) -> bool {
     cache().contains_key(name)
 }
 
-/// 全部可用图标名（图标总览窗口/测试用）。
 pub fn names() -> Vec<&'static str> {
     cache().keys().copied().collect()
 }
@@ -92,7 +84,6 @@ fn build(paths: &[&str]) -> Option<Geom> {
     })
 }
 
-// ===== 迷你 SVG 路径解析（只覆盖图标会用到的那部分，不追求完整） =====
 
 struct Lexer<'a> {
     b: &'a [u8],
@@ -121,7 +112,6 @@ impl<'a> Lexer<'a> {
         self.i >= self.b.len()
     }
 
-    /// 下一个字符若是命令字母就返回它（并前移）。
     fn cmd(&mut self) -> Option<u8> {
         self.skip_sep();
         let c = *self.b.get(self.i)?;
@@ -191,7 +181,6 @@ fn ensure_open(builder: &mut lyon_path::path::Builder, open: &mut bool, at: (f32
     }
 }
 
-/// 解析一段 `d`，把子路径加到 builder 里。返回是否产生了任何几何。
 fn parse_path(d: &str, builder: &mut lyon_path::path::Builder) -> bool {
     let mut lx = Lexer::new(d);
     let mut cur = (0.0f32, 0.0f32);
@@ -205,7 +194,7 @@ fn parse_path(d: &str, builder: &mut lyon_path::path::Builder) -> bool {
         let explicit = lx.cmd();
         let cmd = match explicit {
             Some(c) => c,
-            None => last_cmd, // 隐式重复上一个命令
+            None => last_cmd,
         };
         let rel = cmd.is_ascii_lowercase();
         let up = cmd.to_ascii_uppercase();
@@ -385,13 +374,11 @@ fn arc_to(
     let phi = x_rot_deg.to_radians();
     let (sin_p, cos_p) = phi.sin_cos();
 
-    // 1) 变换到单位圆坐标系
     let dx2 = (from.0 - to.0) * 0.5;
     let dy2 = (from.1 - to.1) * 0.5;
     let x1p = cos_p * dx2 + sin_p * dy2;
     let y1p = -sin_p * dx2 + cos_p * dy2;
 
-    // 半径过小则放大到刚好够
     let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
     if lambda > 1.0 {
         let s = lambda.sqrt();
@@ -411,7 +398,6 @@ fn arc_to(
     let cx = cos_p * cxp - sin_p * cyp + (from.0 + to.0) * 0.5;
     let cy = sin_p * cxp + cos_p * cyp + (from.1 + to.1) * 0.5;
 
-    // 2) 起止角
     let angle = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
         let dot = ux * vx + uy * vy;
         let len = ((ux * ux + uy * uy) * (vx * vx + vy * vy)).sqrt();
@@ -437,11 +423,9 @@ fn arc_to(
         dtheta += std::f32::consts::TAU;
     }
 
-    // 3) 分段转贝塞尔
     let segs = (dtheta.abs() / std::f32::consts::FRAC_PI_2).ceil().max(1.0) as usize;
     let step = dtheta / segs as f32;
     let k = (4.0 / 3.0) * (step * 0.25).tan();
-    // 单位圆上的点 → 屏幕坐标
     let map = |x: f32, y: f32| -> (f32, f32) {
         let xr = x * rx;
         let yr = y * ry;
@@ -467,9 +451,7 @@ fn arc_to(
     }
 }
 
-// ===== 绘制 =====
 
-/// 把图标画进 `rect`（等比缩放，居中）。
 pub fn paint(painter: &egui::Painter, rect: egui::Rect, name: &str, color: egui::Color32) -> bool {
     let Some(g) = cache().get(name) else {
         return false;
@@ -491,10 +473,7 @@ pub fn paint(painter: &egui::Painter, rect: egui::Rect, name: &str, color: egui:
     true
 }
 
-/// 统一风格的图标按钮。
-///
-/// - `active`：当前正在使用的工具/开关，用强调色描出底色
-/// - `enabled=false`：变暗且不响应点击
+/// 统一风格的图标按钮；active 用强调色底色，enabled=false 变暗且不响应点击。
 pub fn button(
     ui: &mut egui::Ui,
     name: &str,
@@ -506,7 +485,6 @@ pub fn button(
     button_selected(ui, name, tip, enabled, if active { Some(true) } else { None }, size)
 }
 
-/// 三种状态：普通 / 激活 / 关闭但可点（`Some(false)` 表示"可选开关的关闭态"）。
 pub fn button_selected(
     ui: &mut egui::Ui,
     name: &str,
@@ -558,7 +536,6 @@ pub fn button_selected(
     }
 }
 
-/// 菜单项：图标 + 文字 + 右侧勾选。统一右键菜单/弹出菜单的样子。
 pub fn menu_item(
     ui: &mut egui::Ui,
     icon: &str,
@@ -628,13 +605,11 @@ mod tests {
 
     #[test]
     fn every_icon_tessellates() {
-        // 45 个图标全部要能三角化出非空网格，否则界面上会出现"空白按钮"
         for name in names() {
             let g = cache().get(name).expect("已构建");
             assert!(g.pos.len() > 8, "{name} 顶点太少");
             assert!(!g.idx.is_empty(), "{name} 没有三角面");
             assert_eq!(g.idx.len() % 3, 0, "{name} 索引不是三角形数");
-            // 顶点必须落在 24×24 画布附近（含描边外扩）
             for [x, y] in &g.pos {
                 assert!(
                     *x > -3.0 && *x < 27.0 && *y > -3.0 && *y < 27.0,
@@ -647,11 +622,9 @@ mod tests {
 
     #[test]
     fn parser_handles_relative_and_arcs() {
-        // 相对命令 + 圆弧 + 闭合：解析后应该有几何
         let g = build(&["M3 19a2 2 0 1 0 4 0a2 2 0 0 0 -4 0z", "M12 5h6v6"]).unwrap();
         assert!(g.pos.len() > 30);
         assert!(!g.idx.is_empty());
-        // 圆的直径 4，圆心 (5,19)，顶点应该落在 x∈[3,7] 附近
         let near = g.pos.iter().any(|[x, _]| (*x - 3.0).abs() < 0.2);
         assert!(near, "圆弧没有落在预期位置");
     }

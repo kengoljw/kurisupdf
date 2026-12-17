@@ -1,35 +1,24 @@
-//! 区域图缓存：深度放大时来回平移，别每次都重新调 PDFium。
-//!
-//! 为什么要有：整页图有磁盘缓存（同页同宽秒开），但**区域图什么都不留**——
-//! 1200% 下平移出去再移回来，照样重新渲一遍（0.1~0.3 s，密集图纸更久）。
-//!
-//! 做法：把视口请求**对齐到固定网格**再渲，渲完按 `(页, 对齐后的区域)` 留在内存里；
-//! 下次视口落进同一片网格就直接用，完全不碰 PDFium。
-//!
-//! 网格的目的不是省内存，而是让"稍微挪一点"能命中：不对齐的话，
-//! 每一次平移都是一个新矩形，缓存永远不命中。
-//!
-//! 分辨率采用"够用即可"：缓存项记录的每点像素数 ≥ 当前需要的 97% 就算命中。
-//! 放大一档会换一把尺子（需要的像素更多），自然会重新渲——这正是我们想要的。
+//! 区域图内存缓存：视口请求对齐到固定网格后缓存，平移/重访时免重调 PDFium。
+//! 对齐让"稍微挪一点"能命中；分辨率需达当前需求的 97% 才算命中，放大自然重渲。
 
 use crate::pdfffi::Region;
 use eframe::egui;
 
-/// 网格边长（纹理像素）。512 是个折中：太小则请求次数多、太大则单块内存高。
+/// 网格边长（纹理像素）：太小请求多、太大单块内存高。
 pub const TILE_PX: f32 = 512.0;
 
 /// 一块缓存的区域图。
 pub struct Entry {
     pub page: usize,
-    /// 这块覆盖页面的哪一部分（点）
+    /// 覆盖页面的哪部分（点）
     pub region: Region,
     /// 每 PDF 点多少纹理像素
     pub px_per_pt: f32,
-    /// 渲染结果（去色等显示处理在**上传纹理时**做，这里存原图）
+    /// 原图（去色等显示处理在上传纹理时做）
     pub image: std::sync::Arc<egui::ColorImage>,
-    /// 已经上传过的纹理（第一次用到时才建）
+    /// 首次用到时才建的纹理
     pub tex: Option<egui::TextureHandle>,
-    /// LRU 用的时刻戳
+    /// LRU 时刻戳
     used: u64,
 }
 
@@ -73,10 +62,7 @@ impl RegionCache {
         }
     }
 
-    /// 找一块"盖住 `region` 而且分辨率够"的缓存。
-    ///
-    /// `need_px_per_pt` 是这一档缩放需要的清晰度；留 3% 余量，
-    /// 免得 1.0001 倍的微小差异把整块踢掉重渲。
+    /// 找一块盖住 `region` 且分辨率够的缓存（留 3% 余量，避开微小缩放差异）。
     pub fn find(
         &mut self,
         page: usize,
@@ -99,7 +85,6 @@ impl RegionCache {
     pub fn insert(&mut self, page: usize, region: Region, px_per_pt: f32, image: egui::ColorImage) {
         self.tick += 1;
         let pixels = image.pixels().len();
-        // 已经有一样的（同一把尺子、同一块区域）：换新图就行，别重复占内存
         if let Some(e) = self.entries.iter_mut().find(|e| {
             e.page == page
                 && (e.region.x - region.x).abs() < 0.5
@@ -145,10 +130,7 @@ impl RegionCache {
     }
 }
 
-/// 把要渲的区域对齐到网格：返回对齐后的区域和每边的块数。
-///
-/// 对齐是"往外扩"：只会渲得比需要的大一点点，绝不会露出一条没渲到的边。
-/// 结果会夹在页面范围内（页面外没有内容可渲）。
+/// 把要渲的区域往外对齐到网格，并夹在页面范围内；只会多渲不会少渲。
 pub fn snap_region(region: Region, px_per_pt: f32, page_w: f32, page_h: f32) -> Region {
     // 一块网格在 PDF 点里的边长：让它在屏幕上是 TILE_PX 像素
     let tile_pt = (TILE_PX / px_per_pt.max(0.01)).max(1.0);
@@ -178,7 +160,6 @@ mod tests {
 
     #[test]
     fn snapping_never_shrinks_the_request() {
-        // 每点 4 像素 → 一块网格 128 pt
         let vis = r(130.0, 260.0, 100.0, 50.0);
         let snapped = snap_region(vis, 4.0, 1000.0, 1000.0);
         assert!(snapped.x <= vis.x + 1e-3);
@@ -200,7 +181,7 @@ mod tests {
 
     #[test]
     fn nearby_viewports_hit_the_same_tile() {
-        // 对齐之后，"稍微挪一点"落到的还是同一块
+        // 对齐之后，稍微挪一点仍落到同一块
         let a = snap_region(r(130.0, 260.0, 100.0, 50.0), 4.0, 2000.0, 2000.0);
         let b = snap_region(r(150.0, 280.0, 100.0, 50.0), 4.0, 2000.0, 2000.0);
         assert_eq!((a.x, a.y, a.w, a.h), (b.x, b.y, b.w, b.h));
@@ -214,7 +195,7 @@ mod tests {
 
         // 盖住 + 分辨率够 → 命中
         assert!(c.find(0, r(10.0, 10.0, 100.0, 100.0), 4.0).is_some());
-        // 更高缩放档要更多像素 → 不命中（该重新渲了）
+        // 更高缩放档要更多像素 → 不命中
         assert!(c.find(0, r(10.0, 10.0, 100.0, 100.0), 8.0).is_none());
         // 超出覆盖范围 → 不命中
         assert!(c.find(0, r(200.0, 200.0, 200.0, 100.0), 4.0).is_none());
@@ -227,14 +208,11 @@ mod tests {
     #[test]
     fn budget_evicts_the_least_recently_used() {
         let mut c = RegionCache::new(4 * 512 * 512); // 只装得下 4 块
-        // 四块互不重叠（128 宽、间距 128），否则"命中哪一块"说不清
         for i in 0..4 {
             c.insert(0, r(i as f32 * 128.0, 0.0, 128.0, 128.0), 4.0, img(512, 512));
         }
         assert_eq!(c.len(), 4);
-        // 用一下第 0 块，让它变成"最近用过"
         assert!(c.find(0, r(1.0, 1.0, 10.0, 10.0), 4.0).is_some());
-        // 再塞一块 → 该淘汰的是第 1 块（最久没用），不是第 0 块
         c.insert(0, r(512.0, 0.0, 128.0, 128.0), 4.0, img(512, 512));
         assert!(
             c.find(0, r(1.0, 1.0, 10.0, 10.0), 4.0).is_some(),
@@ -253,7 +231,6 @@ mod tests {
         c.insert(0, region, 4.0, img(512, 512));
         c.insert(0, region, 4.0, img(512, 512));
         assert_eq!(c.len(), 1, "同一块只留一份");
-        // 换一把尺子（放大一档）就是另一块，两把都要留着
         c.insert(0, region, 8.0, img(1024, 1024));
         assert_eq!(c.len(), 2);
     }

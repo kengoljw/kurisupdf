@@ -1,14 +1,5 @@
 //! 演示图种子：README 里的标注示意图就是它铺出来的。
-//!
-//! 只在 `KURISU_DEMO=legend|plan|symbols` 时执行一次，正常运行时一行也不碰
-//! （`seed` 由 `main.rs` 里的一处 `if let Ok(which) = std::env::var("KURISU_DEMO")` 调用）。
-//!
-//! 为什么放在代码里而不是"手工点出来"：这些图要能随时重出。改了标注模型、
-//! 换了配色，跑一遍脚本就能看出示意图还对不对；手点的图过一阵就跟代码脱节了。
-//!
-//! - `legend`：在一张空白 A4 上把标注模块的每种形状摆一遍，旁边写上名字
-//! - `plan`：在一张平面图上做真实场景批注（云线、箭头、引线、测量、尺寸）
-//! - `symbols`：平面图上放下建筑图库里的门窗符号
+//! 只在 KURISU_DEMO=legend|plan|symbols 时执行一次；代码生成保证示意图可随模型/配色重出。
 
 use crate::{PdfApp, ANNOT_DEMO_SEEDED};
 use kurisupdf::annotations::{LineStyle, Pt, Shape, Style, TextMarkKind};
@@ -19,7 +10,6 @@ const MEASURE: [u8; 3] = [22, 122, 92];
 const FILL_WARM: [u8; 3] = [214, 132, 96];
 const HILITE: [u8; 3] = [255, 214, 82];
 
-/// 往当前页铺一批标注。`which` 见模块文档。
 pub(crate) fn seed(app: &mut PdfApp, which: &str) {
     if ANNOT_DEMO_SEEDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -43,7 +33,6 @@ pub(crate) fn seed(app: &mut PdfApp, which: &str) {
     }
 }
 
-// ------------------------------------------------------------------ 图例
 
 /// 两列排的图例：左边画形状，右边写名字。
 fn legend(app: &mut PdfApp, page: usize, pw: f32, ph: f32) {
@@ -59,7 +48,6 @@ fn legend(app: &mut PdfApp, page: usize, pw: f32, ph: f32) {
     let mut measure = ink.clone();
     measure.stroke = MEASURE;
 
-    // 标题
     let mut title = Style::default();
     title.font_size = 25.0;
     title.stroke = INK;
@@ -304,7 +292,6 @@ fn legend(app: &mut PdfApp, page: usize, pw: f32, ph: f32) {
                 )
             }
         };
-        // 右侧名字
         let mut label = Style::default();
         label.font_size = 12.5;
         label.stroke = [70, 78, 92];
@@ -319,9 +306,7 @@ fn legend(app: &mut PdfApp, page: usize, pw: f32, ph: f32) {
     }
 }
 
-// ------------------------------------------------------------------ 实景
 
-/// 平面图上的一次真实批注：审图意见 + 实测 + 尺寸。
 fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
     let _ = ph;
     let p = Pt::new;
@@ -330,7 +315,6 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
     review.stroke = REVIEW;
     review.width = 2.0;
 
-    // 云线：圈住楼梯间
     let mut cloud = review.clone();
     cloud.line_style = LineStyle::Cloud;
     cloud.width = 1.8;
@@ -343,7 +327,6 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
         cloud,
     );
 
-    // 引线标签：入口无障碍坡道
     let mut label = Style::default();
     label.stroke = REVIEW;
     label.font_size = 15.0;
@@ -357,7 +340,6 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
         label,
     );
 
-    // 箭头指向柱位
     let mut arrow = review.clone();
     arrow.width = 1.8;
     app.annot.add(
@@ -370,7 +352,6 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
         arrow,
     );
 
-    // 文字批注
     let mut note = Style::default();
     note.stroke = [60, 68, 82];
     note.font_size = 17.0;
@@ -383,7 +364,6 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
         note,
     );
 
-    // 删除线：面积那一行写错了
     let mut strike = Style::default();
     strike.stroke = REVIEW;
     strike.width = 1.6;
@@ -396,7 +376,6 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
         strike,
     );
 
-    // 实测：沿外墙量一段
     let mut m = Style::default();
     m.stroke = MEASURE;
     m.width = 1.8;
@@ -409,7 +388,6 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
         m.clone(),
     );
 
-    // 实测面积：OFFICE A
     let mut area = m.clone();
     area.fill = Some(MEASURE);
     area.fill_alpha = 32;
@@ -427,21 +405,17 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
         area,
     );
 
-    // 全部不选中：图上只有批注本身
     app.annot.selected = None;
     app.annot.sub = kurisupdf::annotations::SubSel::None;
 }
 
-// ------------------------------------------------------------------ 图库
 
-/// 门窗符号摆在图上，配合图库面板一起截图。
 fn symbols(app: &mut PdfApp, page: usize, _pw: f32, _ph: f32) {
     let p = Pt::new;
     let mut st = Style::default();
     st.stroke = [40, 48, 60];
     st.width = 1.6;
 
-    // 放在没有既开门窗的墙段上，一眼能看出"这两个是刚放上去的"
     for (id, x, y, w, h) in [
         ("door-single", 560.0, 382.0, 84.0, 86.0),
         ("door-single", 740.0, 382.0, 84.0, 86.0),

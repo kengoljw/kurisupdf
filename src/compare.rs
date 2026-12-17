@@ -1,7 +1,5 @@
-//! 12.1 两版图纸对比：A/B 两份 PDF 同一页在独立窗口里对比。
-//!
-//! 对比渲染全部在后台线程里做（加载/渲染各自持 `pdfguard` 锁，逐页释放），
-//! 主线程只负责显示已有纹理和拖分割线；慢机（T450）上翻页/切文件也不会卡 UI。
+//! 两版图纸对比：A/B 两份 PDF 同页在独立窗口对比。
+//! 渲染在后台线程（各自持 `pdfguard` 锁，逐页释放），主线程只显示纹理和拖分割线。
 
 use crate::PdfApp;
 use eframe::egui;
@@ -10,19 +8,19 @@ use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-/// 对比渲染的目标宽度（同一宽度下 A/B 才能逐像素对齐；太高慢机上太慢）。
+/// 对比渲染目标宽度（同宽才能逐像素对齐）。
 const TARGET_W: i32 = 1200;
 
-/// 判定"像素有变化"的通道差阈值（0..255）。太低会把抗锯齿抖动全标红。
+/// 判定像素有变化的通道差阈值（太低会把抗锯齿抖动标红）。
 const DIFF_THRESHOLD: i32 = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompareMode {
-    /// 左右分屏：左边 A（旧版），右边 B（新版），中间可拖分割线
+    /// 左右分屏：左 A（旧版）、右 B（新版）
     Split,
-    /// 同一位置 A 半透明叠在 B 上
+    /// A 半透明叠在 B 上
     Overlay,
-    /// 只看差异：变化的像素标红，其余淡化
+    /// 只看差异：变化像素标红，其余淡化
     Diff,
 }
 
@@ -42,9 +40,9 @@ pub(crate) struct CompareState {
     page: usize,
     page_count: usize,
     mode: CompareMode,
-    /// 分屏线位置（0..1，占显示区宽度比例）
+    /// 分屏线位置（0..1）。
     split: f32,
-    /// 叠加时 A 的不透明度 0..255
+    /// 叠加时 A 的不透明度（0..255）。
     overlay_alpha: u8,
     tex_a: Option<egui::TextureHandle>,
     tex_b: Option<egui::TextureHandle>,
@@ -238,14 +236,14 @@ fn render_page(
     path: &Path,
     page: usize,
 ) -> Result<(egui::ColorImage, usize), String> {
-    // 后台对比让路：用户正在翻页/区域渲染就让一让（最多等几秒，别永远卡住）
+    // 后台对比让路：用户翻页/区域渲染时最多等几秒，避免永久卡住
     for _ in 0..200 {
         if pdfguard::background_allowed(400) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
-    // 打开文档持锁一次；渲染这一页再持锁一次，渲完立刻放锁
+    // 打开文档持锁一次；渲染本页再持锁一次，渲完立即放锁
     let doc = {
         let _guard = pdfguard::lock();
         pdfium
@@ -286,9 +284,8 @@ fn render_page(
     Ok((egui::ColorImage::new([w, h], pixels), n))
 }
 
-/// 逐像素比较（按左上角对齐，取两张图的重叠范围）。返回（差异图，变化像素数）。
-///
-/// 差异图：明显不同的像素标红，其余按 B 的灰度淡化显示，方便一眼找出改动位置。
+/// 逐像素比较（左上对齐，取重叠范围）；返回 (差异图, 变化像素数)。
+/// 明显不同的像素标红，其余按 B 灰度淡化。
 pub(crate) fn diff_images(
     a: &egui::ColorImage,
     b: &egui::ColorImage,
@@ -313,7 +310,6 @@ pub(crate) fn diff_images(
                 out.push(egui::Color32::from_rgb(230, 40, 40));
             } else {
                 let l = ((pb.r() as u32 * 3 + pb.g() as u32 * 6 + pb.b() as u32) / 10) as u8;
-                // 未变化的压到很淡的灰：改动的红块就跳出来了
                 let g = 225u8.saturating_add(l / 8).min(255);
                 out.push(egui::Color32::from_rgb(g, g, g));
             }
@@ -323,7 +319,6 @@ pub(crate) fn diff_images(
 }
 
 impl PdfApp {
-    /// 「两版图纸对比」窗口。
     pub(crate) fn compare_window(&mut self, ctx: &egui::Context) {
         let Some(mut st) = self.compare.take() else {
             return;
@@ -428,7 +423,6 @@ impl PdfApp {
                     ui.allocate_painter(egui::vec2(avail.width().max(200.0), avail.height().max(200.0)), egui::Sense::click_and_drag());
                 let canvas = resp.rect;
                 painter.rect_filled(canvas, 0.0, egui::Color32::from_gray(46));
-                // 以 B（或 A）的纹理尺寸为基准等比放进窗口
                 let base_res = st
                     .tex_b
                     .as_ref()
@@ -453,7 +447,6 @@ impl PdfApp {
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                 match st.mode {
                     CompareMode::Split => {
-                        // 拖分割线：按住左右拖，或者直接点在画面里换位置
                         if (resp.dragged() || resp.clicked())
                             && !changed
                             && st.tex_a.is_some()
@@ -538,7 +531,6 @@ mod tests {
         assert_eq!(changed, 1, "只有一个像素变了");
         assert!(img.pixels()[5].r() > 200 && img.pixels()[5].g() < 80, "变化的像素要标红");
         assert!(img.pixels()[0].r() > 200 && img.pixels()[0].g() > 200, "没变的保持淡灰");
-        // 完全相同：0 处变化
         let (_, same) = diff_images(&a, &a, DIFF_THRESHOLD);
         assert_eq!(same, 0);
     }

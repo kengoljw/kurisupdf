@@ -1,4 +1,4 @@
-//! 会话恢复、图库落位/取符号、后台搜索、按参考点缩放（11.7 第六批搬出）。
+//! 会话恢复、图库落位/取符号、后台搜索、按参考点缩放。
 
 use crate::{new_symbol_slug, session, CaptureSymbolDialog, PdfApp, ScaleRefPick};
 use eframe::egui;
@@ -43,7 +43,6 @@ impl PdfApp {
                 rotation: rotation as i16,
             });
         }
-        // 活动标签在收窄之后的位置
         let active = self
             .tabs
             .iter()
@@ -58,7 +57,7 @@ impl PdfApp {
         }
     }
 
-    /// 每帧调用：状态变了才写盘，且最多 2 秒写一次（写盘是 IO，不能每帧做）。
+    /// 每帧调用：状态变了才写盘，且最多 2 秒写一次（写盘是 IO）。
     pub(crate) fn save_session_throttled(&mut self, force: bool) {
         let due = self
             .session_at
@@ -132,7 +131,6 @@ impl PdfApp {
 
     /// 在 `pt` 处落一个图库符号（默认放置框 48pt 见方）。
     pub(crate) fn place_symbol(&mut self, id: &str, page: usize, pt: Pt) {
-        // 默认放置框：48pt 见方，跟着吸附走
         let size = 48.0f32;
         self.begin_edit();
         let shape = Shape::Symbol {
@@ -154,7 +152,6 @@ impl PdfApp {
             self.toast("先选中要存成符号的图形（可多选）");
             return;
         }
-        // 默认值：用第一段文字当名字，没有就叫「符号 N」
         let n = self.symbols.len() + 1;
         let name = ids
             .iter()
@@ -344,7 +341,6 @@ impl PdfApp {
             return;
         }
         let s = (target / w).clamp(0.01, 100.0);
-        // 绕基点缩放：基点不动，其余点按比例外扩/内收
         let scaled = |p: &Pt| Pt::new(base.x + (p.x - base.x) * s, base.y + (p.y - base.y) * s);
         self.annot.push_undo();
         let Some(item) = self.annot.get_mut(id) else { return };

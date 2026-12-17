@@ -1,18 +1,11 @@
-//! 上次会话：崩了/被强杀之后，把标签页、页码、缩放带回来。
-//!
-//! 放在 `%TEMP%` 而不是程序目录：这是**一次性的恢复信息**，不是用户数据。
-//! 程序目录可能只读（装在 Program Files 里），而绿色软件也不该往旁边堆状态文件。
-//!
-//! 判断"上次没正常退出"只靠一个 `clean` 标志：启动时先写 `clean=false`，
-//! 正常关窗时改写成 `clean=true`。进程被强杀、断电、pdfium 带着进程一起崩，
-//! 都会停在 `false` —— 正是我们想恢复的那种情况。
+//! 上次会话：崩溃/强杀后恢复标签页、页码、缩放。
+//! 存 `%TEMP%`（一次性恢复信息，程序目录可能只读）；靠 `clean` 标志判断是否正常退出。
 
 use serde::{Deserialize, Serialize};
 
-/// 整个会话快照。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Session {
-    /// 上次是不是正常关窗退出
+    /// 上次是否正常关窗退出
     #[serde(default)]
     pub clean: bool,
     #[serde(default)]
@@ -21,7 +14,7 @@ pub struct Session {
     pub active: usize,
 }
 
-/// 一个标签页的"回来时应该长什么样"。
+/// 单个标签页的恢复状态。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionTab {
     pub path: String,
@@ -34,29 +27,26 @@ pub struct SessionTab {
     pub scroll_y: f32,
     #[serde(default)]
     pub offset: (f32, f32),
-    /// 视图旋转（0/90/180/270）
     #[serde(default)]
     pub rotation: i16,
 }
 
-/// 会话文件路径。
 pub fn path() -> std::path::PathBuf {
     std::env::temp_dir().join("kurisupdf-session.json")
 }
 
-/// 读上次会话；文件不在/坏了都当"没有"，绝不因此拦着程序启动。
+/// 读上次会话；缺失或损坏都当没有，不阻止启动。
 #[allow(dead_code)]
 pub fn load() -> Option<Session> {
     load_from(&path())
 }
 
-/// 读指定路径的会话（测试用，避免踩真实会话文件）。
 fn load_from(p: &std::path::Path) -> Option<Session> {
     let text = std::fs::read_to_string(p).ok()?;
     serde_json::from_str::<Session>(&text).ok()
 }
 
-/// 写会话（先写临时文件再换名，避免崩在写一半时留下半截 JSON）。
+/// 写会话：先写临时文件再重命名，避免半截 JSON。
 pub fn save(session: &Session) -> std::io::Result<()> {
     save_to(&path(), session)
 }
@@ -66,14 +56,12 @@ fn save_to(final_path: &std::path::Path, session: &Session) -> std::io::Result<(
     let text = serde_json::to_string(session)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(&tmp, text)?;
-    // Windows 上 rename 到已存在的目标会失败，先删掉旧的
+    // Windows rename 不能覆盖已存在目标，先删旧文件
     let _ = std::fs::remove_file(&final_path);
     std::fs::rename(&tmp, &final_path)
 }
 
-/// 上次没正常退出、而且那些文件还在——返回可恢复的标签。
-///
-/// 文件被删/被挪走的不算：恢复一个空标签页比不恢复更让人困惑。
+/// 未正常退出且文件仍在时返回可恢复标签；已删/移走的文件跳过。
 pub fn recoverable() -> Option<Session> {
     recoverable_from(&path())
 }
@@ -125,7 +113,7 @@ mod tests {
         };
         let back = roundtrip(&s);
         assert_eq!(back, s);
-        // 缩放到 2.5 这种非整数也要原样回来
+        // 非整数缩放也要原样恢复
         assert!((back.tabs[0].zoom - 2.5).abs() < 1e-6);
     }
 
@@ -201,7 +189,7 @@ mod tests {
 
     #[test]
     fn unknown_fields_and_missing_ones_do_not_break_loading() {
-        // 老版本写的会话（缺字段）要能读出来，不能因此拦着启动
+        // 兼容缺字段的旧会话，不能阻止启动
         let text = r#"{"clean":false,"tabs":[{"path":"a.pdf"}]}"#;
         let s: Session = serde_json::from_str(text).unwrap();
         assert_eq!(s.tabs.len(), 1);

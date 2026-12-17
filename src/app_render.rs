@@ -1,7 +1,4 @@
-//! 渲染请求与结果收集（从 `main.rs` 搬出的 11.7 批次）：
-//! 单页/连续请求、区域图/放大镜缓存、整页流式横条收集、纹理淘汰。
-//!
-//! 这些方法只操作 `PdfApp` 的渲染相关字段；行为与搬出前一致（有既有测试兜底）。
+//! 渲染请求与结果收集：单页/连续请求、区域图/放大镜缓存、流式横条收集、纹理淘汰。
 
 use crate::{
     cache_pixel_budget, gray_in_place, layout, locate_pdfium, max_render_pixels,
@@ -18,18 +15,14 @@ impl PdfApp {
     /// 用户点了"这一页渲不出来"那块提示：清掉退避和失败标记，让下一帧重新请求。
     pub(crate) fn retry_page_render(&mut self, page: usize) {
         self.render_failed.remove(&page);
-        // 退避是按 (页, 宽度) 记的；这一页所有宽度一起清，
-        // 不然缩放一档又会撞上别的退避键，看着像"点了没反应"。
+        // 退避按 (页, 宽度) 记；点重试时清掉这一页所有宽度的退避与失败标记，否则缩放一档又撞上。
         self.render_retry_at.retain(|(p, _), _| *p != page);
         self.requested.remove(&page);
         self.region_requested.remove(&page);
         self.toast("重试渲染这一页…");
     }
 
-    /// 这一页这个宽度的整页渲染，刚才失败过还在退避期内吗？
-    ///
-    /// 没有退避时，一次"被顶掉"就会变成每帧重发一次请求 → 又顶掉 → 永远渲不完
-    /// （这份 A2 图纸就是卡在这上面，只看到「渲染中…」）。
+    /// 这一页这个宽度是否在退避期内；没有退避会被顶掉→每帧重发→永远渲不完。
     pub(crate) fn render_backoff_active(&self, page: usize, width: i32) -> bool {
         self.render_retry_at
             .get(&(page, width))
@@ -42,8 +35,7 @@ impl PdfApp {
         self.ensure_page_dims(page);
         let mut reqs: Vec<render::RenderReq> = Vec::new();
 
-        // 深度放大：整页渲染会被像素上限压糊，改用"只渲视口那一块"
-        // （走独立线程，这里只是发请求）
+        // 深度放大：整页渲染会被像素上限压糊，改用独立线程只渲视口一块。
         self.region_request_if_needed(page, self.last_viewport);
 
         // 吸附/吸管发现当前页没有 CPU 像素：按已有宽度补渲一张（纹理不换）
@@ -65,22 +57,16 @@ impl PdfApp {
 
         let need = self.page_width_px(page);
         let have = self.page_textures.get(&page).map(|t| t.width_px).unwrap_or(0);
-        // 深度放大：整页图只当"占位底图"（分辨率按窗口来就够了，清晰由区域图负责），
-        // 否则会为了 1200% 去整页渲 4000+ 像素，一看图就卡两秒。
+        // 深度放大时整页图只当占位底图（清晰度交给区域图）；正在缩放（250ms 内）不重渲整页，旧纹理先拉伸顶着，停下再补。
         let deep = self.deep_zoom(page);
-        // 已经够清楚就不重画（轻微缩放不再触发整页重渲染）
         let satisfied = have > 0
             && (have as f32) >= need as f32 * REUSE_RATIO
             || (deep && have > 0);
-        // 正在缩放（250ms 内有缩放动作）就别重渲整页了：滚一格渲一次整页，
-        // 每一步都要等一两秒——这就是"首次放大明显慢"的观感来源。
-        // 旧纹理先拉伸顶着，清晰度交给区域图；停下来之后再补一张整页。
         let zooming = self
             .zoom_at
             .map(|t| t.elapsed().as_millis() < 250)
             .unwrap_or(false);
         if !satisfied && !(zooming && have > 0) {
-            // 第一次出现：宽度按窗口来（见 first_render_width），别给一张糊的
             let target = if have == 0 {
                 self.first_render_width(need)
             } else {
@@ -124,7 +110,6 @@ impl PdfApp {
             return;
         }
 
-        // 上下各预加载半屏，滚动时更顺滑
         let preload = avail.height() * 0.5;
         let start = (self.scroll_y - preload).max(0.0);
         let span = avail.height() + preload * 2.0;
@@ -139,12 +124,10 @@ impl PdfApp {
         let mut reqs = Vec::new();
         for page in visible {
             self.ensure_page_dims(page);
-            // 区域图走独立线程（不排在整页渲染后面）
             self.region_request_if_needed(page, avail);
             let need = self.page_width_px(page);
             let have = self.page_textures.get(&page).map(|t| t.width_px).unwrap_or(0);
-            // 深度放大：整页图只当占位底图，别为了 900% 去整页渲十几 MP（那会把
-            // 渲染线程长期占住，其它页的缩放/翻页全排在它后面）
+            // 深度放大时整页图只当占位底图，避免为 900% 整页渲十几 MP 占住渲染线程、拖慢其它页。
             if self.deep_zoom(page) && have > 0 {
                 continue;
             }
@@ -173,16 +156,14 @@ impl PdfApp {
         }
     }
 
-    /// 收区域图的结果（区域渲染在独立线程）。
-    /// 收区域图的结果（区域渲染跑在独立线程，不排在整页渲染后面）。
+    /// 收区域图结果（区域渲染在独立线程，不排在整页渲染后面）。
     pub(crate) fn poll_region_results(&mut self, ctx: &egui::Context) {
         while let Some(result) = self.region_renderer.poll() {
             if result.gen != self.doc_gen {
                 continue;
             }
             let Some(region) = result.region else { continue };
-            // 只有"正是当前等的那一块"才算到货：缩放时前一块的迟到结果不能把
-            // 新请求的挂起标记清掉（否则会重复请求同一个区域）
+            // 只有「正是当前等的那一块」才算到货：迟到结果不能清新请求的未完成标记。
             let current = self.region_requested.get(&result.page).copied();
             let is_current = current == Some((region, result.width_px));
             let round_trip = self
@@ -195,8 +176,7 @@ impl PdfApp {
             self.region_result_arrived(is_current, result.image.is_some(), round_trip);
 
             match result.image {
-                // 区域渲染失败（打不开第二份文档、带 /Rotate 的页面等）：退回整页。
-                // 但"被顶掉"（cancelled）不是失败，不能因此关掉区域渲染。
+                // 区域渲染硬失败（打不开第二份文档、/Rotate 页面等）才退回整页；被顶掉 cancelled 不算失败。
                 None => {
                     if !result.cancelled {
                         self.region_unavailable = true;
@@ -236,8 +216,7 @@ impl PdfApp {
                         );
                         eprintln!("REGION_DUMP {}", out.display());
                     }
-                    // 缓存存**原图**：底图灰显只是显示开关，不该污染缓存
-                    // （否则关掉灰显之后，这块区域还是灰的）
+                    // 缓存存原图：底图灰显只是显示开关，不该污染缓存。
                     let raw = image.clone();
                     let keep_color = result.page == self.page_index;
                     let color = keep_color.then(|| std::sync::Arc::new(image.clone()));
@@ -266,7 +245,6 @@ impl PdfApp {
                             color,
                         },
                     );
-                    // 进缓存：下次平移回同一片网格直接贴，不用再调 PDFium
                     if region_cache_enabled() {
                     self.region_cache.insert(
                         result.page,
@@ -275,7 +253,6 @@ impl PdfApp {
                         raw,
                     );
                     }
-                    // 顺手把刚上传的纹理记到缓存项上，免得下次还要再传一遍
                     if let Some(e) = self.region_cache.find(
                         result.page,
                         region,
@@ -293,7 +270,6 @@ impl PdfApp {
         let Some((page, region)) = self.region_cache_hit.take() else {
             return;
         };
-        // 需要的清晰度：和请求时同一把尺子（视口没变，算出来的就是同一个数）
         let need = self
             .visible_page_region(page, self.last_viewport)
             .map(|(r, w)| w as f32 / r.w.max(1e-6))
@@ -303,7 +279,6 @@ impl PdfApp {
         };
         let width_px = (hit.region.w * hit.px_per_pt).round() as i32;
         let color = (page == self.page_index).then(|| hit.image.clone());
-        // 纹理已经传过：直接换过去（TextureHandle 的克隆是引用计数，很便宜）
         if let Some(tex) = hit.tex.clone() {
             self.region_tex.insert(
                 page,
@@ -355,10 +330,7 @@ impl PdfApp {
         }
     }
 
-    /// 放大镜要的那一小块高清图：指针挪到新地方就补渲一块。
-    ///
-    /// 单独一条线程 + 单独的文档句柄：放大镜随时会跟着指针动，如果和视口区域图
-    /// 共用一条线程，两边会不停互相顶掉（渲染线程只保留最新一批）。
+    /// 放大镜要的小块高清图：独立线程+独立文档句柄，避免与视口区域图互相顶掉。
     pub(crate) fn request_loupe(&mut self) {
         let Some((page, want, need_px)) = self.loupe_want.take() else {
             // 这一帧没要：连续 2 秒都不要，就把线程里的文档句柄放掉（省一份文件缓存）
@@ -370,7 +342,6 @@ impl PdfApp {
             let idle = self.loupe_idle_since.get_or_insert(now);
             if now.duration_since(*idle).as_secs_f32() > 2.0 {
                 if self.loupe_tex.is_some() || self.loupe_requested.is_some() {
-                    // 手里有东西才值得发一条命令（不然每 2 秒白发一次）
                     self.loupe_renderer.release_source();
                     self.loupe_requested = None;
                     self.loupe_tex = None;
@@ -427,7 +398,6 @@ impl PdfApp {
             if self.loupe_requested == Some((result.page, region, result.width_px)) {
                 self.loupe_requested = None;
             }
-            // 被顶掉/失败：旧图继续顶着，下一次 paint 再要
             let Some(image) = result.image else { continue };
             if std::env::var("KURISU_LOUPE_DUMP").is_ok() {
                 let [dw, dh] = image.resolution();
@@ -445,7 +415,6 @@ impl PdfApp {
                 );
                 eprintln!("LOUPE_DUMP {} {}x{}", out.display(), dw, dh);
             }
-            // 带上 mipmap：用旧块顶着（uv 夹取 + 缩放）时也不会闪
             let tex = ctx.load_texture(
                 "loupe",
                 image,
@@ -464,8 +433,7 @@ impl PdfApp {
 
     pub(crate) fn collect_render(&mut self, ctx: &egui::Context) {
         self.apply_region_cache_hit(ctx);
-        // 兜底：深度放大、又想用区域图、还曾经因为"慢"放弃过 —— 每 2 秒再试一次。
-        // 有这条兜底，"放大到某一档以后一直是糊的"就不可能变成永久状态。
+        // 兜底：深度放大且曾因慢放弃区域图时每 2 秒重试，避免永久糊。
         if self.region_unavailable && !self.region_hard_fail && self.doc_path.is_some() {
             let due = self
                 .region_retry_at
@@ -477,18 +445,13 @@ impl PdfApp {
                 self.request_render();
             }
         }
-        // 区域图等了太久还没来（渲染线程卡住 / 请求被顶掉以后没补上）。
-        //
-        // 注意这里**不能一超时就永久关掉区域渲染**：连续缩放、平移时每一帧的请求都会
-        // 被下一帧顶掉，三秒内可能一条"当前"结果都没回来——旧代码就是这样把整份文档
-        // 的区域渲染一票否决的，于是"放大到某一档之后再怎么放大都不重绘"。
+        // 区域图超时未到：重新发请求；不能一超时就永久关掉区域渲染（连续缩放时请求常被顶掉，曾因此永久不重绘）。
         if let Some(t) = self.region_sent_at {
             if t.elapsed().as_secs_f32() > self.region_wait_s && !self.region_requested.is_empty() {
                 self.region_wait_timeout();
             }
         }
-        // 还有活在渲染（任一渲染线程）：保持刷新，转圈/「清晰化中」才会动，
-        // 也避免"看起来卡住"（之前偶发：等结果时没有重绘请求，界面就停住了）
+        // 还有渲染线程在跑时保持重绘刷新（转圈/清晰化提示才会动）。
         let rendering = self.renderer.is_busy()
             || self.region_renderer.is_busy()
             || self.loupe_renderer.is_busy();
@@ -504,11 +467,9 @@ impl PdfApp {
         self.request_loupe();
         self.poll_region_results(ctx);
         while let Some(result) = self.renderer.poll() {
-            // 换了文档/标签：旧代次的结果直接丢
             if result.gen != self.doc_gen {
                 continue;
             }
-            // 流式分条渲染的中间结果：一条横条，上传到暂存区
             if let Some(prog) = result.progress {
                 if let Some(strip) = result.image {
                     self.apply_page_strip(
@@ -522,19 +483,15 @@ impl PdfApp {
                 }
                 continue;
             }
-            // 被顶掉的结果**不要**动在途标记：标记属于"后发的那一批"，
-            // 清掉它主线程就会以为没人要了，于是每帧重发一次 → 又顶掉 → 永远渲不完。
-            // （这就是"这份图纸一直转圈、只有『渲染中…』"的死循环）
+            // 被顶掉的结果不要动在途标记：清掉会导致每帧重发→又被顶掉→永远渲不完。
             if result.cancelled {
-                // 这一页流式渲染到一半被顶掉了：丢掉暂存的横条纹理，不留半页
                 self.streaming_page.remove(&result.page);
                 if region_log() {
                     eprintln!("RES 页{} 宽{} 被顶掉（不动在途标记）", result.page + 1, result.width_px);
                 }
                 continue;
             }
-            // 校验宽度：等于当前需要的宽度 → 采用；小于 → 当预览图采用（随后补全清）；
-            // 大于 → 过期（缩放变小了），丢弃
+            // 宽度校验：等于当前需要→采用；小于→作预览图并随后补全；大于→过期丢弃。
             let expected = self.page_width_px(result.page);
             let is_preview = result.width_px < expected;
             if result.width_px > expected {
@@ -542,7 +499,6 @@ impl PdfApp {
                 self.streaming_page.remove(&result.page);
                 continue;
             }
-            // 只补 CPU 像素（吸附/吸管），纹理不动
             if self.color_refill == Some(result.page) {
                 self.color_refill = None;
                 self.requested.remove(&result.page);
@@ -573,18 +529,15 @@ impl PdfApp {
                 }
             }
             let had = self.page_textures.get(&result.page).map(|t| t.width_px).unwrap_or(0);
-            // 已有的比这次结果还清，就别用低清覆盖
             if had > result.width_px {
                 self.requested.remove(&result.page);
                 continue;
             }
 
-            // 真失败（不是被顶掉）才清在途标记，并记下时间做退避：
-            // 不限制的话，一次渲不完就会每帧重发一次，把整页渲染永远顶掉。
+            // 真失败才清在途标记并记退避时间，否则会每帧重发把整页渲染永远顶掉。
             if result.image.is_none() && !result.streamed {
                 self.streaming_page.remove(&result.page);
-                // 界面上要看得见：光清在途标记再重试，用户只看到一块空白，
-                // 会以为程序卡住了（T450 那次崩溃就有一半时间落在这种"什么都没说"里）
+                // 失败要在界面上看得见，否则只清标记重试时用户看到一片空白。
                 self.render_failed.insert(result.page);
                 self.render_retry_at
                     .insert((result.page, result.width_px), std::time::Instant::now());
@@ -599,13 +552,11 @@ impl PdfApp {
             self.requested.remove(&result.page);
 
             if result.streamed {
-                // 流式整页收齐：把暂存的横条纹理挪成正式页面纹理
                 let done = self.streaming_page.remove(&result.page);
                 let ready = done.and_then(|mut st| {
                     if st.width_px != result.width_px || !strips_cover(&st.strips, st.height_px) {
                         return None;
                     }
-                    // CPU 像素只留给当前页；不是当前页或没收全就丢掉
                     if result.page != self.page_index {
                         st.color = None;
                     } else if let Some(c) = &st.color {
@@ -637,12 +588,9 @@ impl PdfApp {
                         .insert((result.page, result.width_px), std::time::Instant::now());
                 }
             } else if let Some(image) = result.image {
-                // 成功了：把"这一页渲不出来"的标记撤掉
                 self.render_failed.remove(&result.page);
-                // 这一页已经有整页图了：侧栏缩略图直接缩它，别再排一次 PDFium 渲染
-                // （密集图纸一页 3~4 秒，重复渲一次就是翻页慢一倍）
+                // 已有整页图：侧栏缩略图直接缩它，避免重复 PDFium 渲染拖慢翻页。
                 self.sidebar.provide_thumb(ctx, result.page, &image);
-                // CPU 拷贝只给当前页（吸附/吸管用），其余页只留纹理
                 let color = (result.page == self.page_index).then(|| std::sync::Arc::new(image.clone()));
                 let mut tex_img = image;
                 if self.gray_base {
@@ -670,7 +618,7 @@ impl PdfApp {
         }
     }
 
-    /// 收到一条流式横条：上传成独立纹理，放进暂存区；当前页顺手攒一份 CPU 像素。
+    /// 收到一条流式横条：上传成独立纹理，放进暂存区；当前页同时保留一份 CPU 像素。
     pub(crate) fn apply_page_strip(
         &mut self,
         ctx: &egui::Context,
@@ -687,13 +635,11 @@ impl PdfApp {
         if img.resolution()[0] != width_px as usize || y + h > total_h {
             return;
         }
-        // 宽度不是现在要的（缩放/翻页已经过了）：丢掉这条
         let wanted = self.requested.get(&page).copied() == Some(width_px)
             || self.page_textures.get(&page).map(|t| t.width_px) == Some(width_px);
         if !wanted {
             return;
         }
-        // 暂存区尺寸变了说明是新的一轮：清掉旧条目从头攒
         let stale = self
             .streaming_page
             .get(&page)
@@ -702,7 +648,6 @@ impl PdfApp {
         if stale {
             self.streaming_page.remove(&page);
         }
-        // 当前页：先把这条原图拷进整页 CPU 像素（吸附/吸管用）
         let need_color = page == self.page_index;
         let entry = self.streaming_page.entry(page).or_insert_with(|| PageTex {
             width_px,
@@ -740,7 +685,6 @@ impl PdfApp {
             img,
             egui::TextureOptions::LINEAR,
         );
-        // 同一 y 重复到达（重试）：替换掉旧的
         entry.strips.retain(|s| s.y != y);
         entry.strips.push(crate::doc_state::StripTex { tex, y, h });
         entry.strips.sort_by_key(|s| s.y);
@@ -756,10 +700,8 @@ impl PdfApp {
         expected: i32,
     ) {
         if page == self.page_index {
-            // 整页图落下来了，CPU 像素也跟着有了
             self.color_refill = None;
-            // 预加载下一页：用户看完这页多半会往下翻。提前渲好之后翻过去就是
-            // 现成的（密集图纸一页要 5 秒，不预加载就得当场等）。
+            // 预加载下一页：看完这页多半往下翻，避免当场等一页渲染。
             let next = page + 1;
             if next < self.page_count
                 && !self.page_textures.contains_key(&next)
@@ -778,7 +720,6 @@ impl PdfApp {
         self.evict_page_textures();
         // 这一页真的画出来了：补读它的 PDF 自带标注（懒加载）
         self.scan_pdf_annots(page);
-        // 首页出来了，再让侧边栏开始画缩略图（当前页/下一页直接从整页图缩）
         let mut pending: Vec<usize> = self.requested.keys().copied().collect();
         pending.push(self.page_index);
         if self.page_index + 1 < self.page_count {
@@ -794,7 +735,6 @@ impl PdfApp {
                 if is_preview { "预览" } else { "全清" }
             );
         }
-        // 预览图先顶上，然后立刻补全清
         if is_preview
             && !self.deep_zoom(page)
             && (width_px as f32) < expected as f32 * REUSE_RATIO
@@ -820,7 +760,6 @@ impl PdfApp {
         if total <= budget {
             return;
         }
-        // 屏幕上看得见的页不能删（会闪白）
         let visible: std::collections::HashSet<usize> = if self.continuous_mode {
             let avail = self.last_viewport;
             if avail.is_positive() {
@@ -845,7 +784,6 @@ impl PdfApp {
             .copied()
             .filter(|p| !visible.contains(p))
             .collect();
-        // 离当前页越远越先扔
         cands.sort_by_key(|p| p.abs_diff(self.page_index));
         cands.reverse();
         for p in cands {
@@ -860,8 +798,7 @@ impl PdfApp {
 
 
     pub(crate) fn first_render_width(&self, need: i32) -> i32 {
-        // 还没跑过一帧（刚 open，视口尺寸未知）：直接按需要的宽度画，
-        // 猜错宽度会先出一张糊图、再多跑一次渲染
+        // 还没跑过一帧（视口未知）：直接按需要宽度画，猜错会先糊一张再重渲。
         if self.last_viewport.width() < 64.0 {
             return need;
         }
@@ -877,13 +814,7 @@ impl PdfApp {
     pub(crate) fn page_width_px(&self, page: usize) -> i32 {
         let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
         let want = w_pts * self.scale;
-        // 三条上限：绝对宽度、总像素（宽 × 高，按页面长宽比推算）、**屏幕的两倍**。
-        // 超过就按上限渲、显示时拉伸；放大到需要更清的时候由区域图接手。
-        //
-        // 为什么还要加"屏幕两倍"这条：一个 1200 宽的窗口去渲 4764 像素宽的整页
-        // （16M 像素），要好几秒，而多出来的分辨率**屏幕上根本显示不出来**——
-        // 用户感觉到的"首次放大很慢"就是它。整页图只要够铺满窗口、放大时不至于糊，
-        // 剩下的清晰度交给区域图。
+        // 三条上限：绝对宽度、总像素、屏幕两倍；多出来的分辨率屏幕上显示不出，剩下的清晰度交给区域图。
         let aspect = if w_pts > 0.0 { h_pts / w_pts } else { 1.0 };
         let by_pixels = if aspect > 0.0 {
             (max_render_pixels() / aspect).sqrt()
@@ -908,13 +839,11 @@ impl PdfApp {
         }
     }
 
-    /// 旋转后在当前缩放下占的像素尺寸。
     pub(crate) fn view_size_px(&self, page: usize) -> egui::Vec2 {
         let (w, h) = self.view_dims(page);
         egui::vec2(w * self.scale, h * self.scale)
     }
 
-    /// 某页在屏幕上占的矩形（与绘制页面时用的完全一致）。
     pub(crate) fn page_screen_rect(&self, page: usize, avail: egui::Rect) -> Option<egui::Rect> {
         if page >= self.page_dims.len() {
             return None;
@@ -937,20 +866,15 @@ impl PdfApp {
         Some(egui::Rect::from_min_size(origin, egui::vec2(w, h)))
     }
 
-    /// 某页**渲染纹理**的像素高度（未旋转）。
     pub(crate) fn page_height_px(&self, page: usize) -> f32 {
         let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
         if w_pts <= 0.0 {
             return h_pts * self.scale;
         }
-        // **从 page_width_px 推**：两者共用同一套上限，长宽比永远和页面一致
         self.page_width_px(page) as f32 * h_pts / w_pts
     }
 
-    /// 连续模式下每页顶部相对文档顶部的 y 偏移（像素）。
-    ///
-    /// 缓存按（文档代次、页尺寸修订、视图旋转、缩放）失效：绘制每帧都要查它，
-    /// 页多时反复分配/装满 Vec 是纯浪费（11.4）。
+    /// 连续模式下每页顶部的 y 偏移（像素）；按文档代次/页尺寸修订/视图旋转/缩放缓存失效。
     pub(crate) fn page_tops(&self) -> std::rc::Rc<Vec<f32>> {
         let key = (self.doc_gen, self.dims_rev, self.rotation, self.scale.to_bits());
         if let Some((k, v)) = &*self.page_tops_cache.borrow() {
@@ -958,7 +882,6 @@ impl PdfApp {
                 return v.clone();
             }
         }
-        // 布局用"旋转后"的页面尺寸，这样 90° 旋转时页面高度自动变成原宽度
         let dims: Vec<(f32, f32)> = (0..self.page_dims.len())
             .map(|p| self.view_dims(p))
             .collect();
@@ -967,7 +890,6 @@ impl PdfApp {
         tops
     }
 
-    /// 连续模式文档总高度（像素）。
     pub(crate) fn doc_height(&self) -> f32 {
         layout::doc_height(&self.page_dims, self.scale, PAGE_GAP)
     }
@@ -979,11 +901,9 @@ impl PdfApp {
         }
         self.scale = new;
         self.zoom_at = Some(std::time::Instant::now());
-        // 换了个缩放级别 = 换了一块要渲染的区域：之前"太慢"的判断不该跨级别沿用。
-        // 硬失败（打不开第二份文档 / 页面带 /Rotate）才继续不试。
+        // 换缩放级别时重置「太慢」判断；只有硬失败才跨级别保持不试。
         self.retry_region_after_slow();
-        // 旧纹理**不丢**：新图还没出来之前，先把旧的拉伸顶上，
-        // 比"清空 → 一片白 → 等新图"好得多（以前这里会闪白屏）
+        // 不清旧纹理：新图未出前先拉伸旧图顶着，避免闪白屏。
         self.requested.clear();
         self.request_render();
     }
@@ -998,7 +918,6 @@ impl PdfApp {
         self.offset = egui::Vec2::ZERO;
         self.retry_region_after_slow();
         if self.continuous_mode {
-            // 滚动到该页顶部
             let tops = self.page_tops();
             self.scroll_y = tops.get(index).copied().unwrap_or(0.0);
         } else {
@@ -1015,7 +934,6 @@ impl PdfApp {
         }
     }
 
-    /// 整页塞进视口。
     pub(crate) fn fit_page(&mut self, avail_width: f32, avail_height: f32) {
         let page = self.page_index.min(self.page_dims.len().saturating_sub(1));
         let (w_pts, h_pts) = self.view_dims(page);
@@ -1026,7 +944,6 @@ impl PdfApp {
         self.set_scale(s.max(0.05));
     }
 
-    /// 页面高度塞进视口。
     pub(crate) fn fit_height(&mut self, avail_height: f32) {
         let page = self.page_index.min(self.page_dims.len().saturating_sub(1));
         let h_pts = self.view_dims(page).1;
@@ -1037,7 +954,6 @@ impl PdfApp {
 
     /// 顺时针旋转 90°，并把滚动位置夹回范围内。
     pub(crate) fn rotate_view(&mut self) {
-        // 0 → 90 → 180 → 270 → 0（u8 上不能用 % 360）
         self.rotation = match self.rotation {
             0 => 90,
             90 => 180,
@@ -1075,13 +991,11 @@ impl PdfApp {
         if region_log() {
             eprintln!("CLR requested (set_scale -> {new:.3})");
         }
-        // **不清纹理**：旧位图先拉伸顶着，区域图等新的到了再换。
-        // （以前每滚一格都清空，结果"缩放到 900% 之后很久都没有清晰结果"）
+        // 不清纹理：旧位图先拉伸顶着，等区域图新结果；避免滚动一格就清空导致久无清晰结果。
         self.requested.clear();
         self.request_render();
     }
 
-    /// 按当前模式发起渲染请求。
     pub(crate) fn request_render(&mut self) {
         if self.doc.is_none() {
             return;
@@ -1093,12 +1007,7 @@ impl PdfApp {
         }
     }
 
-    /// 单页模式：只渲染当前页。
-    /// 收到一条区域渲染结果之后记一笔。
-    ///
-    /// 只要有一条结果回到主线程（哪怕是被下一帧顶掉的那条），就说明这条管道是活的：
-    /// 清掉"卡住"计数，并把等待阈值按实测往返放宽 —— 大图纸一次要一两秒很正常，
-    /// 固定 3 秒会误判。抽成方法是为了能单测。
+    /// 收到区域结果：清卡住计数并按实测往返放宽等待阈值（大图纸 1~2 秒正常，固定 3 秒误判）；抽方法便于单测。
     pub(crate) fn region_result_arrived(&mut self, is_current: bool, has_image: bool, round_trip_ms: u128) {
         self.region_stall = 0;
         if is_current && has_image && round_trip_ms > 0 {
@@ -1114,9 +1023,7 @@ impl PdfApp {
         };
     }
 
-    /// 等区域图等超时了：重新发一次；连续几次都没有任何结果才算走不通。
-    ///
-    /// 抽成方法是为了能单测（`collect_render` 要 egui 上下文）。
+    /// 区域图超时：重发一次；连续几次无任何结果才判定走不通；抽方法便于单测。
     pub(crate) fn region_wait_timeout(&mut self) {
         self.region_stall += 1;
         self.region_requested.clear();
@@ -1127,7 +1034,6 @@ impl PdfApp {
                 self.region_wait_s, self.region_stall
             );
         }
-        // 连着几次都一条结果都没有，才认定这条路真的卡死
         if self.region_stall >= 3 {
             self.region_unavailable = true;
             if region_log() {
@@ -1138,9 +1044,7 @@ impl PdfApp {
         self.request_render();
     }
 
-    /// 允许"上次因为慢而放弃"的区域渲染再试一次。
-    ///
-    /// 硬失败（区域渲染明确返回失败）不在此列：那种重试也是白试。
+    /// 允许曾因慢放弃的区域渲染重试；硬失败不在此列。
     pub(crate) fn retry_region_after_slow(&mut self) {
         if self.region_unavailable && !self.region_hard_fail {
             self.region_unavailable = false;
@@ -1149,7 +1053,6 @@ impl PdfApp {
         }
     }
 
-    /// 区域渲染需要的信息（dll 路径 + PDF 路径 + 密码）。
     pub(crate) fn region_src(&self) -> Option<render::RegionSrc> {
         Some(render::RegionSrc {
             dll: locate_pdfium()?,
@@ -1158,7 +1061,6 @@ impl PdfApp {
         })
     }
 
-    /// 是否"整页渲染已经被像素上限压过"（= 深度放大，整页图必然是糊的）
     pub(crate) fn deep_zoom(&self, page: usize) -> bool {
         // 排障开关：KURISU_NO_REGION=1 时完全不走区域渲染（怀疑它有问题时用）
         if self.region_unavailable || std::env::var("KURISU_NO_REGION").is_ok() {
@@ -1171,9 +1073,7 @@ impl PdfApp {
         w_pts * self.scale > self.page_width_px(page) as f32 * 1.02
     }
 
-    /// 视口里能看到的页面区域（点，左上原点、未旋转页面坐标），外加一圈余量。
-    ///
-    /// 只要整页渲染被像素上限压过（深度放大），就靠这块区域图来保证清晰。
+    /// 视口可见页面区域（点，左上原点未旋转页面坐标）+余量；深度放大靠区域图保证清晰。
     pub(crate) fn visible_page_region(&self, page: usize, avail: egui::Rect) -> Option<(Region, i32)> {
         let (w_pts, h_pts) = self.page_dims.get(page).copied()?;
         if w_pts <= 0.0 || h_pts <= 0.0 {
@@ -1187,13 +1087,10 @@ impl PdfApp {
         if !vis.is_positive() {
             return None;
         }
-        // 留 45% 余量：小幅平移、拖动标注时都不用重新渲。
-        // 区域渲染现在很便宜（实测一张 A2 图纸 900×640 只要 ~20ms，
-        // 因为页面句柄缓存住了，不再每次 FPDF_LoadPage），多渲一圈完全不亏。
+        // 留 45% 余量，小幅平移/拖动标注不用重渲；区域渲染便宜（缓存页面句柄），多渲一圈不亏。
         let grow = egui::vec2(vis.width() * 0.45, vis.height() * 0.45);
         vis = vis.expand2(grow).intersect(view);
 
-        // 屏幕矩形 -> 未旋转页面坐标（0..1）-> 点
         let mut lo = egui::pos2(f32::MAX, f32::MAX);
         let mut hi = egui::pos2(f32::MIN, f32::MIN);
         for c in [
@@ -1218,8 +1115,7 @@ impl PdfApp {
         }
         .clamp_to(w_pts, h_pts)?;
 
-        // 输出宽度 = 这块区域在屏幕上的**物理**像素宽（1 纹理像素对 1 物理像素；
-        // 高 DPI 屏上 ppp 是 1.25/1.5/2，不乘就会软），再按总像素上限收一下。
+        // 输出宽度 = 这块区域在屏幕上的物理像素宽（乘 ppp，高 DPI 不糊），再按总像素上限收一下。
         let ppp = self.ppp.max(1.0);
         let screen_w = region.w * view.width() / w_pts * ppp;
         let screen_h = region.h * view.height() / h_pts * ppp;
@@ -1229,10 +1125,7 @@ impl PdfApp {
         Some((region, out_w as i32))
     }
 
-    /// 深度放大时生成一块区域图的请求；不深度放大（或已经够用）就返回 `None`。
-    ///
-    /// **必须和整页请求放进同一个批次**：渲染线程只保留最新一批，
-    /// 分两次发的话后发的那批会把区域请求顶掉。
+    /// 深度放大时生成区域图请求（不需要则 None）；必须和整页请求同批发送，否则会被后发批次顶掉。
     pub(crate) fn region_request_if_needed(
         &mut self,
         page: usize,
@@ -1243,17 +1136,14 @@ impl PdfApp {
         };
         let want = w_pts * self.scale;
         let capped = self.page_width_px(page) as f32;
-        // 整页没被上限压过 -> 整页图本身就是清晰的，不需要区域图
         if want <= capped * 1.02 {
             self.region_requested.remove(&page);
             return None;
         }
         let (region, out_w) = self.visible_page_region(page, avail)?;
         let (w_pts_page, h_pts_page) = self.page_dims.get(page).copied()?;
-        // 这一档缩放需要"每 PDF 点多少纹理像素"
         let need_per_pt = out_w as f32 / region.w.max(1e-6);
-        // 请求**对齐到网格**再渲：这样小幅平移还能命中同一块缓存。
-        // 对齐只会往外扩，不会露边；再按页边界夹住。
+        // 请求对齐到网格再渲，小幅平移可命中同一块缓存；对齐只往外扩不露边，再夹到页边界。
         let snapped =
             kurisupdf::regioncache::snap_region(region, need_per_pt, w_pts_page, h_pts_page);
         let want_w = (snapped.w * need_per_pt).round().clamp(16.0, 8192.0);
@@ -1262,8 +1152,7 @@ impl PdfApp {
         let snapped_w = want_w.min(cap).max(16.0) as i32;
         let snapped_per_pt = snapped_w as f32 / snapped.w.max(1e-6);
 
-        // ① 屏幕上已经贴着这块（而且够清）→ 什么都不用做。
-        //    这条必须排在缓存查询前面：否则每帧都会"命中缓存"再贴一遍同一张图。
+        // ① 屏幕上已贴着且够清→什么都不用做；这条必须排在缓存查询前，否则每帧命中缓存重复贴图。
         if let Some(rt) = self.region_tex.get(&page) {
             let have_per_pt = rt.width_px as f32 / rt.region.w.max(1e-6);
             if rt.region.covers(&snapped, 2.0) && have_per_pt >= snapped_per_pt * 0.95 {
@@ -1271,8 +1160,7 @@ impl PdfApp {
             }
         }
 
-        // ② 缓存命中：记下来，等有 `ctx` 的地方（collect_render）贴上去即可，
-        //    一次 PDFium 都不用调。这里没有 ctx，不能直接传纹理。
+        // ② 缓存命中：先记下，待 collect_render 有 ctx 时贴图，不调 PDFium。
         if region_cache_enabled()
             && self
                 .region_cache
@@ -1284,7 +1172,6 @@ impl PdfApp {
             return None;
         }
 
-        // ③ 都没命中：按对齐后的区域请求
         let (region, out_w) = (snapped, snapped_w);
         self.region_requested.insert(page, (region, out_w));
         if region_log() {
@@ -1330,7 +1217,7 @@ impl PdfApp {
                 continue;
             }
             let Some((w, h, rgba)) = kurisupdf::assets::load_rgba(&pdf, &asset) else {
-                continue; // 文件丢了：画的时候会显示"图片丢失"
+                continue;
             };
             let pixels = if mult {
                 kurisupdf::assets::multiply_rgba(w, h, &rgba)
@@ -1347,15 +1234,12 @@ impl PdfApp {
         }
     }
 
-    /// 取一张插入图片的纹理（没有 = 还没读出来，或文件丢了）。
     pub(crate) fn image_texture(&self, asset: &str, blend: BlendMode) -> Option<&egui::TextureHandle> {
         self.img_tex
             .get(&(String::from(asset), blend == BlendMode::Multiply))
     }
 
-    /// 切底图灰显：已经贴上去的纹理要重做一遍。
-    /// 整页图有磁盘缓存，重做只是重新去色 + 上传，不会再调 PDFium；
-    /// 区域图要重渲一次（0.1~0.3s），所以别做成跟随鼠标变化的开关。
+    /// 切底图灰显：已贴纹理要重做（整页图只重新去色+上传，区域图要重渲 0.1~0.3s，别做成跟随鼠标的开关）。
     pub(crate) fn set_gray_base(&mut self, on: bool) {
         if self.gray_base == on {
             return;

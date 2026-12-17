@@ -1,7 +1,4 @@
-//! 标注的鼠标/键盘交互状态机（按下、拖动、松开、双击）。
-//!
-//! 从 `main.rs` 搬出来的第三阶段：它是**唯一**会改交互状态的一大块，
-//! 所以单独一个文件；绘制层在 `app_view.rs`，两边都不碰彼此。
+//! 标注鼠标/键盘交互状态机（按下、拖动、松开、双击）；绘制层在 app_view.rs。
 
 use crate::{
     is_degenerate, normalize_angle, shape_kind_label, translate_shape, DragKind, DragState,
@@ -29,7 +26,6 @@ fn two_point_span(shape: &Shape) -> f32 {
 }
 
 impl PdfApp {
-    // ===== 标注交互 =====
 
     /// 处理标注相关的鼠标输入。返回 true 表示本次左键被标注吸收（不应平移视图）。
     pub(crate) fn handle_annotation_input(
@@ -41,7 +37,6 @@ impl PdfApp {
         down: bool,
         released: bool,
     ) -> bool {
-        // 文字编辑框开着的时候，点画布 = 确定（画图软件的通用习惯）
         if self.text_editor.is_some() && pressed {
             self.commit_text_editor();
             return true;
@@ -52,8 +47,7 @@ impl PdfApp {
             }
             return false;
         };
-        // 正在拖拽时，指针即使移到画布外（属性条、工具栏、窗口外）也要继续跟随，
-        // 否则图形会在边界卡住，等指针回来时又按旧锚点跳一大段，看起来就是一卡一跳。
+        // 拖拽时指针移到画布外也要继续跟随，否则图形会在边界卡住、回来时跳一段。
         let dragging = self.drag.is_some();
         if !avail.contains(raw) && !dragging {
             if released {
@@ -61,7 +55,6 @@ impl PdfApp {
             }
             return false;
         }
-        // 拖拽时把坐标夹到画布内，图形跟到边缘就停
         let pos = egui::pos2(
             raw.x.clamp(avail.left(), avail.right()),
             raw.y.clamp(avail.top(), avail.bottom()),
@@ -69,8 +62,7 @@ impl PdfApp {
         let Some(page) = self.page_at_screen(pos, avail) else {
             return false;
         };
-        // 这一页渲不出来：点一下就重试。提示就画在页面中间，
-        // 用户的第一反应本来就是去点它，不该逼他去找工具栏或者重启。
+        // 页面渲染失败：点提示即重试，避免逼用户找工具栏或重启。
         if pressed && self.render_failed.contains(&page) && !self.page_textures.contains_key(&page) {
             self.retry_page_render(page);
             return true;
@@ -78,8 +70,7 @@ impl PdfApp {
         let Some(pt) = self.screen_to_pdf(page, pos, avail) else {
             return false;
         };
-        // 按参考点缩放：连点三下（基点 → 参考点 1 → 参考点 2），和当前工具无关。
-        // 放在最前面：这三下只用来量长度，不该同时去选别的标注或落新图形。
+        // 按参考点缩放连点三下（基点→参考1→参考2），与当前工具无关，置于最前，不触发其它选中/落图。
         if pressed && self.scale_ref.is_some() {
             self.scale_ref_click(page, pt);
             return true;
@@ -94,7 +85,7 @@ impl PdfApp {
             }
             return true;
         }
-        // 图库里选了符号：这一次点按就是在图上落一个（保持选中，方便连续放）
+        // 图库/图章选中：点画布落下并保持选中，方便连续放置。
         if pressed {
             if let Some(id) = self.pending_symbol.clone() {
                 if self.symbols.get(&id).is_some() {
@@ -102,14 +93,12 @@ impl PdfApp {
                 }
                 return true;
             }
-            // 图章面板选了章：点一下落下（保持选中，方便连续盖）
             if let Some(text) = self.pending_stamp.clone() {
                 self.place_stamp(page, pt, &text);
                 return true;
             }
         }
 
-        // 6 屏幕像素对应的 PDF 点数
         let tol = 6.0 / self.scale.max(0.05);
 
         // ---- 吸附（顶点优先、其次页面像素；Alt 关闭、Shift 正交）----
@@ -168,7 +157,6 @@ impl PdfApp {
             // 新的一下：收掉上一次的候选列表（点列表本身不会走到这里）
             self.pick_list = None;
             self.pick_press = None;
-            // 吸管：点哪儿取哪儿的颜色
             if let Some(target) = self.pick_color {
                 let sampled = self
                     .pdf_to_screen(page, pt, avail)
@@ -186,16 +174,13 @@ impl PdfApp {
                     return true;
                 }
             }
-            // 画图形时（矩形/椭圆/线/箭头/折线/多边形/测长测面）**手柄不抢点击**：
-            // 吸附把指针拉到已有顶点上，正好也是那个标注的手柄——松手就变成拖顶点，
-            // 想接着画的那个点根本落不下去（用户报的"吸附端点失效"就是这个）。
+            // 画图形时手柄不抢点击：否则吸附到顶点松手会变成拖顶点，端点落不下去。
             let drawing_geom = self.annot.tool.is_drag()
                 || self.annot.tool.is_multi_point()
                 || matches!(
                     self.annot.tool,
                     Tool::MeasureAngle | Tool::MeasureRadius | Tool::MeasureCoord
                 );
-            // 0) 测量文字可以拖到别处（点在文字上才生效）
             let label_hit = self.annot.selected.and_then(|id| {
                 let a = self.annot.get(id)?;
                 if a.page != page {
@@ -241,7 +226,6 @@ impl PdfApp {
                     return true;
                 }
             }
-            // 1) 顶点手柄（优先级最高）
             if let Some((id, idx)) = self
                 .annot
                 .hit_control_point(page, pt, tol)
@@ -254,7 +238,7 @@ impl PdfApp {
                 });
                 return true;
             }
-            // 2) 边中点手柄：直线边=单击插点，弧线边=拖动调曲率
+            // 边中点手柄：直线边单击插点，弧线边拖动调曲率。
             if let Some((id, edge, curved)) = self
                 .annot
                 .hit_edge_midpoint(page, pt, tol)
@@ -268,7 +252,6 @@ impl PdfApp {
                         kind: DragKind::EdgeBulge { id, edge },
                     });
                 } else {
-                    // 直线边：单击在该边中点插入一个顶点
                     self.begin_edit();
                     if let Some(a) = self.annot.get_mut(id) {
                         if let Some(new_idx) = a.shape.insert_vertex_on_edge(edge) {
@@ -278,7 +261,6 @@ impl PdfApp {
                 }
                 return true;
             }
-            // 3) 线段/箭头的单弧线手柄
             if let Some(id) = self
                 .annot
                 .hit_arc_handle(page, pt, tol)
@@ -290,7 +272,6 @@ impl PdfApp {
                 });
                 return true;
             }
-            // 4) 边线：选中该边（可再用命令变弧线）
             if let Some((id, edge)) = self
                 .annot
                 .hit_edge_line(page, pt, tol)
@@ -374,7 +355,6 @@ impl PdfApp {
             }
         }
 
-        // 多点工具（折线/多边形）：单击加点，双击结束
         if self.annot.tool.is_multi_point() {
             if double_clicked {
                 self.finish_multi_point();
@@ -419,7 +399,6 @@ impl PdfApp {
         if pressed {
             match self.annot.tool {
                 Tool::Select => {
-                    // 这里可能叠了好几个标注：先把整叠都找出来
                     let stack = self.annot.hit_test_all(page, pt, tol);
                     // Alt+点击：在被压住的标注之间轮换（大框盖住小框时唯一的直接选法）
                     let cycling = stack.len() > 1 && self.last_modifiers.alt;
@@ -434,8 +413,7 @@ impl PdfApp {
                         stack.first().copied()
                     };
                     if let Some(id) = picked {
-                        // 单击（不是拖动）在叠放的标注上：松开时弹候选列表
-                        // （Shift 是想多选，不要拿列表来打扰）
+                        // 叠放标注上单击（未拖动）松开时弹候选列表（Shift 多选时不弹）。
                         if stack.len() > 1 && !cycling && !self.last_modifiers.shift {
                             self.pick_press = Some(PickList {
                                 at: pos,
@@ -449,7 +427,6 @@ impl PdfApp {
                             self.annot.select_only(id);
                         }
                         self.annot.selected = Some(id);
-                        // 同步选中标注的样式到当前样式面板
                         let (style, kind, from_pdf) = match self.annot.get(id) {
                             Some(a) => (a.style.clone(), shape_kind_label(&a.shape), a.from_pdf),
                             None => (self.annot.style.clone(), "", true),
@@ -467,7 +444,6 @@ impl PdfApp {
                                 self.status = format!("已选中：{kind}");
                             }
                         }
-                        // 双击文字/标签：进入文字编辑
                         if double_clicked {
                             let text = self.annot.get(id).and_then(|a| a.shape.text().cloned());
                             if let Some(text) = text {
@@ -511,7 +487,6 @@ impl PdfApp {
                     };
                     let id = self.annot.add(page, shape, self.annot.style.clone());
                     self.annot.selected = Some(id);
-                    // 新建后直接进入文字编辑，省一次双击
                     if let Some(text) = self.annot.get(id).and_then(|a| a.shape.text().cloned()) {
                         self.text_editor = Some(TextEditor { id, text });
                     }
@@ -519,7 +494,6 @@ impl PdfApp {
                 }
                 Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow => {
                     let tool = self.annot.tool;
-                    // 已经有同页的两点草稿：这一下是第二次单击 = 确定终点
                     let same_draft = matches!(
                         &self.annot.draft,
                         Some(d) if d.page == page
@@ -635,7 +609,6 @@ impl PdfApp {
                     }
                     let mut done_pts: Option<Vec<Pt>> = None;
                     if let Some((_, _, pts)) = &mut self.pending_pick {
-                        // 同一个点连点两下不算一步（手抖/双击）
                         if pts.last().map(|p| p.dist(&pt) < 0.5).unwrap_or(false) {
                             return true;
                         }
@@ -745,7 +718,6 @@ impl PdfApp {
         }
 
         if released {
-            // 叠放的标注：单击（没拖动）就弹候选列表，被压住的那个也能选
             if let Some(pick) = self.pick_press.take() {
                 let moved = pick.press.dist(&pt) * self.scale > 4.0;
                 if pick.ids.len() > 1 && !moved {
@@ -769,8 +741,7 @@ impl PdfApp {
                     }
                 }
             }
-            // 两点图形：拖动够远（>4 屏幕像素）就直接成图；只是单击则保留草稿，
-            // 进入“移动鼠标预览，第二次单击确定终点”的状态。
+            // 两点图形：拖动 >4px 直接成图；单击则保留草稿，移动预览、第二次单击定终点。
             if matches!(
                 self.drag.as_ref().map(|d| &d.kind),
                 Some(DragKind::Drawing)
@@ -810,10 +781,7 @@ impl PdfApp {
         false
     }
 
-    /// 角度/半径三点选完后落成标注。
-    ///
-    /// 角度：第 1 下点**顶点**，第 2、3 下点两条边上的点；
-    /// 半径：三个点在同一个圆/弧上，三点定圆。
+    /// 角度/半径三点选完后落成标注：角度第1下顶点、第2/3下两边；半径三点定圆。
     fn finish_pick_measure(&mut self, tool: Tool, page: usize, pts: &[Pt]) {
         let shape = match tool {
             Tool::MeasureAngle => {
@@ -882,14 +850,13 @@ impl PdfApp {
             if !is_degenerate(&draft.shape) {
                 self.begin_edit();
                 let id = self.annot.add(draft.page, draft.shape, draft.style);
-                // 完成即选中，方便立刻拖动节点/调整样式
                 self.annot.selected = Some(id);
                 self.annot.sub = SubSel::None;
             }
         }
     }
 
-    /// 双击结束时的最后一下会多落一个端点：和上一点重合/几乎重合就去掉它。
+    /// 双击结束会先加终点，去掉与上一点重合的末尾点。
     fn drop_double_click_point(&self, draft: &mut annotations::Draft) {
         let tol = 3.0 / self.scale.max(0.05);
         if draft.shape.points_count() < 2 {
@@ -921,8 +888,6 @@ impl PdfApp {
 
     pub(crate) fn finish_multi_point(&mut self) {
         if let Some(mut draft) = self.annot.draft.take() {
-            // 双击结束会**先加一个点再结束**：双击的第二下和第一下落在一起，
-            // 于是末尾多出一个端点。先把末尾那个重合点扔回去，双击就只是"结束"。
             self.drop_double_click_point(&mut draft);
             // 不变量：bulges 与 points 等长
             debug_assert!(
@@ -946,7 +911,6 @@ impl PdfApp {
                 let id = self.annot.add(draft.page, draft.shape, draft.style);
                 self.annot.selected = Some(id);
                 self.annot.sub = SubSel::None;
-                // 画完切回选择工具，便于立刻点选/编辑这条多段线
                 self.annot.tool = Tool::Select;
             }
         }

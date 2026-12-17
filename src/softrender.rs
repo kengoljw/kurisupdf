@@ -1,17 +1,5 @@
-//! 纯 CPU 离屏光栅化（**测试用**，不进发布路径的界面逻辑）。
-//!
-//! 目的：像素级核对界面时**不需要开窗口、不需要显卡驱动**。
-//! 做法：用 egui 自己的三角化结果（`Context::tessellate`）当输入——文字、圆角、
-//! 图标全都会变成带 uv/顶点色的三角形，所以这里只需要画三角形。
-//!
-//! - 纹理：把 `FullOutput::textures_delta` 累积成一张张 RGBA 表（字体图集就是
-//!   `TextureId::Managed(0)`，字形是「白色 + alpha=覆盖率」）
-//! - 混合：egui 的顶点色和纹理都是**预乘 alpha**，所以直接
-//!   `dst = src + dst * (1 - a)`
-//! - 抗锯齿：整张图按 `ssaa` 倍渲染再盒式缩小（默认 2×），够看也够断言
-//!
-//! 为什么不用 `egui_kittest` 的 wgpu 渲染器：这台机器（Quadro P1000，2021 年的驱动）
-//! 上 wgpu 创建设备直接访问违例，纯 CPU 没有这个风险。
+//! 纯 CPU 离屏光栅化（测试用）：不开窗口、不依赖显卡驱动，直接画 egui 三角化结果。
+//! 顶点色与纹理均为预乘 alpha，混合公式 `dst = src + dst * (1 - a)`；整图按 `ssaa` 倍渲染再缩回。
 
 use std::collections::HashMap;
 
@@ -30,7 +18,6 @@ impl Tex {
         if self.w == 0 || self.h == 0 {
             return [0.0; 4];
         }
-        // uv 是 0..1；按像素中心做双线性
         let x = (u * self.w as f32 - 0.5).clamp(0.0, self.w as f32 - 1.0);
         let y = (v * self.h as f32 - 0.5).clamp(0.0, self.h as f32 - 1.0);
         let x0 = x.floor() as usize;
@@ -144,9 +131,7 @@ impl Canvas {
     }
 }
 
-/// 把一帧的 egui 输出光栅化成图片。
-///
-/// `ssaa`：超采样倍数（2 就是先画 2 倍大再缩回来）。
+/// 把一帧的 egui 输出光栅化成图片；`ssaa` 为超采样倍数。
 pub fn render(
     ctx: &egui::Context,
     output: &egui::FullOutput,
@@ -162,13 +147,12 @@ pub fn render(
     textures.apply(&output.textures_delta);
     let prims = ctx.tessellate(output.shapes.clone(), ppp);
 
-    // 先按 oversample 画，再盒式缩小
     let mut big = vec![[255u8, 255, 255, 255]; bw * bh];
     let blank = [255u8, 255, 255, 255];
 
     for prim in &prims {
         let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
-            continue; // 回调（真实 GPU 才有的东西）跳过
+            continue; // 真实 GPU 才有的回调，跳过
         };
         let tex = textures.get(mesh.texture_id);
         let clip = prim.clip_rect;

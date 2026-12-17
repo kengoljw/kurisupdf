@@ -1,12 +1,5 @@
-//! PDF 加密：标准安全处理器（Standard security handler）R4 + AES-128（V4）。
-//!
-//! 为什么自己写：`lopdf` 只能**解密**（`Document::decrypt`），它的 `Document::encrypt`
-//! 需要一个字段全是 `pub(crate)` 的 `EncryptionState`，外部构造不出来。所以这里按
-//! PDF 32000-1 §7.6.3 的算法自己算 `/O`、`/U`、文件密钥和对象密钥，再用 AES-128-CBC
-//! 加密每个对象。
-//!
-//! 兼容性：AES-128（`/V 4 /R 4 /CFM /AESV2`）是 Adobe Reader 8+ 起就支持的方案，
-//! pdfium / Chrome / macOS 预览 / Foxit 都能打开。
+//! PDF 加密：标准安全处理器 R4 + AES-128（V4），兼容 Adobe Reader 8+/pdfium/Chrome/macOS/Foxit。
+//! 按 PDF 32000-1 §7.6.3 自行计算 /O、/U、文件密钥与对象密钥（lopdf 无法构造 EncryptionState）。
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use std::path::Path;
@@ -130,8 +123,7 @@ fn pseudo_random(seed: u64, n: usize) -> Vec<u8> {
     out
 }
 
-/// 密码学安全随机：Windows 用 BCryptGenRandom，其它平台读 /dev/urandom，
-/// 都失败才退回原来的时间种子（仅极端环境兜底）。
+/// 密码学安全随机（Windows 用 BCryptGenRandom，其它平台读 /dev/urandom）；均失败才退回时间种子兜底。
 fn secure_random(n: usize) -> Vec<u8> {
     #[cfg(windows)]
     {
@@ -180,9 +172,7 @@ fn seed_now() -> u64 {
 fn compute_o(owner_pw: &str, user_pw: &str) -> [u8; 32] {
     let opw = if owner_pw.is_empty() { user_pw } else { owner_pw };
     let mut key = md5(&pad_password(opw));
-    // R3/R4：把前 n 字节**再过 50 次** MD5（连同第一次共 51 次）。
-    // 少这 50 次的话，我们自己算出的 /O 和标准实现不一致，结果是
-    // 「用所有者密码打不开自己加密的文件」（用户密码仍能开，所以之前没被发现）。
+    // R3/R4：前 n 字节需再 MD5 50 次，否则 /O 与标准实现不一致。
     for _ in 0..50 {
         key = md5(&key[..KEY_LEN]);
     }
@@ -487,13 +477,11 @@ mod tests {
 
     #[test]
     fn rc4_matches_known_vector() {
-        // RC4("Key", "Plaintext") = BBF316E8D940AF0AD3
         let out = rc4(b"Key", b"Plaintext");
         assert_eq!(out, vec![0xBB, 0xF3, 0x16, 0xE8, 0xD9, 0x40, 0xAF, 0x0A, 0xD3]);
     }
 
-    /// 加密 → 落盘：文件必须自称加密、错密码必须失败；
-    /// （能不能真的被读出来，由 `main.rs` 里用 pdfium 的端到端测试来判定。）
+    /// 加密落盘：文件必须自称加密、错密码必须失败。
     #[test]
     fn encrypted_file_cannot_be_opened_without_password() {
         let doc = tiny_doc();
@@ -515,28 +503,21 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// **已知答案测试（TASK-01）**：用 qpdf（pikepdf）生成的 R4/AES-128 真实文件做基准。
-    ///
-    /// 来源：`pikepdf.Encryption(user="", owner="owner", R=4, aes=True)` 加密 `test_bookmarks.pdf`
-    /// 后从 trailer 读出的真实 /O /U /P /ID[0]。任何一步算错都会让这些值对不上。
+    /// 已知答案测试：以 qpdf 生成的 R4/AES-128 文件 trailer 值为基准，任一步算错都会对不上。
     #[test]
     fn r4_matches_reference_implementation() {
-        // 真实文件里的值（十六进制）
         let o_ref = hex32("566fa873ee33c797cd3b904fdadf814afa34df9a38f6ed41b984e2c6da2aa6f5");
         let u_ref = hex32("d71bb10ad81df593bc0438cc33d9b2f70021446990b9e4114071a4d9104984c1");
         let p: i32 = -1028;
         let id0 = hex16("8225c662a2cea1527bdb884c99cbed95");
         let file_key_ref = hex16("4945fbfd1fa9dda03b985a68789f1b1b");
 
-        // 算法 3：/O
         let o = compute_o("owner", "");
         assert_eq!(o, o_ref, "算法 3(/O) 和标准实现不一致");
 
-        // 算法 2：文件密钥
         let key = compute_file_key("", &o, p, &id0);
         assert_eq!(key, file_key_ref, "算法 2(文件密钥) 不一致");
 
-        // 算法 5：/U 前 16 字节（后 16 字节规范允许任意值，不比）
         let u = compute_u(&key, &id0);
         assert_eq!(u[..16], u_ref[..16], "算法 5(/U) 不一致");
     }
@@ -561,7 +542,7 @@ mod tests {
         out
     }
 
-    /// 所有者密码和用户密码都要能打开自己加密的文件（用真实内核端到端验证）。
+    /// 所有者密码和用户密码都要能打开自己加密的文件。
     #[test]
     fn both_passwords_open_our_encrypted_file() {
         let doc = tiny_doc();
@@ -576,7 +557,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// P2-6 回归：加密随机数来自安全随机源，两次采样不能相同。
+    /// 两次随机采样不能相同。
     #[test]
     fn secure_random_is_not_repeated() {
         let a = secure_random(16);
@@ -586,7 +567,7 @@ mod tests {
         assert_ne!(secure_random(16), vec![0u8; 16]);
     }
 
-    /// P1-1 回归：另存后权限位与 owner 口令（/O）都沿用原文件。
+    /// 另存后权限位与 owner 口令（/O）沿用原文件。
     #[test]
     fn save_encrypted_with_keeps_permissions_and_owner() {
         let dir = std::env::temp_dir().join(format!("kurisu_p11_{}", std::process::id()));
@@ -594,7 +575,6 @@ mod tests {
         let src = dir.join("src.pdf");
         let dst = dir.join("out.pdf");
         let mut doc = tiny_doc();
-        // 自定义权限位与 owner 口令（与用户口令不同）
         encrypt_document(&mut doc, "user-pw", "owner-pw", -1028).unwrap();
         doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
         doc.save(&src).unwrap();
@@ -606,12 +586,10 @@ mod tests {
         let out_keep = read_encryption_info(&dst).expect("产物加密信息");
         assert_eq!(out_keep.0, -1028, "权限位必须保留");
         assert_eq!(out_keep.1, keep.1, "/O 必须保留（owner 口令不变）");
-        // 用户口令仍能打开；换口令后 owner 值会被替换
         assert!(Document::load_with_password(&dst, "user-pw").is_ok());
         save_encrypted_with(&plain, &dst, "new-pw", None, None).unwrap();
         let reset = read_encryption_info(&dst).unwrap();
         assert_eq!(reset.0, DEFAULT_PERMISSIONS, "默认权限位应为可打印/复制/批注/填表");
-        // 逐位确认默认值：打印(4) 复制(16) 批注(32) 填表(256) 打开，修改(8) 关闭
         assert_eq!(reset.0 & 4, 4, "默认应允许打印");
         assert_eq!(reset.0 & 16, 16, "默认应允许复制");
         assert_eq!(reset.0 & 32, 32, "默认应允许批注");
@@ -626,7 +604,6 @@ mod tests {
         let fk = [1u8; 16];
         assert_ne!(object_key(&fk, (1, 0)), object_key(&fk, (2, 0)));
         assert_ne!(object_key(&fk, (1, 0)), object_key(&fk, (1, 1)));
-        // 同样的输入必须稳定
         assert_eq!(object_key(&fk, (5, 0)), object_key(&fk, (5, 0)));
     }
 }

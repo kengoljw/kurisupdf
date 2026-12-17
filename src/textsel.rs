@@ -58,8 +58,7 @@ pub fn load_chars(doc: &Arc<PdfDocument<'static>>, page: usize) -> Vec<CharBox> 
     out
 }
 
-/// 把选中的字符按行合并成矩形（PDF 点，y 向上）：返回每行的 (left, bottom, right, top)。
-/// 行尾空格会去掉，避免高亮拖出多余的空白。
+/// 把选中字符按行合并成矩形（PDF 点，y 向上）；去掉行尾空格避免高亮拖出空白。
 pub fn line_rects(chars: &[CharBox], a: usize, b: usize) -> Vec<(f32, f32, f32, f32)> {
     if a > b || b >= chars.len() {
         return Vec::new();
@@ -68,7 +67,7 @@ pub fn line_rects(chars: &[CharBox], a: usize, b: usize) -> Vec<(f32, f32, f32, 
     if sel.is_empty() {
         return Vec::new();
     }
-    // 按纵向中线分行：中线落在同一行的字归在一起
+    // 按纵向中线分行
     let mut rows: Vec<Vec<&CharBox>> = Vec::new();
     for c in sel {
         let cy = (c.bottom + c.top) * 0.5;
@@ -90,7 +89,6 @@ pub fn line_rects(chars: &[CharBox], a: usize, b: usize) -> Vec<(f32, f32, f32, 
     let mut out = Vec::new();
     for mut row in rows {
         row.sort_by(|x, y| x.left.partial_cmp(&y.left).unwrap_or(std::cmp::Ordering::Equal));
-        // 去掉行首行尾的空白字符
         while row.first().map(|c| c.ch.is_whitespace()).unwrap_or(false) {
             row.remove(0);
         }
@@ -137,11 +135,9 @@ impl TextSel {
 
     /// 命中某点处的字符下标（点不在字上时取最近的，且不超过 pad）。
     pub fn index_at(chars: &[CharBox], x: f32, y: f32, pad: f32) -> Option<usize> {
-        // 1) 直接命中
         if let Some(i) = chars.iter().position(|c| c.contains(x, y, 0.0)) {
             return Some(i);
         }
-        // 2) 最近的（限定 pad 范围内，按纵向重叠优先）
         let mut best: Option<(f32, usize)> = None;
         for (i, c) in chars.iter().enumerate() {
             if y < c.bottom - pad * 2.0 || y > c.top + pad * 2.0 {
@@ -157,7 +153,7 @@ impl TextSel {
                 return Some(i);
             }
         }
-        // 3) 全局最近
+        // 全局最近
         chars
             .iter()
             .enumerate()

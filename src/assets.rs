@@ -1,13 +1,8 @@
 //! 插入图片的本体存放。
-//!
-//! 侧车只记一个内容哈希，图片本体放在 `<pdf 名>.kurisu-assets/<哈希>.png`。
-//! 为什么不塞进侧车（base64）：一张照片就能把 JSON 撑到几十 MB，标注列表、
-//! 撤销快照、自动保存全都跟着变慢。为什么用内容哈希当文件名：
-//! 用路径的话，用户把图挪个位置/改个名，旧标注就全变成红叉；哈希是"内容"，永远对得上。
+//! 侧车只记内容哈希，图片本体存 <pdf 名>.kurisu-assets/<哈希>.png；不塞进侧车避免 JSON 膨胀拖慢撤销/自动保存，按内容哈希命名避免移动/改名失联。
 
 use std::path::{Path, PathBuf};
 
-/// 某份 PDF 的图片目录：`<目录>/<文件名>.kurisu-assets/`
 pub fn dir_for(pdf: &Path) -> PathBuf {
     let stem = pdf
         .file_stem()
@@ -29,11 +24,10 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
 
 /// 存一张图（会先解码验证、再统一编码成 PNG）。返回内容哈希。
 pub fn store(pdf: &Path, bytes: &[u8]) -> Result<String, String> {
-    // 先解码：坏图/不支持的格式在插入那一刻就说清楚，别等到画的时候变空白
+    // 先解码验证、再统一转 PNG 存：坏图当场报错，导出 PDF 也只处理一种格式。
     let img = image::load_from_memory(bytes).map_err(|e| format!("这张图读不出来：{e}"))?;
     let dir = dir_for(pdf);
     std::fs::create_dir_all(&dir).map_err(|e| format!("建不了图片目录：{e}"))?;
-    // 统一转 PNG 再存：JPEG/WebP/BMP 进来都一样，导出 PDF 时也只处理一种格式
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| format!("转 PNG 失败：{e}"))?;
@@ -45,7 +39,6 @@ pub fn store(pdf: &Path, bytes: &[u8]) -> Result<String, String> {
     Ok(hash)
 }
 
-/// 读一张图的原始像素（RGBA8）。
 pub fn load_rgba(pdf: &Path, hash: &str) -> Option<(usize, usize, Vec<u8>)> {
     let path = dir_for(pdf).join(format!("{hash}.png"));
     let bytes = std::fs::read(path).ok()?;
@@ -54,12 +47,7 @@ pub fn load_rgba(pdf: &Path, hash: &str) -> Option<(usize, usize, Vec<u8>)> {
     Some((w, h, img.into_raw()))
 }
 
-/// 读一张图，按"正片叠底"的意思处理：白底变透明。
-///
-/// 屏幕上没法对两张纹理做逐像素相乘（epaint 只做"纹理 × 顶点色"），
-/// 所以用"白底透明"来近似正片叠底——纸是白的，白的地方乘上去本来就等于没变。
-/// 纯线稿（图章、扫描件、截图）用这个近似肉眼看不出来；
-/// 真·相乘留给写回 PDF 时的 `/BM /Multiply`。
+/// 按「正片叠底」近似处理：白底变透明（epaint 只做纹理×顶点色，不能逐像素相乘；真相乘留给写回 PDF 的 /BM /Multiply）。
 pub fn multiply_rgba(_w: usize, _h: usize, rgba: &[u8]) -> Vec<u8> {
     let mut out = rgba.to_vec();
     for i in (0..out.len()).step_by(4) {
@@ -69,12 +57,8 @@ pub fn multiply_rgba(_w: usize, _h: usize, rgba: &[u8]) -> Vec<u8> {
             out[i + 2] as u32,
             out[i + 3] as u32,
         );
-        // 只把**接近白**的地方挖掉，其余保持不透明。
-        //
-        // 早先按 "1 - 亮度" 当 alpha，结果红线也变成半透明，压在纸上就发白发粉；
-        // 真正的正片叠底只让白的地方消失（白乘任何颜色等于没变），
-        // 所以这里用一个"白到 240 开始变透、到 255 全透"的窄坡道。
-        let lum = (r * 299 + g * 587 + b * 114) / 1000; // 0..255
+        // 只把接近白（240..255）的地方挖成透明：真正的正片叠底只让白消失，否则红线也会发白。
+        let lum = (r * 299 + g * 587 + b * 114) / 1000;
         let ramp = ((240.0 - lum as f32) / 15.0).clamp(0.0, 1.0);
         let keep = (ramp * a as f32) as u32;
         out[i + 3] = keep.min(255) as u8;
@@ -93,7 +77,6 @@ mod tests {
     #[test]
     fn store_validates_and_fingerprints_content() {
         let pdf = tmp_pdf("store");
-        // 2×2 的红色 PNG
         let mut png = Vec::new();
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
         image::DynamicImage::ImageRgba8(img)
@@ -110,20 +93,18 @@ mod tests {
         assert_eq!((w, h), (2, 2));
         assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
 
-        // 坏数据要说人话，而不是静默失败
         assert!(store(&pdf, b"not an image").is_err());
         let _ = std::fs::remove_dir_all(dir_for(&pdf));
     }
 
     #[test]
     fn multiply_turns_white_into_transparent() {
-        // 白、黑、半灰
         let rgba = vec![
-            255, 255, 255, 255, // 纯白
-            0, 0, 0, 255, // 纯黑
-            128, 128, 128, 255, // 中灰
-            250, 250, 250, 255, // 近白
-            200, 30, 30, 255, // 深红（不该被挖掉）
+            255, 255, 255, 255,
+            0, 0, 0, 255,
+            128, 128, 128, 255,
+            250, 250, 250, 255,
+            200, 30, 30, 255,
         ];
         let out = multiply_rgba(5, 1, &rgba);
         assert_eq!(out[3], 0, "白底要透出去，才能露出底图");

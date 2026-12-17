@@ -1,6 +1,4 @@
-//! 属性悬浮窗（从 `main.rs` 搬出的 11.7 第二批）。
-//!
-//! 只读/改 `PdfApp` 的标注与样式状态；行为与搬出前一致（有既有面板测试兜底）。
+//! 属性悬浮窗（只读/改 PdfApp 的标注与样式状态）。
 
 use crate::{
     compact_color_button, icons, num_cursor, over_floating, place_panel, props_panel_height,
@@ -14,7 +12,7 @@ use kurisupdf::annotations::{
 impl PdfApp {
     /// 属性悬浮窗：选中图形后自动浮在图形旁，指针离开画布或换模式时自动消失。
     pub(crate) fn props_window(&mut self, ctx: &egui::Context) {
-        // 候选列表就在叠放的标注旁边：两个浮层叠着会互相挡，先让位给候选列表
+        // 候选列表优先：两个浮层叠着会互相挡，属性条先让位。
         if self.pick_list.is_some() {
             self.props_rect = None;
             return;
@@ -28,7 +26,6 @@ impl PdfApp {
             return;
         };
 
-        // ---- 自动隐藏：换模式 / 正在画 / 选中图形不在视口内 / 指针离开画布 ----
         // 离屏截图时没有真指针，退回记录的位置（KURISU_CURSOR 会写它）
         let pointer = ctx.input(|i| i.pointer.interact_pos()).or(self.pointer_pos);
         let over_panel = over_floating(&[self.props_rect], pointer);
@@ -86,16 +83,13 @@ impl PdfApp {
         let is_text = a.shape.is_text();
         let is_image = matches!(a.shape, Shape::Image { .. });
 
-        // ---- 自动定位：不压住图形，也不超出窗口 ----
-        // 高度必须算成常数：取上一帧尺寸的话，尺寸↔位置互相影响会一直抖，
-        // 背景框就会有一行画到外面
+        // 高度必须用常数：取上一帧尺寸会与位置互相影响而抖动，背景框还会画出去一行。
         let mut base_h = props_panel_height(
             is_text || is_label,
             is_poly,
             self.props_more,
             a.from_pdf || self.annot.selected_ids().len() > 1,
         );
-        // 图片在「更多」里多一行"叠加方式"
         if self.props_more && is_image {
             base_h += 22.0;
         }
@@ -111,7 +105,6 @@ impl PdfApp {
         let mut open = true;
         let mut close = false;
 
-        // 半透明：能透出下面的图纸，又足够看清字（约 84% 不透明）
         let base = ctx.style_of(egui::Theme::from_dark_mode(self.theme_dark)).visuals.window_fill;
         let fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 214);
         let frame = egui::Frame::window(
@@ -204,7 +197,6 @@ impl PdfApp {
         is_cloud: bool,
         is_image: bool,
     ) {
-        // 行 1：描边色 · 填充开关 · 填充色 · 线型 · 线宽
         ui.horizontal(|ui| {
             let mut sc = egui::Color32::from_rgb(
                 self.annot.style.stroke[0],
@@ -281,7 +273,6 @@ impl PdfApp {
             }
         });
 
-        // 行 2：填充 α · 不透明度 · 字号 · 更多
         ui.horizontal(|ui| {
             if can_fill && self.annot.style.fill.is_some() {
                 let r = ui
@@ -324,7 +315,6 @@ impl PdfApp {
             }
         });
 
-        // 行 2.5：旋转角（度）
         {
             let mut deg = self
                 .annot
@@ -353,7 +343,6 @@ impl PdfApp {
             });
         }
 
-        // 行 2.6：图层顺序（叠在一起时谁压着谁）
         {
             ui.horizontal(|ui| {
                 ui.label("图层").on_hover_text(
@@ -372,7 +361,6 @@ impl PdfApp {
             });
         }
 
-        // 行 3：文字样式（仅文字/标签）
         if is_text {
             ui.horizontal(|ui| {
                 if ui
@@ -439,7 +427,6 @@ impl PdfApp {
             });
         }
 
-        // 行 3b：标签引线（仅标签）
         if is_label {
             ui.horizontal(|ui| {
                 let mut anchor = self.annot.style.label_anchor;
@@ -471,7 +458,6 @@ impl PdfApp {
             });
         }
 
-        // 更多
         if self.props_more {
             if is_image {
                 ui.horizontal(|ui| {
@@ -497,7 +483,7 @@ impl PdfApp {
                         )
                         .clicked()
                     {
-                        // 多选时只缩放"主选中"的那一个：三点定的是它的宽度
+                        // 多选时只缩放「主选中」那一个：三点定的是它的宽度。
                         if let Some(id) = self.annot.selected {
                             self.begin_scale_ref(id);
                         }
@@ -592,8 +578,6 @@ impl PdfApp {
                         self.annot.apply_style_to_selected();
                     }
                 }
-                // 描边的「叠加/滤色」是历史占位（只做近似调色，不是真混合），
-                // 已从 UI 移除；填充的真混合在「填充方式」里（正片叠底）。
                 if is_cloud
                     && num_cursor(&ui
                         .add_sized(egui::vec2(46.0, 20.0),
@@ -616,7 +600,7 @@ impl PdfApp {
             });
         }
 
-        // 折线/多边形：长度/面积直接显示在图形上（替代独立的测长/测面工具）
+        // 折线/多边形：长度/面积直接显示在图形上。
         if is_poly {
             ui.horizontal(|ui| {
                 let mut on = self.annot.style.show_measure;
@@ -662,7 +646,6 @@ impl PdfApp {
             });
         }
 
-        // 折线/多边形：节点与边的编辑
         if is_poly {
             let sub_edge = if let SubSel::Edge(e) = self.annot.sub {
                 Some(e)

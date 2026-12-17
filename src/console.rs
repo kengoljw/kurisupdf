@@ -1,4 +1,4 @@
-//! 控制台/日志相关（原 `main.rs` 里的 `mod console`，11.7 第十二批搬出）。
+//! 控制台/日志相关。
 
     #[cfg(all(windows, not(debug_assertions)))]
     mod imp {
@@ -35,12 +35,11 @@
 
         pub fn attach_parent() {
             unsafe {
-                // 句柄已经有效（从控制台启动，或被 PowerShell 重定向到管道）就不用管
                 if !invalid(GetStdHandle(STD_OUTPUT_HANDLE)) {
                     return;
                 }
                 if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
-                    return; // 没有父控制台（双击），安静退出
+                    return;
                 }
                 let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
                 let h = CreateFileW(
@@ -64,17 +63,13 @@
 
     #[cfg(not(all(windows, not(debug_assertions))))]
     mod imp {
-        /// debug 版本来就是命令行子系统，控制台现成的。
         pub fn attach_parent() {}
     }
 
     pub use imp::attach_parent;
 
-    /// 装一个"上一次机会"异常过滤器：崩的时候把异常码、出错地址、模块+偏移写进
-    /// `%TEMP%\kurisupdf-crash.log`，然后照常让系统处理。
-    ///
-    /// 为什么需要：pdfium 里的 `CHECK` 失败是直接 `__debugbreak()`，
-    /// 表现成"程序突然没了"，Rust 的 panic 钩子抓不到，release 版又没有控制台。
+    /// 装「上一次机会」异常过滤器：崩溃时把异常码/地址/模块+偏移写进 %TEMP%\kurisupdf-crash.log 再交给系统处理。
+    /// pdfium 的 CHECK 失败直接 __debugbreak()，Rust panic 钩子抓不到且 release 无控制台。
     pub fn install_crash_log() {
         #[cfg(windows)]
         {
@@ -104,7 +99,6 @@
                 fn RtlCaptureStackBackTrace(frames_to_skip: u32, frames_to_capture: u32, frames: *mut usize, hash: *mut u32) -> u16;
             }
 
-            /// 地址 → 「模块名+偏移」，崩了以后能看出是哪个 dll、哪一段。
             unsafe fn where_is(addr: usize) -> String {
                 let mut module: isize = 0;
                 if unsafe { GetModuleHandleExW(0x4, addr as *const u16, &mut module) } == 0
@@ -132,7 +126,7 @@
                     return EXCEPTION_CONTINUE_SEARCH;
                 }
                 let record = unsafe { &*(*info).record };
-                // 只看真正会弄死进程的那几类（C++ 异常之类每次都有一堆）
+                // 只看会终止进程的异常类型（C++ 异常较常见，不记录）。
                 const FATAL: [u32; 5] = [
                     0xc000_0005, // 访问冲突
                     0x8000_0003, // 断点（pdfium 的 CHECK 失败走这个）
@@ -144,7 +138,6 @@
                     return EXCEPTION_CONTINUE_SEARCH;
                 }
                 let addr = record.address as usize;
-                // 出错的地址属于哪个模块？（比只给一个地址有用得多）
                 let mut module: isize = 0;
                 let mut name = String::from("?");
                 let mut offset = 0usize;
@@ -167,7 +160,7 @@
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                // 调用栈：不看栈就不知道是"我们调用的方式不对"还是"它自己内部炸了"
+                // 调用栈：区分是调用方式问题还是 pdfium 内部崩溃。
                 let mut frames = [0usize; 40];
                 let n = unsafe { RtlCaptureStackBackTrace(0, 40, frames.as_mut_ptr(), std::ptr::null_mut()) };
                 let mut stack = String::new();
@@ -211,23 +204,16 @@
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 let _ = writeln!(f, "[unix {stamp}] {info}");
             }
-            // 有控制台（debug 版 / 命令行启动）时照旧打到 stderr
             eprintln!("{info}");
             default(info);
         }));
     }
 
-    /// 崩溃日志放哪（和 `install_crash_log` 里写的是同一个文件）。
     pub fn log_path() -> std::path::PathBuf {
         std::env::temp_dir().join("kurisupdf-crash.log")
     }
 
-    /// 当前进程里已经加载的同名模块，返回它们的完整路径。
-    ///
-    /// 为什么要有这个：一个进程里出现**两份 pdfium** 就是未定义行为——
-    /// 用 A 建出来的对象交给 B 的函数用，B 的全局表是空的，读出来是空指针，
-    /// 于是崩在 `pdfium.dll+0x…` 里一串莫名其妙的地方。T450 那次 0xc0000005
-    /// 就怀疑是这个。这里按文件名数一遍，有几份一目了然。
+    /// 返回当前进程已加载的同名模块路径（防止两份 pdfium 共存导致未定义行为崩溃）。
     #[cfg(windows)]
     pub fn loaded_modules_named(want: &str) -> Vec<String> {
         #[repr(C)]
@@ -294,8 +280,7 @@
         Vec::new()
     }
 
-    /// 打开崩溃日志。没有这个文件就先建一个空的——用户点了"查看日志"却没反应
-    /// 比看不到日志更让人困惑。
+    /// 打开崩溃日志；不存在先建空文件，避免「查看日志」无反应。
     pub fn open_log() -> bool {
         let path = log_path();
         if !path.exists() {
@@ -303,7 +288,6 @@
         }
         #[cfg(windows)]
         {
-            // 用记事本打开：不依赖用户装了别的编辑器
             std::process::Command::new("notepad")
                 .arg(&path)
                 .spawn()
@@ -345,10 +329,7 @@
         std::env::consts::OS.to_string()
     }
 
-    /// 把诊断文本里的个人路径与用户名脱敏：
-    /// 用户目录换成 `~`、临时目录换成 `%TEMP%`、用户名换成 `%USER%`。
-    /// 裸用户名只按独立词替换（前后不是字母/数字/下划线），
-    /// 避免短用户名 `li` 把 `line`/`include` 弄坏。
+    /// 诊断文本脱敏：用户目录→~、临时目录→%TEMP%、用户名→%USER%；裸用户名只按独立词替换，避免短名 li 破坏 line/include。
     pub fn redact_diagnostic_text(
         text: &str,
         home: Option<&str>,
@@ -366,7 +347,6 @@
                 out = out.replace(&v, "~");
             }
         }
-        // 通用 `C:\\Users\\<name>` 形式（可能来自日志里的其他路径）
         let mut cleaned = String::with_capacity(out.len());
         let bytes = out.as_bytes();
         let mut i = 0;
@@ -389,8 +369,7 @@
             let _ = bytes;
         }
         out = cleaned;
-        // 用户名只按独立词替换（R-3）：`user=alice` 这种能脱敏，
-        // 但 `li` 不会把 `line` / `include` 改成 `%USER%ne` / `inc%USER%ude`。
+        // 用户名只按独立词替换：user=alice 能脱敏，li 不会改坏 line/include。
         if let Some(u) = user.filter(|u| u.len() >= 2) {
             out = replace_standalone(&out, u, "%USER%");
         }
@@ -430,7 +409,6 @@
         out
     }
 
-    /// 诊断报告脱敏版本（读取当前用户环境）。
     fn redact_current_user(text: &str) -> String {
         let home = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
@@ -447,10 +425,7 @@
         )
     }
 
-    /// 诊断报告：用户出问题时点一下就能把这一份发出去，不用自己找日志。
-    ///
-    /// 只放**判断问题必需**的东西：版本、系统、内存档位、pdfium 在哪/几份、
-    /// 有没有崩溃记录。不放文件内容、不放路径以外的任何用户数据。
+    /// 诊断报告脱敏版：只放判断问题必需的信息（版本/系统/内存/pdfium 位置/崩溃记录），不放文件内容或多余用户数据。
     pub fn diagnostic_report(pixels_per_point: f32) -> String {
         let raw = diagnostic_report_inner(pixels_per_point);
         redact_current_user(&raw)
@@ -532,7 +507,7 @@
 mod tests {
     use super::redact_diagnostic_text;
 
-    /// R-3 回归：短用户名不能当普通子串全局替换，但路径里的用户名仍要脱敏。
+    /// 回归：短用户名不能当普通子串全局替换，但路径里的用户名仍要脱敏。
     #[test]
     fn redact_keeps_words_but_masks_user_paths() {
         let text = "include line file\nC:\\Users\\li\\notes.txt\n";

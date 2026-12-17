@@ -1,20 +1,10 @@
-//! Windows 标题栏（窗口栏）着色。
-//!
-//! 系统标题栏默认是跟随系统主题的灰白色，和浅栗色界面拼在一起很割裂。
-//! Windows 11 22H2+ 允许用 DWM 直接改标题栏颜色（`DWMWA_CAPTION_COLOR`），
-//! 这里就调它；老系统上调用会失败，标题栏保持系统默认，不影响功能。
-//!
-//! 拿到 HWND 的办法：枚举本进程的所有顶层可见窗口。eframe 0.38 没把窗口句柄
-//! 暴露出来，但"本进程的顶层窗口"只有我们自己，够用了。
+//! 系统标题栏（窗口栏）着色。
+//! Win11 22H2+ 用 DWMWA_CAPTION_COLOR 改色，老系统调用失败保持系统默认。
+//! 枚举本进程顶层可见窗口取 HWND（eframe 未暴露句柄）。
 
 #![allow(dead_code)]
 
-/// 给窗口栏上色；返回是否成功。
-///
-/// 两条路：
-/// 1. Windows 11：`DWMWA_CAPTION_COLOR`（正规做法，能连文字色一起改）
-/// 2. Windows 10：`SetWindowCompositionAttribute` + `ACCENT_ENABLE_GRADIENT`
-///    （未公开但稳定，很多软件用它给标题栏上色）
+/// 给窗口栏上色；Win11 用 DWMWA_CAPTION_COLOR，老系统保持默认；返回是否成功。
 #[cfg(target_os = "windows")]
 pub fn tint(fill: (u8, u8, u8), text: (u8, u8, u8)) -> bool {
     let Some(hwnd) = our_window() else {
@@ -29,18 +19,11 @@ pub fn tint(fill: (u8, u8, u8), text: (u8, u8, u8)) -> bool {
     if win11 {
         return true;
     }
-    // Win10：**不再**扩展 DWM 边框（2026-12-10 修）。
-    //
-    // 原来这里调 `DwmExtendFrameIntoClientArea(hwnd, -1)` + accent 渐变，把 DWM 帧
-    // 扩到整个客户区。Win10 上系统会在客户区顶上**再画一条标题栏**，同时把整块客户区
-    // 按非客户区做命中测试 —— 表现就是「两个标题栏 + 点命令要歪着点」。
-    // 我们自己已经画了标题栏（egui），这里什么都不做即可：窗口本来就是
-    // `decorations(false)` 的无边框窗口，标题栏颜色保持主题色，不影响功能。
+    // Win10 不再扩展 DWM 边框（会让系统再画一条标题栏并歪着命中测试）；窗口本身无边框、egui 自绘标题栏即可。
     let _ = (hwnd, cap, fg);
     false
 }
 
-/// 取屏幕上某一点的颜色（核对标题栏是否真的变色了）。
 #[cfg(target_os = "windows")]
 pub fn sample_pixel(x: i32, y: i32) -> Option<(u8, u8, u8)> {
     #[link(name = "gdi32")]
@@ -68,7 +51,6 @@ pub fn sample_pixel(_x: i32, _y: i32) -> Option<(u8, u8, u8)> {
     None
 }
 
-/// 窗口在屏幕上的矩形（`left, top, right, bottom`），用于截图核对。
 #[cfg(target_os = "windows")]
 pub fn window_rect() -> Option<(i32, i32, i32, i32)> {
     let hwnd = our_window()?;
@@ -77,7 +59,6 @@ pub fn window_rect() -> Option<(i32, i32, i32, i32)> {
     (ok != 0).then_some((r[0], r[1], r[2], r[3]))
 }
 
-/// 读回当前窗口栏颜色（验证用）。返回 `(填充, 文字)` 的 RGB。
 #[cfg(target_os = "windows")]
 pub fn current_colors() -> Option<((u8, u8, u8), (u8, u8, u8))> {
     let hwnd = our_window()?;
@@ -193,12 +174,11 @@ mod imp {
                 return 1;
             }
             ctx.found = hwnd;
-            0 // 停止
+            0
         }
     }
 }
 
-/// 诊断用：枚举本进程顶层窗口的细节。
 #[cfg(target_os = "windows")]
 pub fn debug_windows() -> Vec<String> {
     struct Collect {
@@ -257,7 +237,6 @@ fn our_window() -> Option<imp::Handle> {
         imp::EnumWindows(imp::enum_cb, &mut search as *mut imp::Search as isize);
     }
     if search.found.is_null() {
-        // 退路：按标题找（标题是唯一的 "KURISUpdf"）
         let title: Vec<u16> = "KURISUpdf\0".encode_utf16().collect();
         let h = unsafe { imp::FindWindowW(std::ptr::null(), title.as_ptr()) };
         if !h.is_null() {
@@ -268,8 +247,7 @@ fn our_window() -> Option<imp::Handle> {
     (!search.found.is_null()).then_some(search.found)
 }
 
-/// Win10 的标题栏上色：ACCENT_ENABLE_GRADIENT(1) + 指定颜色。
-///
+/// Win10 标题栏上色：ACCENT_ENABLE_GRADIENT + 指定颜色。
 /// # Safety
 /// `hwnd` 必须是本进程的窗口句柄。
 #[cfg(target_os = "windows")]
@@ -289,7 +267,7 @@ unsafe fn accent_gradient(hwnd: imp::Handle, color: u32) -> bool {
     }
     let f: SetWindowCompositionAttribute = std::mem::transmute(sym);
     let mut policy = imp::AccentPolicy {
-        state: 1, // ACCENT_ENABLE_GRADIENT
+        state: 1,
         flags: 0,
         // 0xAABBGGRR：A 必须给 0xFF，否则会被当成"半透明叠在黑底上"，标题栏发黑
         gradient_color: 0xFF00_0000 | color,

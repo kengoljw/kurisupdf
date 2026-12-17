@@ -1,7 +1,4 @@
 //! 键盘快捷键、工具栏命令分发、画布右键菜单。
-//!
-//! 从 `main.rs` 搬出来的第四阶段。三者是同一件事的三个入口（都用 `Cmd`），
-//! 放一起以后加命令只改这一处。
 
 use crate::icons;
 use kurisupdf::layout;
@@ -26,11 +23,9 @@ impl PdfApp {
                 self.copy_annots();
             }
         }
-        // 粘贴标注
         if self.shortcuts.matches(ctx, Action::Paste) {
             self.paste_annots();
         }
-        // 全选我的标注
         if self.shortcuts.matches(ctx, Action::SelectAll) {
             self.annot.selected = None;
             self.annot.multi = self
@@ -43,7 +38,6 @@ impl PdfApp {
             let n = self.annot.multi.len();
             self.toast(format!("已选中 {n} 个标注"));
         }
-        // 打开 / 另存为 / 保存 / 关闭标签
         if self.shortcuts.matches(ctx, Action::Open) {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("PDF 文档", &["pdf"])
@@ -58,7 +52,6 @@ impl PdfApp {
         if self.shortcuts.matches(ctx, Action::CloseTab) && !self.tabs.is_empty() {
             self.close_tab(self.active_tab);
         }
-        // 切换标签页
         let next_tab = self.shortcuts.matches(ctx, Action::NextTab);
         let prev_tab = self.shortcuts.matches(ctx, Action::PrevTab);
         if (next_tab || prev_tab) && self.tabs.len() > 1 {
@@ -77,22 +70,18 @@ impl PdfApp {
             self.pending_pick = None;
             self.calib_first = None;
             self.show_help = false;
-            // 取消两点/多点草稿（含等待第二次点击的矩形/椭圆/线/箭头）
             self.annot.draft = None;
             self.drag = None;
             self.annot.clear_selection();
             self.pick_list = None;
             self.pick_press = None;
         }
-        // 帮助浮层
         if self.shortcuts.matches(ctx, Action::Help) {
             self.show_help = !self.show_help;
         }
-        // 保存
         if self.shortcuts.matches(ctx, Action::Save) {
             self.save_all();
         }
-        // 原地复制一份选中标注
         if self.shortcuts.matches(ctx, Action::Duplicate) {
             self.duplicate_selected();
         }
@@ -139,7 +128,6 @@ impl PdfApp {
         // 三种浏览模式（G / H / F 默认，可在自定义快捷键里改）
         self.apply_mode_keys(ctx);
 
-        // Delete 删除当前选中顶点
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             if matches!(self.annot.sub, SubSel::Vertex(_)) {
                 self.delete_selected_vertex();
@@ -195,7 +183,6 @@ impl PdfApp {
             }
             self.clamp_scroll(vh);
 
-            // 同步 page_index 为当前视口顶部所在页
             self.page_index = layout::page_at_scroll(
                 &self.page_dims,
                 self.scale,
@@ -246,7 +233,6 @@ impl PdfApp {
         if zero {
             self.set_scale(1.0);
         }
-        // 可自定义的缩放 / 视图快捷键
         if self.shortcuts.matches(ctx, Action::ZoomIn) {
             self.zoom_at(1.2, None, egui::Pos2::ZERO);
         }
@@ -295,7 +281,7 @@ impl PdfApp {
         }
     }
 
-    /// 画布右键菜单的内容（抽出来是为了能单独预览/测试，避免菜单项和动作脱节）。
+    /// 画布右键菜单内容（抽出便于预览/测试，避免项与动作脱节）。
     pub(crate) fn canvas_menu_ui(&mut self, ui: &mut egui::Ui) {
                 ui.set_min_width(190.0);
                 ui.label(egui::RichText::new("模式").small().weak());
@@ -434,7 +420,6 @@ impl PdfApp {
         ));
     }
 
-    /// 有没有任何标签存在未保存的页面改动。
     pub(crate) fn any_pdf_dirty(&self) -> bool {
         self.working.as_ref().map(|w| w.dirty).unwrap_or(false)
             || self.forms_dirty
@@ -452,7 +437,6 @@ impl PdfApp {
         }
     }
 
-    /// 关窗口前要不要问一句。
     pub(crate) fn any_unsaved(&self) -> bool {
         needs_close_confirm(self.doc.is_some(), self.annotations_pending(), self.any_pdf_dirty())
     }
@@ -581,8 +565,7 @@ impl PdfApp {
             }
             TKind::Zoom => {
                 let has_doc = self.doc.is_some();
-                // 提示里说清"现在这块是区域图还是整页图"：
-                // 深度放大时如果区域渲染被关掉，画面就只能按整页上限拉伸，看着"不重绘"
+                // 提示写明当前是区域图还是整页图（区域渲染被关时画面只能拉伸整页图）。
                 let mut tip = "缩放（Ctrl+滚轮、Ctrl+= / Ctrl+-）".to_string();
                 let deep = self.doc.is_some() && self.deep_zoom(self.page_index);
                 if deep && self.region_unavailable {
@@ -648,7 +631,6 @@ impl PdfApp {
                         .desired_width(140.0),
                 )
                 .on_hover_text("回车跳到下一个，Esc 清除");
-                // TextEdit 变化后由 trigger_search 触发检索
                 if self.search.pending {
                     ui.label(
                         egui::RichText::new("搜索中…")
@@ -859,9 +841,7 @@ impl PdfApp {
     pub(crate) fn run_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
         match cmd {
             Cmd::Open => {
-                // 对话框放后台线程：阻塞式 pick_file() 会把当前这一帧卡住，
-                // 窗口在最大化过渡/对话框抢焦点时就会停在一张残帧上
-                // （用户看到标题栏空白、按钮只露出半截）。
+                // 对话框放后台线程：阻塞式 pick_file() 会把当前帧卡住，窗口停在残帧上。
                 if self.open_dialog_rx.is_none() {
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.open_dialog_rx = Some(rx);

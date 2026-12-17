@@ -1,4 +1,4 @@
-//! 标签页与打开/换底图/页面尺寸与自带标注懒加载（11.7 第九批搬出）。
+//! 标签页与打开/换底图/页面尺寸与自带标注懒加载。
 
 use crate::{
     annotations, diag, pdfguard, scale_mode_from_desc, search, sidebar, textsel, DocState, PwdDialog,
@@ -10,8 +10,7 @@ use kurisupdf::mem;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// 文档状态的唯一字段清单：take 和 put 都由这一份列表生成，
-/// 新增字段只需改这一处，不会出现「换出/换入漏一边」的跨标签串状态。
+/// 文档状态的唯一字段清单：take/put 都由它生成，新增字段只改这一处，避免跨标签串状态。
 macro_rules! doc_state_fields {
     ( $( $field:ident $(=> $take:expr)? ),* $(,)? ) => {
         fn take_doc_fields(&mut self) -> DocState {
@@ -76,7 +75,6 @@ impl PdfApp {
             .unwrap_or_else(|| "未命名".to_string())
     }
 
-    /// 把当前活动的文档状态收进标签里（若它正"活着"）。
     pub(crate) fn park_active_tab(&mut self) {
         if self.tabs.is_empty() || self.active_tab >= self.tabs.len() {
             return;
@@ -88,12 +86,11 @@ impl PdfApp {
         self.tabs[self.active_tab].state = Some(s);
     }
 
-    /// 把 `self` 里的文档字段整体取出。
+    /// 把当前文档字段整体取出/装回 self。
     pub(crate) fn take_doc_state(&mut self) -> DocState {
         self.take_doc_fields()
     }
 
-    /// 把一份文档状态装回 `self`。
     pub(crate) fn put_doc_state(&mut self, d: DocState) {
         self.put_doc_fields(d);
         // 换了文档：旧的在途请求作废，浮动窗位置也重算
@@ -111,7 +108,6 @@ impl PdfApp {
         }
     }
 
-    /// 清空文档相关的字段（不碰标签列表）。
     pub(crate) fn reset_doc_state(&mut self) {
         let empty = DocState {
             doc: None,
@@ -155,7 +151,6 @@ impl PdfApp {
         self.put_doc_state(empty);
     }
 
-    /// 启动时用命令行参数打开（第一个标签页）。
     pub(crate) fn open_initial(&mut self, path: &std::path::Path, ctx: &egui::Context) {
         self.tabs.push(Tab {
             title: Self::tab_title(path),
@@ -187,7 +182,6 @@ impl PdfApp {
         self.open_pdf(path, ctx);
     }
 
-    /// 切到第 i 个标签页。
     pub(crate) fn switch_tab(&mut self, i: usize) {
         if i >= self.tabs.len() || i == self.active_tab && self.tabs[i].state.is_none() {
             return;
@@ -228,7 +222,7 @@ impl PdfApp {
         self.close_tab_now(i);
     }
 
-    /// 真正关掉标签（顺手删掉它的临时镜像）。
+    /// 真正关掉标签并删除临时镜像。
     pub(crate) fn close_tab_now(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
@@ -270,8 +264,7 @@ impl PdfApp {
     }
 
     pub(crate) fn open_pdf(&mut self, path: &std::path::Path, ctx: &egui::Context) {
-        // 主线程绝不等 PDFium 锁：后台整页渲染/缩略图可能正占着几秒到几十秒。
-        // 拿不到锁就记下来，下一帧再试（界面继续刷新，状态栏告诉用户在等）。
+        // 主线程绝不等 PDFium 锁：拿不到锁就记下，下一帧再试，界面继续刷新。
         let Some(open_guard) = pdfguard::try_lock() else {
             self.pending_open = Some(path.to_path_buf());
             self.status = "正在打开：等后台渲染让出…".to_owned();
@@ -302,7 +295,6 @@ impl PdfApp {
         self.save_path = None;
         self.save_dirty = None;
         // 项目文件（标注 + 比例尺）：与 PDF 同目录的 <同名>.kurisu.json
-        // 也认旧的 <同名>.scrib.json，老用户的标注不会丢
         if let Some(dir) = path.parent() {
             if let Some(stem) = path.file_stem() {
                 let proj = dir.join(format!("{}.kurisu.json", stem.to_string_lossy()));
@@ -328,7 +320,6 @@ impl PdfApp {
                         self.save_path = Some(proj);
                     }
                     Err(e) => {
-                        // 没有项目文件是常态，不必吵
                         if !e.contains("os error 2") && !e.contains("找不到") {
                             // 坏文件先改名留存，否则随后的 autosave 会把它直接覆盖掉
                             match crate::app_files::backup_corrupt_sidecar(&proj) {
@@ -345,7 +336,6 @@ impl PdfApp {
             }
         }
         phase("侧车+比例尺", &mut mark);
-        // 比例尺来源决定设置面板里选中哪一种方式
         self.scale_mode = scale_mode_from_desc(&self.annot.scale.desc);
         // 面板里显示的 1:N 要跟真实比例尺一致（侧车/标定过的文件也要对上）
         self.scale_ratio = (self.annot.scale.mm_per_pt / (25.4 / 72.0)).max(0.01);
@@ -358,16 +348,14 @@ impl PdfApp {
             return;
         };
 
-        // 加密 PDF 用记着的密码开；没密码就弹输入框。
-        // 只扫文件尾部：以前这里是 lopdf 整份解析，A0 图纸要几百毫秒
+        // 只扫文件尾部（整份解析会让 A0 图纸慢几百毫秒）。
         let encrypted = kurisupdf::pdfedit::looks_encrypted(path);
         phase("加密检查", &mut mark);
         let pwd = self.password.clone();
         match pdfium.load_pdf_from_file(path, pwd.as_deref()) {
             Ok(doc) => {
                 phase("pdfium 打开", &mut mark);
-                // 内存工作副本延迟创建：打开时解析整份 PDF 要几百毫秒，
-                // 而大多数时候用户只是看，不会改页面
+                // 内存工作副本延迟创建：解析整份 PDF 要几百毫秒，多数时候只是查看。
                 self.working = None;
                 self.forms.clear();
                 self.forms_loaded = false;
@@ -375,9 +363,7 @@ impl PdfApp {
                 self.form_selected = None;
                 self.page_count = doc.pages().len() as usize;
 
-                // 页面尺寸：**只问第一页**，其余先按第一页填。
-                // 图纸集几乎所有页同尺寸；真翻过去时再取准确的（ensure_page_dims）。
-                // 全量取一遍会让 pdfium 逐页解析内容流，大图纸要好几百毫秒。
+                // 页面尺寸只问第一页，其余先按第一页填；翻过去时再取准确值，避免逐页解析内容流。
                 self.page_dims.clear();
                 self.dims_rev = self.dims_rev.wrapping_add(1);
                 let first = match doc.pages().get(0) {
@@ -422,9 +408,7 @@ impl PdfApp {
                 self.sidebar.set_document(&doc, self.page_count, ctx);
                 phase("侧栏(书签/缩略图初始化)", &mut mark);
                 self.search.reset();
-                // PDF 自带的标注**只读当前页**：逐页读会触发 pdfium 解析每页的
-                // 内容流，20 页的图纸就是 600ms 起步（大图纸打开慢的主因）。
-                // 其余页在真正显示时再补读（见 collect_render）。
+                // PDF 自带标注只懒加载当前页：逐页读会触发解析内容流；其余页显示时再补读。
                 self.annot.items.clear();
                 self.pdf_annots_scanned.clear();
                 self.scan_page_annots(&doc, 0);
@@ -459,16 +443,8 @@ impl PdfApp {
         diag::stage("界面主循环");
     }
 
-    /// 替换底图：换一份 PDF 当底图，**标注留在原地**。
-    ///
-    /// 图纸改版的日常：新版图出来了，自己画的批注、序号、测量不想重画一遍。
-    ///
-    /// 刻意不做的事：
-    /// - 不读新文件的侧车（那会把当前标注顶掉）
-    /// - 不动当前页、缩放、偏移（用户正看着的那一处不该跳走）
-    /// - 不动 `saved_hash`（标注内容没变，还是"已保存"状态）
-    ///
-    /// 尺寸对不上必须说话：标注按 PDF 点存，底图一缩整体错位，而且错得很"像那么回事"。
+    /// 替换底图：换一份 PDF 当底图，标注留在原地；不读新侧车、不动页/缩放/偏移和 saved_hash。
+    /// 尺寸对不上必须提示：标注按 PDF 点存，底图缩放会整体错位。
     pub(crate) fn replace_base(&mut self, path: &std::path::Path, ctx: &egui::Context) {
         let Some(pdfium) = self.pdfium else {
             self.toast("PDFium 未绑定");
@@ -519,7 +495,6 @@ impl PdfApp {
             .unwrap_or(false);
 
         drop(guard);
-        // ---- 从这里开始换：只动"底图"这一侧 ----
         self.doc_path = Some(path.to_path_buf());
         self.working = None; // 内存工作副本必须重建，否则 Ctrl+S 存的是旧页
         self.forms.clear();
@@ -587,10 +562,7 @@ impl PdfApp {
         self.request_render();
     }
 
-    /// 取某页的**准确**尺寸（懒加载：打开时只问过第一页，其余按第一页估）。
-    ///
-    /// 全量问一遍会让 pdfium 逐页解析内容流——20 页的密集图纸要 600ms 以上，
-    /// 这正是"打开图纸有点慢"的主因。
+    /// 取某页准确尺寸（懒加载；全量查询会让 pdfium 逐页解析内容流，拖慢打开）。
     pub(crate) fn ensure_page_dims(&mut self, page: usize) {
         if page >= self.page_count || self.dims_known.get(page).copied().unwrap_or(false) {
             return;

@@ -1,14 +1,5 @@
-//! 整页渲染结果的磁盘缓存。
-//!
-//! **为什么**：密集图纸（K7 那张第 2 页有 48 万个绘图对象）用 PDFium 渲一遍要
-//! 4~5 秒，这是库本身的成本，进程内没法再压。但同一份图纸用户一天要开很多次，
-//! 窗口大小基本不变——同一页、同一宽度渲出来的位图完全一样，没理由每次重算。
-//!
-//! 收在这里的图是**底图**（不含注释；注释由界面另画），所以批注改了也不用失效；
-//! key 里带文件路径 + 修改时间 + 大小 + 页码 + 宽度，文件被改过自然就换了 key。
-//!
-//! 格式：`KPC1` + u32 宽 + u32 高 + RGBA8 像素。直接读裸像素，比 PNG 解码快，
-//! 1191×842 一页 4 MB；目录超过 [`MAX_BYTES`] 就按修改时间删最旧的。
+//! 整页渲染结果的磁盘缓存（底图，不含注释）；key 含路径+修改时间+大小+页码+宽度。
+//! 格式：`KPC1` + u32 宽 + u32 高 + RGBA8；目录超限按修改时间删最旧的。
 
 #![allow(dead_code)]
 
@@ -63,8 +54,7 @@ pub fn load(path: &Path) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied([w, h], &data[HEADER..]))
 }
 
-/// 落盘放到单独一条线程：写 4 MB 的位图在机械盘+杀毒扫描下可能要几百毫秒，
-/// 渲染线程不能为了存缓存把刚渲好的图晚交给界面。
+/// 落盘放到单独线程，避免写文件阻塞渲染线程交付界面。
 static WRITER: OnceLock<mpsc::Sender<(PathBuf, ColorImage)>> = OnceLock::new();
 
 fn writer() -> &'static mpsc::Sender<(PathBuf, ColorImage)> {
@@ -82,7 +72,7 @@ fn writer() -> &'static mpsc::Sender<(PathBuf, ColorImage)> {
     })
 }
 
-/// 交给写线程（图像会克隆一份，4 MB 内存拷贝，1 ms 量级）。
+/// 交给写线程（会克隆一份图像，约 4 MB）。
 pub fn store(path: PathBuf, img: &ColorImage) {
     let _ = writer().send((path, img.clone()));
 }
@@ -100,7 +90,7 @@ fn write_one(path: &Path, img: &ColorImage) {
         let [r, g, b, a] = p.to_array();
         data.extend_from_slice(&[r, g, b, a]);
     }
-    // 先写临时文件再改名：中途被杀不会留下半张图（半张图会被当成命中）
+    // 先写临时文件再改名：中途失败不会留下半张图（否则会被当成命中）
     let tmp = path.with_extension("kpc.tmp");
     if std::fs::write(&tmp, &data).is_ok() {
         let _ = std::fs::rename(&tmp, path);
@@ -140,8 +130,7 @@ fn prune(dir: &Path) {
         }
     }
 }
-/// 流式写入：边渲边把横条写进 `.tmp`，全部写完再原子改名（11.3）。
-/// 中途失败/放弃时 `Drop` 会删掉 `.tmp`，磁盘缓存里不会留半张图。
+/// 流式写入：边渲边写 `.tmp`，完成后原子改名；失败或 `Drop` 时删除 `.tmp`。
 pub struct StripWriter {
     tmp: PathBuf,
     final_path: PathBuf,
@@ -257,7 +246,7 @@ mod strip_writer_tests {
         let a = ColorImage::filled([4, 2], eframe::egui::Color32::WHITE);
         let b = ColorImage::filled([4, 4], eframe::egui::Color32::from_rgb(1, 2, 3));
         assert!(w.append(0, &a));
-        // 跳行要拒绝并让整个 writer 失效（不会写出错位图）
+        // 跳行则整个 writer 失效，避免写出错位图
         let bad = ColorImage::filled([4, 2], eframe::egui::Color32::BLACK);
         assert!(!w.append(4, &bad));
         drop(w);

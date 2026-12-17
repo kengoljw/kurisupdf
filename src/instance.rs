@@ -1,14 +1,10 @@
-//! 单实例 + 文件交接 + 可选的 .pdf 文件关联（12.7）。
-//!
-//! 绿色版默认不写注册表：只有用户在菜单里主动点了「关联 .pdf」才会写当前用户
-//! （`HKCU\Software\Classes`）下的 ProgID 与 `.pdf` 默认值，取消关联时会尽量还原。
+//! 单实例 + 文件交接 + 可选 .pdf 文件关联。
+//! 绿色版默认不写注册表：只有用户主动点「关联 .pdf」才写 HKCU\Software\Classes，取消时尽量还原。
 
 use std::path::{Path, PathBuf};
 
-/// 文件关联用的 ProgID。
 pub const PROGID: &str = "KURISUpdf.pdf";
 
-// ===== 单实例：命名互斥体 =====
 
 #[cfg(windows)]
 mod win {
@@ -20,8 +16,7 @@ mod win {
     }
 }
 
-/// 尝试成为唯一实例。返回 `true` 表示当前进程是第一个实例；
-/// 返回 `false` 表示已有实例在跑（调用方应把文件交过去然后退出）。
+/// 尝试成为唯一实例：true=第一个实例，false=已有实例在跑（调用方应交接文件后退出）。
 pub fn acquire_single_instance() -> bool {
     acquire_named_mutex("Local\\KURISUpdf_SingleInstance")
 }
@@ -51,7 +46,6 @@ pub fn acquire_named_mutex(mutex_name: &str) -> bool {
     }
 }
 
-// ===== 文件交接：临时目录里的 .open 文件 =====
 
 /// 第二次启动把要打开的文件放这个目录，已开窗口轮询取走。
 pub fn inbox_dir() -> PathBuf {
@@ -100,15 +94,12 @@ pub fn take_inbox() -> Vec<PathBuf> {
     take_inbox_from(&inbox_dir())
 }
 
-/// 交接内容必须是一个本地盘上的 .pdf 绝对路径，长度 ≤ 520。
-/// 拒绝 UNC / 设备路径：网络共享路径会让 `Path::exists()` 发 SMB，
-/// 在同用户目录下泄露 NTLM 信息。
+/// 交接内容必须是本地盘绝对 .pdf 路径（≤520）；拒绝 UNC/设备路径，避免 SMB 泄露 NTLM。
 pub fn valid_handoff_path(s: &str) -> Option<PathBuf> {
     let s = s.trim();
     if s.is_empty() || s.len() > 520 {
         return None;
     }
-    // Windows: 只接受本地盘符绝对路径；UNC / 设备路径 / 相对路径一律拒。
     #[cfg(windows)]
     {
         let b = s.as_bytes();
@@ -152,7 +143,6 @@ pub fn take_inbox_from(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// 有没有待交接的文件（给后台监听线程判断要不要唤醒 UI）。
 pub fn inbox_has_files() -> bool {
     inbox_has_files_at(&inbox_dir())
 }
@@ -166,7 +156,6 @@ pub fn inbox_has_files_at(dir: &Path) -> bool {
     })
 }
 
-// ===== 可选的文件关联（只在用户点菜单时写 HKCU） =====
 
 fn reg(args: &[String]) -> Result<String, String> {
     let out = std::process::Command::new("reg")
@@ -180,7 +169,6 @@ fn reg(args: &[String]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// 读某个键的默认值（REG_SZ）。读不到返回空串。
 fn query_default(key: &str) -> String {
     let Ok(out) = reg(&[
         "query".to_owned(),
@@ -242,7 +230,6 @@ pub fn associate_commands(exe: &Path) -> Vec<Vec<String>> {
 }
 
 pub fn associate_pdf(exe: &Path) -> Result<(), String> {
-    // 记住原来的 .pdf 默认值（如果本来不是我们）
     let prev = query_default("HKCU\\Software\\Classes\\.pdf");
     if !prev.trim().is_empty() && prev.trim() != PROGID {
         let _ = std::fs::write(backup_path(), prev.trim());
@@ -253,7 +240,6 @@ pub fn associate_pdf(exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 取消本程序做的 .pdf 关联；尽量恢复关联前的默认值。
 pub fn unassociate_pdf() -> Result<(), String> {
     let cur = query_default("HKCU\\Software\\Classes\\.pdf");
     if cur.trim() == PROGID {
@@ -336,7 +322,7 @@ mod tests {
         assert!(acquire_named_mutex(&name), "第一次应成功");
         assert!(!acquire_named_mutex(&name), "第二次应发现已有实例");
     }
-    /// P1-3 回归：UNC / 非 pdf / 超长交接内容被拒，正确本地路径放行。
+    /// 回归：UNC / 非 pdf / 超长交接内容被拒，正确本地路径放行。
     #[test]
     fn handoff_path_validation() {
         assert!(valid_handoff_path(r"\\attacker\share\x.pdf").is_none());

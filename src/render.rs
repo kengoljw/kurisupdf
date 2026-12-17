@@ -1,12 +1,5 @@
-//! 后台渲染线程 + 请求通道。
-//!
-//! 主线程通过 `request_batch(...)` 发起一批渲染请求（单页或连续模式的多页），
-//! `poll()` 取回结果。渲染在独立线程执行，主线程（UI）不被大图渲染阻塞。
-//!
-//! 特性：
-//! - 队列里只保留**最新批次**，中间过期批次直接丢弃（快速缩放/滚动不堆积）。
-//! - 批内所有页都会被渲染（连续模式需要同时渲染多个可见页）。
-//! - `set_doc` 切换文档后，旧的渲染请求作废。
+//! 后台渲染线程 + 请求通道：主线程发批次、`poll()` 取结果，渲染在独立线程执行。
+//! 队列只保留最新批次，批内所有页都会渲染；`set_doc` 切换文档后旧请求作废。
 
 use eframe::egui;
 use crate::pdfffi::{PdfFfi, Region};
@@ -27,9 +20,7 @@ pub struct RenderReq {
     pub region: Option<Region>,
 }
 
-/// 区域渲染需要的额外信息：dll 路径、PDF 路径、密码。
-///
-/// 区域渲染走自己的 FFI 文档句柄（`pdfffi`），所以要再打开一次文件。
+/// 区域渲染额外信息：dll 路径、PDF 路径、密码（区域渲染走独立 FFI 文档句柄）。
 #[derive(Clone)]
 pub struct RegionSrc {
     pub dll: PathBuf,
@@ -41,12 +32,11 @@ enum RenderCmd {
     SetDoc(Arc<PdfDocument<'static>>),
     SetSrc(RegionSrc),
     Batch(Vec<RenderReq>),
-    /// 预热：提前把某一页的 `FPDF_LoadPage` 做掉（不渲染）。
-    /// 密集图纸上一页要 400ms，翻到它时才付这笔钱就是明显一顿。
+    /// 预热：提前做掉某页的 `FPDF_LoadPage`（不渲染）；密集图纸约 400ms。
     Warm(usize),
 }
 
-/// 整页流式渲染的一条横条已经渲好（11.3）：`y` 是它在整页纹理里的像素起点。
+/// 整页流式渲染的一条横条已渲好：`y` 是它在整页纹理里的像素起点。
 pub struct RenderProgress {
     pub y: i32,
     pub total_h: i32,
@@ -59,9 +49,9 @@ pub struct RenderResult {
     pub gen: u64,
     /// 与请求一一对应：这块图覆盖页面的哪个区域
     pub region: Option<Region>,
-    /// 请求被更新的批次顶掉了（不是渲染失败）：主线程只清在途标记，不做失败处理
+    /// 请求被更新批次顶掉了（非渲染失败）：主线程只清在途标记。
     pub cancelled: bool,
-    /// 渲染成功时的位图；失败时为 `None`（主线程据此清除在途标记，允许重试）。
+    /// 渲染成功时的位图；失败时为 `None`。
     pub image: Option<egui::ColorImage>,
     /// 整页是流式分条送来的：横条已经通过 `progress` 陆续发过，最终这条只是"完成了"。
     pub streamed: bool,
@@ -74,7 +64,7 @@ pub struct Renderer {
     result_rx: mpsc::Receiver<RenderResult>,
     /// 在途请求数：>0 说明还有活，UI 要持续刷新（否则"看起来卡住"）
     busy: Arc<AtomicUsize>,
-    /// 每次发新批次 +1：渲染线程据此判断"正在渲的这一页是否已被顶掉"
+    /// 每次发新批次 +1：渲染线程据此判断正在渲的页是否已被顶掉
     req_gen: Arc<AtomicU64>,
     /// 渲染线程启动失败的原因（None = 正常）
     spawn_failed: Option<String>,
@@ -123,8 +113,7 @@ impl Renderer {
         }
     }
 
-    /// 发起一批渲染请求。批内所有页都会被渲染。
-    /// 空闲时预热某一页（只建页面句柄，不渲染）。
+    /// 发起一批渲染请求。批内所有页都会渲染；空闲时会预热指定页。
     pub fn warm_page(&self, page: usize) {
         let _ = self.cmd_tx.send(RenderCmd::Warm(page));
     }
@@ -189,8 +178,7 @@ fn fail_page() -> Option<usize> {
     std::env::var("KURISU_FAIL_PAGE").ok()?.trim().parse().ok()
 }
 
-/// 把一批被顶掉的请求以"已取消"回传：主线程据此清掉在途标记（`requested`/`region_requested`），
-/// 也让 `busy` 计数保持平衡。否则每顶掉一批就漏掉一次递减 → `is_busy()` 永远为真 → 界面永不空闲。
+/// 把被顶掉的请求以"已取消"回传，让主线程清掉在途标记并保持 `busy` 计数平衡。
 fn cancel_reqs(tx: &mpsc::Sender<RenderResult>, reqs: Vec<RenderReq>) {
     for r in reqs {
         let _ = tx.send(RenderResult {
@@ -217,8 +205,7 @@ fn render_loop(
     let mut src: Option<RegionSrc> = None;
     let mut ffi: Option<PdfFfi> = None;
     let mut ffi_failed = false;
-    // 区域请求和整页请求**分开挂起**：以前只保留最新一批，谁后发谁把对方顶掉，
-    // 于是"缩放后区域图永远等不到"。
+    // 区域请求和整页请求分开挂起，避免互相顶掉（否则缩放后区域图永远等不到）
     let mut pending_region: Vec<RenderReq> = Vec::new();
     let mut pending_full: Vec<RenderReq> = Vec::new();
 
@@ -250,18 +237,15 @@ fn render_loop(
             }
         }
 
-        // 预热放在批次**之后**处理（先干用户要的活），而且只在后台空闲时做：
-        // 一页的 `FPDF_LoadPage` 要 400ms，正忙着的时候做等于和用户抢锁。
-        // 这一页已经在待渲染队列里：渲染本身会 LoadPage，预热等于再抢一次锁
+        // 预热放在批次之后且仅后台空闲时做，避免和用户抢锁（一页 LoadPage 约 400ms）
         let already_queued = |p: usize| {
             latest_batch.as_ref().is_some_and(|b| b.iter().any(|r| r.page == p))
                 || pending_full.iter().any(|r| r.page == p)
         };
         if let (Some(p), true) = (warm, latest_batch.is_none()) {
             if already_queued(p) {
-                // 跳过：整页渲染马上会做这件事
             } else {
-            // 只在**真的闲着**的时候预热：一页 400~900ms 的锁，用户正在缩放时做就是添堵
+            // 只在真正空闲时预热：单次锁 400~900ms，用户缩放时做反而添堵
             if crate::pdfguard::background_allowed(1200) {
                 if ffi.is_none() && !ffi_failed {
                     if let Some(s) = src.as_ref() {
@@ -328,11 +312,9 @@ fn render_loop(
         batch.sort_by_key(|r| r.page);
 
         for req in batch {
-            // 这一条是不是"被新批次顶掉"（不是渲染失败）。见下面的 cancelled 说明。
+            // 是否被新批次顶掉（非渲染失败）
             let mut superseeded = false;
-            // 排障开关：`KURISU_FAIL_PAGE=0` 让第 1 页固定"渲染失败"，
-            // 用来核对画布上那块「这一页渲不出来 / 点一下重试」会不会真的出来。
-            // 放在磁盘缓存之前，缓存命中也不影响——要测的是失败路径本身。
+            // `KURISU_FAIL_PAGE=<页码>` 固定该页渲染失败，放在缓存之前以测试失败路径。
             if req.region.is_none() && fail_page() == Some(req.page) {
                 let _ = tx.send(RenderResult {
                     page: req.page,
@@ -346,8 +328,7 @@ fn render_loop(
                 });
                 continue;
             }
-            // 磁盘缓存：同一份文件、同一页、同一宽度渲出来的底图是不变的。
-            // 密集图纸一页 4~5 秒，命中就省掉整趟 PDFium。
+            // 磁盘缓存：同文件/页/宽度底图不变，命中省掉数秒渲染
             let cache_path = match (&req.region, src.as_ref()) {
                 (None, Some(s)) => crate::pagecache::slot(&s.pdf, req.page, req.width_px),
                 _ => None,
@@ -471,9 +452,7 @@ fn render_loop(
                             None
                         }
                         None => {
-                            // 分块渲染被新批次顶掉了（abort）→ 别再整页渲一遍
-                            // （render_one 不会中途放弃，会把白烧锁）；整页失败/带
-                            // /Rotate 的页面才走 render_one 兜底。
+                            // 分块渲染被顶掉(abort)则不再整页重试；仅整页失败或带 /Rotate 才回退 render_one。
                             if req_gen.load(Ordering::Relaxed) != my_gen {
                                 superseeded = true;
                                 None
@@ -512,12 +491,8 @@ fn render_loop(
     }
 }
 
-// ===== 区域渲染：**独立线程** =====
-//
-// 单独一条线程的意义：整页渲染动辄几百毫秒到几秒（pdfium 要把页面内容走一遍），
-// 如果区域请求排在它后面，用户放大后就要等那次整页渲完才清晰——这正是
-// "放大到 900% 之后很久都没有清晰结果"的根因之一。区域本身只要几十毫秒，
-// 给它自己的线程和文档句柄，就永远不用排队。
+// ===== 区域渲染：独立线程 =====
+// 整页渲染耗时长，若区域请求排队会拖慢缩放清晰化；独立线程和文档句柄使其无需排队。
 
 enum RegionCmd {
     SetSrc(RegionSrc),

@@ -1,7 +1,4 @@
-//! 机器内存探测：用来决定"位图能占多少"。
-//!
-//! 场景：公司电脑可能只有 8GB 甚至 4GB，而一张 A1 图纸的整页位图就有 16~64MB。
-//! 所以缓存预算和单页像素上限**按物理内存自动选档**，不写在代码里拍脑袋。
+//! 机器内存探测：用于按物理内存自动决定缓存预算与单页像素上限。
 
 #![cfg(windows)]
 
@@ -69,11 +66,8 @@ pub fn low_memory() -> bool {
     avail > 0 && avail < 1_200
 }
 
-/// 慢机/低配档位（比如办公本 T450：2~4 线程、8GB 内存）。
-///
-/// 和 `low_memory()` 的区别：8GB 机器内存不算“极小”，但 CPU 只有两核时
-/// 后台光栅化会明显拖慢前台，所以后台活儿要更保守、超时要更宽松。
-/// `KURISU_SLOW=1/0` 可以在快机上强制模拟/关闭这一档（用于兼容性验收）。
+/// 慢机/低配档位：后台任务更保守、超时更宽松。
+/// `KURISU_SLOW=1/0` 可强制开启/关闭。
 pub fn slow_machine() -> bool {
     if let Ok(v) = std::env::var("KURISU_SLOW") {
         let v = v.trim();
@@ -133,7 +127,6 @@ mod tests {
 
     #[test]
     fn detects_physical_memory() {
-        // 真实机器一定能读到；CI 上万一读不到就给 0，不该 panic
         let total = total_ram_mb();
         assert!(total == 0 || total > 256, "物理内存读数不合理：{total}MB");
     }
@@ -143,13 +136,11 @@ mod tests {
         let cache = cache_pixel_budget();
         let page = max_render_pixels();
         assert!(page >= 2_000_000.0, "单页上限太小：{page}");
-        // 缓存要比单页大，否则连一页都放不下（会反复重渲）
         assert!(cache > page, "缓存预算应该大于单页上限：{cache} vs {page}");
     }
 
     #[test]
     fn env_can_override_budget() {
-        // 只测解析逻辑，不真的改全局环境（并行测试会互相干扰）
         assert_eq!(env_pixels("KURISU_TEST_NOT_SET_XYZ"), None);
     }
 }

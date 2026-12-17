@@ -1,19 +1,5 @@
-//! 底图转灰度：把 PDF 里的颜色**真的**改成灰阶，另存一份新文件。
-//!
-//! 为什么要落进文件：用户要的是"用别的阅读器打开也是灰的"，显示时过滤做不到。
-//!
-//! 为什么不栅格化：图纸要放大到 1200% 看尺寸线，栅格化会把矢量变成像素，放大就糊。
-//! 所以这里改的是**内容流里的颜色算子**（`rg`/`RG`/`k`/`K`/`sc`/`scn`/`SC`/`SCN`），
-//! 以及页面里的位图（DeviceRGB/DeviceCMYK → DeviceGray）。矢量、文字、字体都不动。
-//!
-//! 保守原则（宁可少转，也不要把版面搞坏）：
-//! - 认不出的颜色空间（索引色/分离色/图案）原样留着，只记数，最后在报告里说清楚
-//! - 16 位深、JPEG/JPEG2000 压缩的位图不动（要解码重编，风险不对等）
-//! - 渐变（`sh` 与 ShadingType 图案）不动，只记数——图纸里很少见
-//! - 标注（`/Annots` 的外观流）不动：底图灰了，自己画的红色标注才跳出来
-//!
-//! 亮度口径：Rec.601（0.299R + 0.587G + 0.114B），和界面上的「底图灰显」一致，
-//! 这样"预览灰了、导出也灰"看起来是同一档。
+//! 底图转灰度：改写内容流颜色算子与位图颜色空间为灰阶，另存为新文件；不栅格化以保矢量缩放。
+//! 认不出的颜色空间、渐变、标注、16 位/JPEG 位图原样保留并计入报告；亮度口径 Rec.601。
 
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -35,7 +21,7 @@ pub struct Report {
 }
 
 impl Report {
-    /// 一句话摘要，直接可以 toast 出去。
+    /// 一句话摘要。
     pub fn summary(&self) -> String {
         let mut s = format!("{} 页，改颜色 {} 处", self.pages, self.color_ops);
         if self.images > 0 {
@@ -78,7 +64,6 @@ pub fn gray_document(doc: &mut Document) -> Result<Report, String> {
         for id in content_ids {
             gray_content_stream(doc, id, &mut report, &mut done)?;
         }
-        // 页面自己的资源里也可能直接挂图片/表单
         let res = doc
             .get_object(page_id)
             .ok()
@@ -119,7 +104,7 @@ fn gray_content_stream(
         let Ok(stream) = object.as_stream() else {
             return Ok(());
         };
-        // 解不开（加密/怪异编码）就跳过这一条：宁可少转，也不要把页面弄坏
+        // 解不开（加密/怪异编码）就跳过：宁可少转，也不把页面弄坏
         match stream.decode_content() {
             Ok(c) => c,
             Err(_) => return Ok(()),
@@ -145,7 +130,7 @@ fn gray_content_stream(
     if let Ok(object) = doc.get_object_mut(id) {
         if let Ok(stream) = object.as_stream_mut() {
             stream.set_content(encoded);
-            // 统一压一遍：不压的话灰度化后文件可能比原来大
+            // 统一压一遍，避免灰度化后文件变大
             let _ = stream.compress();
         }
     }
@@ -170,7 +155,6 @@ fn gray_operator(op: &Operation) -> Option<Operation> {
         ))
     };
     match op.operator.as_str() {
-        // 填充 / 描边
         "rg" | "RG" if op.operands.len() == 3 => {
             let n = nums?;
             let y = luma(n[0], n[1], n[2]);
@@ -188,7 +172,7 @@ fn gray_operator(op: &Operation) -> Option<Operation> {
             let (r, g, b) = match n.len() {
                 3 => (n[0], n[1], n[2]),
                 4 => cmyk_to_rgb(n[0], n[1], n[2], n[3]),
-                // 1 个分量本来就是灰；带名字的是图案色（scn /P1 scn），不碰
+                // 1 个分量本来就是灰；带名字的是图案色，不碰
                 _ => return None,
             };
             let y = luma(r, g, b);
@@ -214,7 +198,7 @@ fn gray_resources(
     report: &mut Report,
     done: &mut HashSet<ObjectId>,
 ) -> Result<(), String> {
-    // 图案（Pattern）里的 Shading 会把颜色重新"上"回去，这里不动，只记录
+    // 图案里的 Shading 会把颜色重新"上"回去，这里不动，只记录
     if let Some(patterns) = res.get(b"Pattern").ok().and_then(|o| resolve(doc, o)) {
         if let Ok(d) = patterns.as_dict() {
             report.shadings_skipped += d.len();
@@ -242,7 +226,7 @@ fn gray_resources(
             .and_then(|s| s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()))
             .map(|n| n.to_vec());
         match kind.as_deref() {
-            // 表单：里面有自己的一份内容流，内容流里也有颜色
+            // 表单：里面有自己的一份内容流，也可能有颜色
             Some(b"Form") => {
                 if !done.insert(*id) {
                     continue;
@@ -323,15 +307,14 @@ fn gray_image(doc: &mut Document, id: ObjectId) -> bool {
         return false;
     }
 
-    // 逐像素取亮度。行尾补齐按 /DecodeParms 的 Columns 来，这里按"没有补齐"处理：
-    // 有 Columns 的（TIFF 风格 predictors）已经在 decompress 里解掉了。
+    // 逐像素取亮度；predictor 已在 decompress 里解掉，这里按无行尾补齐处理。
     let mut out = Vec::with_capacity(pixels);
     for i in 0..pixels {
         let p = &data[i * components..i * components + components];
         let y = if components == 3 {
             (299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000
         } else {
-            // CMYK 存储的是浓度：(1-c)(1-k) 之类的算法在 0..255 上做
+            // CMYK 存的是浓度，换算到 0..255
             let c = p[0] as u32;
             let m = p[1] as u32;
             let y_ = p[2] as u32;
@@ -346,7 +329,7 @@ fn gray_image(doc: &mut Document, id: ObjectId) -> bool {
 
     if let Ok(object) = doc.get_object_mut(id) {
         if let Ok(stream) = object.as_stream_mut() {
-            // 换颜色空间 + 单通道数据；SMask（透明度）原样保留
+            // 换颜色空间 + 单通道数据；SMask 原样保留
             stream.dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
             stream.dict.set("BitsPerComponent", Object::Integer(8));
             stream.dict.remove(b"DecodeParms");
@@ -387,9 +370,7 @@ fn color_components(doc: &Document, dict: &Dictionary) -> Option<usize> {
     }
 }
 
-/// 看一眼文件"有多少种颜色"——用来确认转换是否真的生效（自测与排障用）。
-///
-/// 只统计内容流里的颜色算子，不解码页面，几毫秒就回来。
+/// 统计内容流里的颜色算子数量（不解码页面，自测/排障用）。
 pub fn count_color_ops(doc: &Document) -> (usize, usize) {
     let (mut color, mut gray) = (0usize, 0usize);
     for (_num, page_id) in doc.get_pages() {
@@ -472,7 +453,6 @@ mod tests {
 
     #[test]
     fn gray_operator_turns_rgb_into_luma() {
-        // 纯红：0.299；纯绿：0.587；纯蓝：0.114
         let red = gray_operator(&Operation::new(
             "rg",
             vec![1.into(), 0.into(), 0.into()],
@@ -492,14 +472,12 @@ mod tests {
 
     #[test]
     fn gray_operator_converts_cmyk() {
-        // CMYK 全 0 = 白，转出来应该是 1.0
         let white = gray_operator(&Operation::new(
             "k",
             vec![0.into(), 0.into(), 0.into(), 0.into()],
         ))
         .unwrap();
         assert!((num(&white.operands[0]) - 1.0).abs() < 1e-3);
-        // K=1 = 黑
         let black = gray_operator(&Operation::new(
             "k",
             vec![0.into(), 0.into(), 0.into(), 1.into()],
@@ -510,7 +488,6 @@ mod tests {
 
     #[test]
     fn gray_operator_leaves_other_ops_alone() {
-        // 灰度算子、路径算子、图案色（带名字）都不该被改
         assert!(gray_operator(&Operation::new("g", vec![0.5.into()])).is_none());
         assert!(gray_operator(&Operation::new("m", vec![0.into(), 0.into()])).is_none());
         assert!(gray_operator(&Operation::new(
@@ -518,7 +495,6 @@ mod tests {
             vec![Object::Name(b"P1".to_vec())]
         ))
         .is_none());
-        // 只有一个分量的 sc 本来就是灰，不碰（免得把 /DeviceGray 写坏）
         assert!(gray_operator(&Operation::new("sc", vec![0.3.into()])).is_none());
     }
 
@@ -533,11 +509,9 @@ mod tests {
         assert_eq!(report.color_ops, 3);
 
         let ops = ops_of(&doc, 1);
-        // 三种彩色算子全部变成 g/G，页面上不再有 rg/RG/k
         assert!(ops.iter().all(|o| !matches!(o.operator.as_str(), "rg" | "RG" | "k" | "K")));
         assert_eq!(ops.iter().filter(|o| o.operator == "g").count(), 2);
         assert_eq!(ops.iter().filter(|o| o.operator == "G").count(), 1);
-        // 路径算子还在（几何不能被吃掉）
         assert!(ops.iter().any(|o| o.operator == "re"));
         assert!(ops.iter().any(|o| o.operator == "m"));
         assert_eq!(count_color_ops(&doc).0, 0);
@@ -545,7 +519,6 @@ mod tests {
 
     #[test]
     fn gray_image_becomes_device_gray() {
-        // 2×1 的 RGB 图：纯红、纯绿
         let mut doc = Document::with_version("1.5");
         let mut img = Stream::new(
             dictionary! {

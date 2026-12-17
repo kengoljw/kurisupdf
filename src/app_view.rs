@@ -1,7 +1,4 @@
 //! 画布上的标注绘制（形状/文字/测量标签/尺寸线/填充）。
-//!
-//! 从 `main.rs` 搬出来的第二阶段：这些方法只读 `PdfApp` 的状态、只往 painter 上画，
-//! 不改变交互状态，所以搬走以后行为不变（有既有测试兜底）。
 
 use crate::annotations;
 use crate::paint_dashed;
@@ -19,8 +16,7 @@ use crate::rot_in_page;
 
 impl PdfApp {
     pub(crate) fn viewer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // 搜索：输入变了才重搜（300ms 防抖），实际抽取/匹配在后台线程做，
-        // 主线程一帧都不等——密集图纸首次数秒也不会把界面冻住。
+        // 搜索 300ms 防抖，后台抽取/匹配，主线程不等，避免密集图纸卡界面。
         if self.search.query_changed() {
             self.search.trigger_search = true;
         }
@@ -40,8 +36,7 @@ impl PdfApp {
                         // 书签/页尺寸等锁被推迟了：几十毫秒后再来试，不然没输入就永远不刷新
                         ctx.request_repaint_after(std::time::Duration::from_millis(120));
                     }
-                    // 正在整页渲染的页、当前页/下一页都不排缩略图
-                    // （整页图出来直接缩，见 provide_thumb）
+                    // 正在整页渲染的页、当前页/下一页不排缩略图（整页图出来直接缩）。
                     let mut pending: Vec<usize> = self.requested.keys().copied().collect();
                     pending.push(self.page_index);
                     if self.page_index + 1 < self.page_count {
@@ -51,7 +46,6 @@ impl PdfApp {
                     if let Some(page) = self.sidebar.show(ui, ctx) {
                         self.goto_page(page);
                     }
-                    // 缩略图拖拽换页序（真的改 PDF 文件）
                     if let Some((from, to)) = self.sidebar.take_pending_move() {
                         self.move_page(from, to, ctx);
                     }
@@ -70,7 +64,6 @@ impl PdfApp {
             let avail = ui.available_rect_before_wrap();
             self.last_viewport = avail;
 
-            // 输入：滚轮滚动 / Ctrl+滚轮或捏合缩放
             let panel_min = ui.max_rect().min;
             let (scroll, hover, zoom, ctrl) = ctx.input(|i| {
                 (
@@ -96,7 +89,6 @@ impl PdfApp {
                 if self.continuous_mode {
                     self.scroll_y -= scroll.y;
                     self.clamp_scroll(avail.height());
-                    // 同步当前页
                     self.page_index = layout::page_at_scroll(
                         &self.page_dims,
                         self.scale,
@@ -115,7 +107,6 @@ impl PdfApp {
                 need_repaint = true;
             }
 
-            // 拖拽平移
             let response = ui.allocate_rect(avail, egui::Sense::click_and_drag());
 
             // 右键：切换「标注 / 手型 / 选字」模式
@@ -134,9 +125,8 @@ impl PdfApp {
                     i.pointer.interact_pos(),
                 )
             });
-            // 演示/截图：没有真鼠标时也能指定一个指针位置（KURISU_CURSOR=x,y）
-            // 属性面板的"指针是否在画布上"也认它，所以离屏截图也能拍到面板
-            self.pointer_pos = interact_pos; // 先记下真鼠标位置
+            // KURISU_CURSOR=x,y 指定离屏截图用的指针位置（属性面板也认它）。
+            self.pointer_pos = interact_pos;
             let interact_pos = match std::env::var("KURISU_CURSOR") {
                 Ok(v) => v.split_once(',').and_then(|(x, y)| {
                     Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
@@ -145,13 +135,7 @@ impl PdfApp {
             };
             self.pointer_pos = interact_pos;
             let mut annot_busy = false;
-            // 指针停在浮动窗（属性面板/文字编辑）上时，不要把它当成画布点击，
-            // 否则点一下属性面板就会把选中清掉、改动也随之丢失。
-            // 注意：不能用 is_pointer_over_egui()——画布本身也算 egui 区域，
-            // 那样会把所有标注操作都挡掉。
-            // 任何位于画布之上的 egui 图层——属性条、右键菜单、拾色器弹窗、
-            // 下拉弹层、提示框——都算「在 UI 上」，一律不转发给画布。
-            // 只用矩形判断会漏掉拾色器这种弹出层（它比属性条大很多）。
+            // 浮窗上的点击不能传给画布（否则清掉选中、丢失改动）；不能用 is_pointer_over_egui()（画布也算 egui 区域）。
             let canvas_layer = ui.layer_id();
             let over_ui = match interact_pos {
                 Some(pos) => ctx
@@ -202,7 +186,6 @@ impl PdfApp {
                 }
             }
 
-            // 绘制/拖拽中持续重绘，保证预览实时
             if annot_busy || self.annot.draft.is_some() || self.drag.is_some() {
                 ctx.request_repaint();
             }
@@ -220,7 +203,6 @@ impl PdfApp {
                 && !annot_busy
                 && matches!(self.annot.tool, Tool::Select | Tool::Hand)
             {
-                // 选择工具下，空白处拖拽平移视图
                 let d = response.drag_delta();
                 if self.continuous_mode {
                     self.scroll_y -= d.y;
@@ -235,13 +217,11 @@ impl PdfApp {
             if need_repaint {
                 self.request_render();
             } else {
-                // 每帧补一次请求（幂等：已请求/已缓存/已够清都直接返回）。
-                // 深度放大的区域图就是靠这里在视口变化后补上的。
+                // 每帧幂等补发渲染请求；视口变化后靠这里补区域图。
                 self.request_render();
             }
 
             let painter = ui.painter_at(avail);
-            // 画布底色跟随主题（深色灰 / 浅色灰）
             painter.rect_filled(
                 avail,
                 0.0,
@@ -263,22 +243,17 @@ impl PdfApp {
                 self.draw_single(&painter, avail);
             }
 
-            // 表单字段覆盖层（画在页面之上、我的标注之下）
             self.draw_form_overlay(&painter, avail);
 
-            // 鼠标位置对应的 PDF 坐标（供标注预览橡皮筋）
             let mouse_pdf = interact_pos.and_then(|p| {
                 let pg = self.page_at_screen(p, avail)?;
                 let pt = self.screen_to_pdf(pg, p, avail)?;
                 Some((pg, pt))
             });
 
-            // 标注层（画在页面之上）
             self.draw_annotations(&painter, avail, mouse_pdf);
-            // 叠放候选：给每个候选标个号，指到哪一行就亮哪个
             self.paint_pick_marks(&painter, avail);
 
-            // 尺寸标注的两点预览
             if let (Some((pg, a)), Some((hpage, hpt))) = (self.dim_first, mouse_pdf) {
                 if pg == hpage {
                     let style = self.annot.style.clone();
@@ -293,7 +268,6 @@ impl PdfApp {
                     );
                 }
             }
-            // 校准：第一点已选时画一条待定直线
             if let (Some((pg, a)), Some((hpage, hpt))) = (self.calib_first, mouse_pdf) {
                 if pg == hpage {
                     if let (Some(sa), Some(sb)) = (self.pdf_to_screen(pg, a, avail), self.pdf_to_screen(hpage, hpt, avail)) {
@@ -302,7 +276,6 @@ impl PdfApp {
                     }
                 }
             }
-            // 角度/半径的三点预览：已点下的点 + 到光标处的橡皮筋
             if let Some((tool, pg, pts)) = &self.pending_pick {
                 if let Some((hpage, hpt)) = mouse_pdf {
                     if hpage == *pg {
@@ -351,7 +324,6 @@ impl PdfApp {
                     }
                 }
             }
-            // 图章面板选了章：在光标处画半透明预览（点一下落位）
             if let (Some(text), Some((hpage, hpt))) = (self.pending_stamp.as_deref(), mouse_pdf) {
                 let mut preview = self.annot.style.clone();
                 preview.stroke = [200, 32, 32];
@@ -377,7 +349,6 @@ impl PdfApp {
                     Pt::default(),
                 );
             }
-            // 从图库面板拖出来的符号：在光标处画半透明预览（松手就落在这里）
             if let (Some(id), Some((hpage, hpt))) = (self.drag_symbol.as_deref(), mouse_pdf) {
                 if let (Some(def), Some(c)) = (
                     self.symbols.get(id),
@@ -415,14 +386,12 @@ impl PdfApp {
                     }
                 }
             }
-            // 按参考点缩放：基点、参考点 1、两点连线和缩放预览
             if let Some(pick) = self.scale_ref.clone() {
                 let accent = egui::Color32::from_rgb(40, 130, 200);
                 let font = egui::FontId::proportional(11.0);
                 let pick_page = self.annot.get(pick.id).map(|a| a.page).unwrap_or(0);
                 if let Some(base) = pick.base {
                     if let Some(sb) = self.pdf_to_screen(pick_page, base, avail) {
-                        // 基点：双圈 + 十字，和吸附提示区分开
                         painter.circle_stroke(sb, 5.0, egui::Stroke::new(1.6, accent));
                         painter.circle_stroke(sb, 8.5, egui::Stroke::new(1.0, accent));
                         painter.line_segment(
@@ -454,7 +423,6 @@ impl PdfApp {
                             6.0,
                             4.0,
                         ));
-                        // 距离按当前比例尺换算成实际长度，顺手显示出来
                         let d = p1.dist(&hpt);
                         let mm = d * self.annot.scale.mm_per_pt;
                         let label = if self.annot.measure_unit == kurisupdf::annotations::MeasureUnit::Mm {
@@ -470,7 +438,6 @@ impl PdfApp {
                             font.clone(),
                             accent,
                         );
-                        // 预览：把图片按当前比例缩放后的虚线框（还没点下去就能看出大小）
                         if let Some(a) = self.annot.get(pick.id) {
                             if let Shape::Image { a: c0, b: c1, .. } = &a.shape {
                                 let w = (c1.x - c0.x).abs().max(0.1);
@@ -503,11 +470,9 @@ impl PdfApp {
                     }
                 }
             }
-            // 标定比例尺：标出尺寸标注的两个端点（它们本身没有可见标记）
             if self.annot.tool == Tool::Calibrate {
                 self.paint_calibrate_targets(&painter, avail);
             }
-            // 吸附命中点提示
             if let Some((pg, sp)) = self.snap_hint {
                 if let Some(s) = self.pdf_to_screen(pg, sp, avail) {
                     let c = egui::Color32::from_rgb(60, 200, 120);
@@ -517,14 +482,12 @@ impl PdfApp {
                 }
             }
 
-            // 吸附放大镜：只要吸上了端点/线中心就亮出来，十字 = 最终落点；
-            // 标定时全程显示（没吸上也要看准落点）
+            // 吸附放大镜：吸上端点/线中心就显示，标定时全程显示；十字 = 最终落点。
             if self.loupe_wanted() {
                 if let Some(pos) = interact_pos {
                     self.paint_loupe(&painter, avail, pos);
                 }
             }
-            // 框选矩形
             if let Some(DragKind::Band { page, start, cur }) =
                 self.drag.as_ref().map(|d| d.kind.clone())
             {
@@ -545,14 +508,11 @@ impl PdfApp {
                     );
                 }
             }
-            // 文字选中高亮
             self.draw_text_selection(&painter, avail);
-            // 复制等操作的短暂提示
             self.paint_region_hint(&painter, avail, ui.input(|i| i.time));
             self.draw_toast(&painter, avail, ctx);
             self.draw_autosave_error(&painter, avail);
 
-            // 搜索高亮
             if self.search.has_results() {
                 self.draw_search_highlights(&painter, avail);
             }
@@ -587,7 +547,6 @@ impl PdfApp {
         }
     }
 
-    /// 从整页纹理里取一块 uv（放大镜兜底用），支持多条横条拼接。
     pub(crate) fn paint_page_uv_in_rect(
         &self,
         painter: &egui::Painter,
@@ -636,11 +595,7 @@ impl PdfApp {
         }
     }
 
-    /// 把页面矩形里的一块（uv 范围）画出来。整页图用 (0,0,1,1)，区域图用它自己那块。
-    ///
-    /// 坐标系必须用**屏幕上的页面矩形**，不能用"请求位图的宽度"：
-    /// 位图宽度有上限（MAX_RENDER_W），而高度是按缩放算的，
-    /// 拿这两个当宽高会把页面竖向拉长（1200% 时肉眼可见）。
+    /// 画页面矩形内一块 uv；坐标系必须用屏幕页面矩形，不能用请求位图宽度（有上限，会把页面竖向拉长）。
     pub(crate) fn paint_quad(
         &self,
         painter: &egui::Painter,
@@ -674,13 +629,9 @@ impl PdfApp {
         painter.add(egui::Shape::mesh(mesh));
     }
 
-    /// 还没有位图时，在页面中央画一个"渲染中"转圈。
-    ///
-    /// 以前这里是一片空白：大图纸首页要一秒多，用户会以为卡死了。
-    /// 宁可直接等清晰的图，也不要先糊一张（那种"先模糊后精细"更难受）。
+    /// 无位图时在页面中央画「渲染中」转圈（不先糊一张）。
     pub(crate) fn paint_rendering_hint(&self, painter: &egui::Painter, rect: egui::Rect) {
-        // 提示要画在**看得见的那部分**页面里（100% 缩放下整页比视口大得多，
-        // 画在页面几何中心的话往往在屏幕外）
+        // 提示画在可见部分的页面里（100% 时页面中心常在屏幕外）。
         let vis = rect.intersect(painter.clip_rect());
         if vis.width() < 120.0 || vis.height() < 80.0 {
             return;
@@ -692,7 +643,6 @@ impl PdfApp {
         let dark = self.theme_dark;
         let accent = crate::theme::hint_border(dark);
         painter.circle_filled(c, r + 7.0, crate::theme::spinner_bg(dark));
-        // 转圈：72° 的弧，随时间旋转
         let base = t * 4.0;
         let mut pts = Vec::new();
         for i in 0..=8 {
@@ -711,10 +661,7 @@ impl PdfApp {
         );
     }
 
-    /// 这一页上次渲染失败：画一块看得见的说明，而不是让用户对着空白猜。
-    ///
-    /// 以前失败只清掉在途标记、过 800ms 再试一次，界面上什么都不说——
-    /// 用户看到的就是"这一页一直白着"，然后开始怀疑程序卡死了。
+    /// 渲染失败时画可见说明，不让用户对着空白猜。
     pub(crate) fn paint_failed_hint(&self, painter: &egui::Painter, rect: egui::Rect) {
         let vis = rect.intersect(painter.clip_rect());
         if vis.width() < 180.0 || vis.height() < 96.0 {
@@ -755,11 +702,9 @@ impl PdfApp {
         let size = self.view_size_px(page);
         let rect = egui::Rect::from_min_size(avail.min + self.offset, size);
 
-        // 页面底色（未渲染完成时的占位）
         painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
 
-        // 宽度不一定正好等于当前需要（缩放中）：照样按页面矩形拉伸显示，
-        // 比"等新图、先留白"看起来快得多
+        // 缩放中宽度不匹配也按页面矩形拉伸显示，比留白看起来快。
         match (
             self.page_textures.get(&page),
             self.region_tex.get(&page),
@@ -781,7 +726,6 @@ impl PdfApp {
         }
     }
 
-    /// 正在补视口那块清晰图时，右上角给个提示（不然用户只看到"很糊但没动静"）。
     pub(crate) fn paint_region_hint(&self, painter: &egui::Painter, avail: egui::Rect, time: f64) {
         if self.region_requested.is_empty() || !avail.is_positive() || avail.width() < 320.0 {
             return;
@@ -801,7 +745,6 @@ impl PdfApp {
         painter.galley(rect.min + pad, galley, text_color);
     }
 
-    /// 把区域图贴到页面矩形里它对应的那一块（盖在整页图上面，更清晰）。
     pub(crate) fn paint_region(&self, painter: &egui::Painter, page: usize, view_rect: egui::Rect, rt: &RegionTex) {
         let Some((w_pts, h_pts)) = self.page_dims.get(page).copied() else {
             return;
@@ -877,7 +820,6 @@ impl PdfApp {
             let page_w = self.page_width_px(page) as f32;
             let page_h = self.page_height_px(page);
 
-            // 该页在屏幕上的左上角
             let (origin_x, origin_y) = if self.continuous_mode {
                 let top = tops[page];
                 let screen_y = avail.top() - self.scroll_y + top;
@@ -890,13 +832,11 @@ impl PdfApp {
                 (avail.min.x + self.offset.x, avail.min.y + self.offset.y)
             };
 
-            // PDF 坐标 -> 屏幕（y 轴翻转）
             let x1 = origin_x + hit.rect.min.x * scale;
             let x2 = origin_x + hit.rect.max.x * scale;
             let y1 = origin_y + (page_h_pts - hit.rect.max.y) * scale;
             let y2 = origin_y + (page_h_pts - hit.rect.min.y) * scale;
 
-            // 视口裁剪
             let hl_rect = egui::Rect::from_min_max(egui::pos2(x1, y1), egui::pos2(x2, y2));
             if !avail.intersects(hl_rect) {
                 continue;
@@ -928,12 +868,10 @@ impl PdfApp {
                 ui.set_height(h);
                 let bar = ui.available_rect_before_wrap();
                 let btn_w = 34.0;
-                // 右侧三个窗口按钮
                 let buttons = egui::Rect::from_min_max(
                     egui::pos2(bar.right() - btn_w * 3.0, bar.top()),
                     egui::pos2(bar.right(), bar.top() + h),
                 );
-                // 左边：图标 + 名字
                 let icon_rect = egui::Rect::from_center_size(
                     egui::pos2(bar.left() + 12.0, bar.top() + h * 0.5),
                     egui::vec2(16.0, 16.0),
@@ -954,7 +892,6 @@ impl PdfApp {
                     ui.visuals().text_color(),
                 );
 
-                // 拖动 / 双击最大化
                 let drag_area = egui::Rect::from_min_max(bar.min, egui::pos2(buttons.left(), bar.bottom()));
                 let resp = ui.interact(
                     drag_area,
@@ -968,7 +905,6 @@ impl PdfApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
 
-                // 三个按钮
                 let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 for (i, (name, tip)) in [
                     ("minus", "最小化"),
@@ -1062,7 +998,6 @@ impl PdfApp {
                                                 "（有未保存的页面改动）"
                                             }
                                         ));
-                                    // 中键关闭（浏览器习惯）
                                     if resp.clicked_by(egui::PointerButton::Middle) {
                                         close = Some(i);
                                     } else if resp.clicked() {
@@ -1108,7 +1043,6 @@ impl PdfApp {
                     .inner_margin(egui::Margin::symmetric(6, 4)),
             )
             .show(ui, |ui| {
-                // 先把每组排进能放下的行，再逐行画——这样窗口变窄时不会把按钮挤出屏幕
                 let max_w = ui.available_width();
                 for row in pack_groups(groups, max_w) {
                     ui.horizontal(|ui| {
@@ -1191,7 +1125,6 @@ impl PdfApp {
         )]);
         g.push(vec![TKind::Search]);
 
-        // —— 第二段：标注工具 ——
         let mut modes = vec![
             TKind::btn(
                 "mode_select",
@@ -1223,7 +1156,6 @@ impl PdfApp {
         }
         g.push(shapes);
 
-        // PDF 文字标记：作用在"选字"模式拖选出来的范围上
         let has_text_sel = self.textsel.is_active();
         g.push(vec![
             TKind::btn(
@@ -1242,7 +1174,6 @@ impl PdfApp {
             ),
         ]);
 
-        // 点选式测量：角度 / 半径 / 点坐标（都不碰 PDFium，纯几何）
         g.push(vec![
             TKind::btn(
                 "angle",
@@ -1267,7 +1198,6 @@ impl PdfApp {
             ),
         ]);
 
-        // 测长/测面已经并进折线、多边形的属性里；尺寸标注挪到右键菜单
         g.push(vec![TKind::btn(
             "calibrate",
             "校准比例：点图纸上两点的实际距离",

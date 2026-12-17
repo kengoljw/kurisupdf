@@ -1,10 +1,6 @@
 //! 连续模式的页面布局计算（纯函数，便于测试与复用）。
 
-/// 计算每页顶部相对文档顶部的 y 偏移（像素）。
-///
-/// - `dims`：每页的 (宽, 高)，单位为 PDF 点
-/// - `scale`：像素 / 点
-/// - `gap`：页间距（像素）
+/// 每页顶部相对文档顶部的 y 偏移（像素）；`dims` 为 PDF 点，`gap` 为像素。
 pub fn page_tops(dims: &[(f32, f32)], scale: f32, gap: f32) -> Vec<f32> {
     let mut tops = Vec::with_capacity(dims.len());
     let mut y = 0.0;
@@ -80,7 +76,6 @@ mod tests {
     use super::*;
 
     fn dims3() -> Vec<(f32, f32)> {
-        // 三页，高度分别为 100/200/50 点，宽 100
         vec![(100.0, 100.0), (100.0, 200.0), (100.0, 50.0)]
     }
 
@@ -92,33 +87,28 @@ mod tests {
 
     #[test]
     fn total_height_excludes_trailing_gap() {
-        // 100+10 + 200+10 + 50+10 = 380，减去末尾 gap = 370
         assert!((doc_height(&dims3(), 1.0, 10.0) - 370.0).abs() < 1e-3);
     }
 
     #[test]
     fn height_scales_with_zoom() {
-        // (100+200+50)*2 = 700，加 2 个有效 gap = 20 -> 720
         assert!((doc_height(&dims3(), 2.0, 10.0) - 720.0).abs() < 1e-3);
     }
 
     #[test]
     fn visible_pages_at_top() {
-        // 视口 0..120：第 1 页(0..100) 和第 2 页(110..310) 相交
         let vis = visible_pages(&dims3(), 1.0, 10.0, 0.0, 120.0);
         assert_eq!(vis, vec![0, 1]);
     }
 
     #[test]
     fn visible_pages_middle() {
-        // 视口 105..115：只与第 2 页(110..310) 相交（第1页止于100）
         let vis = visible_pages(&dims3(), 1.0, 10.0, 105.0, 10.0);
         assert_eq!(vis, vec![1]);
     }
 
     #[test]
     fn visible_pages_bottom() {
-        // 视口 315..365 -> 第2页(110..310)已过，仅第3页(320..370)相交
         let vis = visible_pages(&dims3(), 1.0, 10.0, 315.0, 50.0);
         assert_eq!(vis, vec![2]);
     }
@@ -133,9 +123,7 @@ mod tests {
 
     #[test]
     fn page_at_scroll_probe() {
-        // 视口顶部 0，高 100，探针 40% -> 40 -> 第1页
         assert_eq!(page_at_scroll(&dims3(), 1.0, 10.0, 0.0, 100.0, 0.4), 0);
-        // 顶部 200，高 100，探针 240 -> 第2页(110..310)
         assert_eq!(page_at_scroll(&dims3(), 1.0, 10.0, 200.0, 100.0, 0.4), 1);
     }
 }

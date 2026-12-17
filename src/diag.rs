@@ -1,10 +1,4 @@
-//! 运行期旁观者：帧心跳 + 卡顿现场快照。
-//!
-//! 为什么要有：有些问题只在慢机器（比如 T450）上出现，开发机上不复现。
-//! 这里用一条很轻的后台线程盯着主线程心跳，主线程 4 秒没动一帧就把：
-//! 机器配置、OpenGL 驱动信息、当前阶段（打开/保存/关闭…）、PDFium 锁状态
-//! 追加写进 `%TEMP%\kurisupdf-hang.log`。下次在慢机器上再卡住，看这个文件
-//! 就知道卡在 UI 线程等锁、存盘、还是 GL 收尾，不用猜。
+//! 运行期旁观者：帧心跳 + 卡顿现场快照；后台线程盯主线程 4 秒无帧就把配置/GL/阶段/PDFium 锁状态写进 %TEMP%\kurisupdf-hang.log。
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,22 +6,16 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static START: OnceLock<Instant> = OnceLock::new();
-/// 最近一次主线程跑到（毫秒，自进程启动）；0 = 还没跑过
 static HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
-/// 已画了多少帧（诊断日志里看界面是不是真卡死了）
 static FRAMES: AtomicU64 = AtomicU64::new(0);
-/// 当前阶段 + 进入该阶段的时刻
 static STAGE: OnceLock<Mutex<(&'static str, u64)>> = OnceLock::new();
-/// OpenGL 渲染器/厂商/版本（主线程初始化后写入）
 static GL_INFO: OnceLock<Mutex<String>> = OnceLock::new();
-/// 最近一次写卡顿日志的时刻，避免每 3 秒刷屏
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// 进程启动时调一次：记录配置并起看门狗线程。
 pub fn start() {
     let _ = START.get_or_init(Instant::now);
     let _ = STAGE.get_or_init(|| Mutex::new(("启动", 0)));
@@ -41,13 +29,11 @@ pub fn start() {
         .ok();
 }
 
-/// 每帧开头调一次（原子写，开销可忽略）。
 pub fn heartbeat() {
     FRAMES.fetch_add(1, Ordering::Relaxed);
     HEARTBEAT_MS.store(now_ms().max(1), Ordering::Relaxed);
 }
 
-/// 记录当前在做什么（打开文件、等锁、保存、退出…）。
 pub fn stage(name: &'static str) {
     let slot = STAGE.get_or_init(|| Mutex::new(("启动", 0)));
     if let Ok(mut s) = slot.lock() {
@@ -55,7 +41,6 @@ pub fn stage(name: &'static str) {
     }
 }
 
-/// 记下当前 OpenGL 渲染器（诊断用）。
 pub fn set_gl(renderer: &str, vendor: &str, version: &str) {
     let slot = GL_INFO.get_or_init(|| Mutex::new(String::new()));
     if let Ok(mut s) = slot.lock() {
@@ -63,7 +48,6 @@ pub fn set_gl(renderer: &str, vendor: &str, version: &str) {
     }
 }
 
-/// 当前 OpenGL 信息（没有记录时为空）。
 pub fn gl_info() -> String {
     GL_INFO
         .get()
@@ -143,7 +127,6 @@ fn watchdog(hw: String) {
     }
 }
 
-/// 卡顿日志文件路径。
 pub fn hang_log_path() -> std::path::PathBuf {
     std::env::temp_dir().join("kurisupdf-hang.log")
 }

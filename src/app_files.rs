@@ -1,7 +1,5 @@
 //! 文件与页面操作：保存、另存为、加密保存、导出图片、提取/拆分页面。
-//!
-//! 从 `main.rs` 搬出来的第六阶段。铁律在这里体现得最直接：
-//! **绝不直接写用户的原文件** —— 先备份/写临时文件，再原子替换。
+//! 绝不直接写用户原文件：先备份/临时文件，再原子替换。
 
 use crate::doc_state::WorkingDoc;
 use crate::{
@@ -29,10 +27,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// 在 panic 保护下执行保存闭包。
-///
-/// 无论成功、返回 Err 还是 panic，`WorkingDoc` 都留在槽里不丢；
-/// 调用方在成功后再把槽清空，失败/异常时交给 UI 归还。
+/// 在 panic 保护下执行保存闭包：成功/Err/panic 时 WorkingDoc 都留在槽里，成功后再清空，失败/异常交给 UI 归还。
 pub(crate) fn guarded_save(
     slot: &SaveSlot,
     job: impl FnOnce(&mut WorkingDoc) -> Result<(), String>,
@@ -47,9 +42,7 @@ pub(crate) fn guarded_save(
     .unwrap_or_else(|payload| Err(panic_message(&payload)))
 }
 
-/// 侧车文件读坏时改名留存（`<name>.kurisu.json.corrupt-<unix秒>`），
-/// 免得下一次自动保存把坏文件和里面残存的标注一起覆盖掉。
-/// 返回备份路径；文件不存在或改名失败返回 None。
+/// 侧车读坏时改名留存（.corrupt-<unix秒>），避免下次自动保存覆盖坏文件；返回备份路径或 None。
 pub(crate) fn backup_corrupt_sidecar(path: &std::path::Path) -> Option<std::path::PathBuf> {
     if !path.exists() {
         return None;
@@ -64,8 +57,7 @@ pub(crate) fn backup_corrupt_sidecar(path: &std::path::Path) -> Option<std::path
     Some(backup)
 }
 
-/// 侧车 JSON 原子写：同目录临时文件 → 落盘 → rename 覆盖。
-/// 返回最后一个错误（避免半截 JSON 被下次打开当成坏文件）。
+/// 侧车 JSON 原子写：同目录临时文件 → 落盘 → rename 覆盖；返回最后一个错误。
 pub(crate) fn write_sidecar_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let stem = path
@@ -97,7 +89,6 @@ pub(crate) fn write_sidecar_atomic(path: &std::path::Path, text: &str) -> Result
 }
 
 impl PdfApp {
-    // ===== 文件与页面操作 =====
 
     /// 保存：内存里的页面改动写回原 PDF（先备份一次），再存标注侧车。
     pub(crate) fn save_all(&mut self) {
@@ -171,9 +162,7 @@ impl PdfApp {
         Some(dir.join(format!("{stem}.bak.pdf")))
     }
 
-    /// 备份一次原文件（`<名字>.bak.pdf`，已存在就不覆盖）。
-    ///
-    /// 备份失败必须返回 Err：调用方要中止保存，原文件一个字节都不能动。
+    /// 备份原文件为 <名字>.bak.pdf（已存在不覆盖）；失败必须返回 Err，调用方中止保存，原文件不能动。
     pub(crate) fn backup_once(&self) -> Result<Option<std::path::PathBuf>, String> {
         let Some(bak) = self.backup_path_for() else {
             return Ok(None);
@@ -188,9 +177,7 @@ impl PdfApp {
         Ok(Some(bak))
     }
 
-    /// 「保存并退出」：侧车 json 先写（很小），整份 PDF 的写盘/备份放后台线程，
-    /// 写完由 `ui_impl` 自动关窗口。绝不让 UI 线程在关闭时同步重写大 PDF（慢机
-    /// 机械盘 + 杀毒扫描会直接“未响应”几秒到几十秒）。
+    /// 「保存并退出」：侧车先写，PDF 写盘/备份放后台线程，写完由 ui_impl 关窗口；不阻塞 UI。
     pub(crate) fn begin_save_and_close(&mut self, ctx: &egui::Context) {
         crate::diag::stage("关闭：保存并退出");
         if self.save_path.is_some() {
@@ -251,7 +238,7 @@ impl PdfApp {
                     let _ = tx.send((res, keep));
                 });
             if let Err(e) = spawned {
-                // spawn 失败也要把工作副本还回去，绝不让编辑凭空消失
+                // spawn 失败也要把工作副本还回去，避免编辑丢失。
                 self.close_save_rx = None;
                 self.close_save_slot = None;
                 self.working = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -439,7 +426,6 @@ impl PdfApp {
         }
     }
 
-    /// 在当前页之后插入一张同样大小的空白页。
     pub(crate) fn insert_blank_page(&mut self, ctx: &egui::Context) {
         let (w, h) = self
             .page_dims
@@ -456,7 +442,6 @@ impl PdfApp {
         });
     }
 
-    /// 从另一个 PDF 把页面插到当前页之后。
     pub(crate) fn insert_pages_from_pdf(&mut self, ctx: &egui::Context) {
         let Some(src_path) = rfd::FileDialog::new()
             .add_filter("PDF 文档", &["pdf"])
@@ -577,8 +562,7 @@ impl PdfApp {
             self.toast("这就是原文件，请换个名字");
             return;
         }
-        // 加密原文件的权限位与 owner 口令要从原文件读：有未保存页面改动时
-        // 下面会把 src 换成明文暂存文件，那份临时文件里读不到加密信息（R-2）。
+        // 权限位/owner 口令要从原文件读：未保存改动时 src 是明文暂存文件，读不到加密信息。
         let inherited = self
             .doc_path
             .as_deref()
@@ -607,7 +591,6 @@ impl PdfApp {
             src
         };
 
-        // 有我的标注就顺手写进去，保存出来的是「能直接给别人的一份」
         let mine: Vec<_> = self
             .annot
             .items
@@ -616,8 +599,7 @@ impl PdfApp {
             .cloned()
             .collect();
         let name = dst.file_name().unwrap_or_default().to_string_lossy().to_string();
-        // 原文件带密码时，即使没有标注也不能走裸 copy：
-        // 有未保存页面改动时 src 是明文暂存文件，copy 出去会把密码弄丢。
+        // 原文件带密码时不能裸 copy：未保存改动时 src 是明文暂存文件，会丢密码。
         let pw = self.password.as_deref();
         let keep_encrypted = pw.is_some_and(|p| !p.is_empty());
         if mine.is_empty() && !keep_encrypted {
@@ -684,7 +666,6 @@ impl PdfApp {
             self.toast("这张图是空的");
             return;
         }
-        // 放在视口中心，默认占页面宽度的 1/3（保持原图长宽比）
         let page = self.page_index;
         let page_w = self
             .page_dims
@@ -698,15 +679,13 @@ impl PdfApp {
         } else {
             (200.0, 200.0)
         };
-        // 视口中心换算成 PDF 坐标（拿不到就落在页面中间偏上）
         let center = self
             .screen_to_pdf(page, self.last_viewport.center(), self.last_viewport)
             .map(|p| (p.x, p.y))
             .unwrap_or((page_w * 0.5, 300.0));
         let a = Pt::new(center.0 - w * 0.5, center.1 - h * 0.5);
         let b = Pt::new(center.0 + w * 0.5, center.1 + h * 0.5);
-        // 新插入的图片默认就是正片叠底：插进来的多是图章/线稿，
-        // 盖住底图线条反而不能用，乘上去才是想要的效果。用户可改成正常覆盖。
+        // 新插入图片默认正片叠底（图章/线稿乘上去才不盖住底图线条），用户可改。
         let mut style = self.annot.style.clone();
         style.blend = BlendMode::Multiply;
         style.fill = None;
@@ -760,10 +739,7 @@ impl PdfApp {
         self.replace_base(&path, ctx);
     }
 
-    /// 底图转灰度：把颜色真的写进一份新 PDF（别的阅读器打开也是灰的）。
-    ///
-    /// 只处理底图内容，**不动标注**：标注是分开存、分开写的外观流，
-    /// 底图灰了，自己画的红色标注反而更跳。
+    /// 底图转灰度：颜色写进新 PDF，只处理底图、不动标注（标注是分开存的外观流）。
     pub(crate) fn gray_base_to_file(&mut self, ctx: &egui::Context) {
         let Some(src) = self.doc_path.clone() else {
             self.toast("先打开一份 PDF");
@@ -908,7 +884,6 @@ impl PdfApp {
         Ok(out)
     }
 
-    /// 提取指定页为新的 PDF。
     pub(crate) fn extract_pages_to(&mut self, pages: &[u32]) {
         let Some(src_path) = self.doc_path.clone() else {
             self.toast("先打开一个 PDF");
@@ -989,7 +964,6 @@ impl PdfApp {
         });
     }
 
-    // ===== 批量处理（12.5）：全部丢后台线程，逐页/逐文件拿锁，不卡 UI =====
 
     /// 合并多个 PDF：选文件 → 另存 → 后台合并。
     pub(crate) fn merge_pdfs_dialog(&mut self) {
@@ -1087,7 +1061,6 @@ impl PdfApp {
                         };
                         let mut file_ok = 0usize;
                         for i in 0..n {
-                            // 每页单独拿锁：导出期间用户仍然能缩放/翻页
                             let img = {
                                 let _guard = pdfguard::lock();
                                 match doc.pages().get(i as i32) {
@@ -1385,7 +1358,7 @@ impl PdfApp {
                             .weak(),
                     );
                 });
-                // 图层顺序：列表和图层一样排序（上面 = 压在上面），按钮就放在"置顶"那侧
+                // 图层顺序与列表一致：上面 = 压在上面，第一条最上层。
                 let mut layer: Option<LayerMove> = None;
                 ui.horizontal(|ui| {
                     let can = self.annot.selected.is_some();
@@ -1415,7 +1388,6 @@ impl PdfApp {
                 let selected = self.annot.selected;
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    // 从最上层往下列：和“图层”面板一致，第一条就是最上面的
                     for a in self.annot.items.iter().rev() {
                         ui.horizontal(|ui| {
                             let mut vis = a.visible;
@@ -1636,7 +1608,6 @@ impl PdfApp {
                 }
             }
         } else if let Some(doc) = &self.doc {
-            // 没有记录路径时用当前文档名（open_pdf 时已设置 save_path）
             eprintln!("保存项目失败：没有项目文件路径");
             let _ = doc;
         }
@@ -1650,7 +1621,7 @@ impl PdfApp {
             self.save_dirty = None;
             return;
         }
-        // 失败后指数退避：2s → 4s → 8s … 上限 60s，不再每 1.5s 刷一次 toast。
+        // 失败后指数退避：2s → 4s → 8s … 上限 60s，避免频繁提示。
         if let Some(t) = self.autosave_retry_at {
             if std::time::Instant::now() < t {
                 return;
@@ -1690,7 +1661,6 @@ impl PdfApp {
         }
     }
 
-    /// 旧的自动保存实现（保留名字避免重复定义时误删）
     #[allow(dead_code)]
     pub(crate) fn autosave_tick_legacy(&mut self) {
         if let (Some(d), Some(p)) = (self.save_dirty.take(), self.save_path.clone()) {

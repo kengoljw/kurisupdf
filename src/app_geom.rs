@@ -1,17 +1,12 @@
-//! 纯几何/绘制辅助与手型光标（11.7 第十二批搬出；经根部 `pub(crate) use` 重导出）。
+//! 纯几何/绘制辅助与手型光标。
 
 use eframe::egui;
 use kurisupdf::annotations::{LineStyle, Pt, Shape, Style, Tool};
 
-/// 手型工具的自定义光标位图（Photoshop 风格：张开手掌 / 握拳）。
-///
-/// 系统光标里没有「张开的手」，winit 还会把 Grab 映射成四向箭头，
-/// 所以这里内嵌 PNG，用 egui 的自定义光标通道显示。
+/// 手型工具自定义光标位图：系统无「张开的手」，winit 映射 Grab 为四向箭头，故内嵌 PNG。
 pub(crate) struct HandCursors {
-    /// 32px：100% 缩放
     pub(crate) open_32: egui::CustomCursorImage,
     pub(crate) closed_32: egui::CustomCursorImage,
-    /// 48px：高 DPI
     pub(crate) open_48: egui::CustomCursorImage,
     pub(crate) closed_48: egui::CustomCursorImage,
 }
@@ -26,7 +21,6 @@ impl HandCursors {
         }
     }
 
-    /// 按 DPI 和按下状态取对应位图。
     pub(crate) fn pick(&self, pixels_per_point: f32, down: bool) -> egui::CustomCursorImage {
         let hi = pixels_per_point > 1.25;
         match (hi, down) {
@@ -47,7 +41,6 @@ pub(crate) fn cursor_image(png: &[u8]) -> egui::CustomCursorImage {
     egui::CustomCursorImage {
         rgba: std::sync::Arc::from(img.into_raw().into_boxed_slice()),
         size: [w as u16, h as u16],
-        // 手掌中心：约 (52%, 62%)
         hotspot: [
             (w as f32 * 0.52).round() as u16,
             (h as f32 * 0.62).round() as u16,
@@ -55,13 +48,10 @@ pub(crate) fn cursor_image(png: &[u8]) -> egui::CustomCursorImage {
     }
 }
 
-/// 属性条的标称宽度。
 pub(crate) const PROPS_W: f32 = 238.0;
-/// 拾色器弹层大约需要的高度，属性条要给它留出空间。
 pub(crate) const PICKER_ROOM: f32 = 420.0;
 
-/// 计算属性条该放在哪里：不压住图形、不出窗口，并尽量给拾色器留出下方空间。
-/// 返回 (选择的方位, 位置)，方位 0上 1右 2左 3下，用于下次防抖。
+/// 计算属性条位置：不压图形、不出窗口，并尽量给拾色器留出下方空间；返回 (方位, 位置)。
 pub(crate) fn place_panel(
     viewport: egui::Rect,
     shape_rect: egui::Rect,
@@ -79,21 +69,18 @@ pub(crate) fn place_panel(
     let clear = |p: egui::Pos2| !egui::Rect::from_min_size(p, size).intersects(shape_rect);
     let room_below = |p: egui::Pos2| p.y + size.y + PICKER_ROOM <= viewport.bottom();
 
-    // 1) 不压图形、不出窗口、还给拾色器留够下方空间
     for k in 0..4 {
         let i = (slot + k) % 4;
         if inside(candidates[i]) && clear(candidates[i]) && room_below(candidates[i]) {
             return (i, candidates[i]);
         }
     }
-    // 2) 只要求不压图形、不出窗口
     for k in 0..4 {
         let i = (slot + k) % 4;
         if inside(candidates[i]) && clear(candidates[i]) {
             return (i, candidates[i]);
         }
     }
-    // 3) 兜底：夹进窗口（图形几乎铺满时允许重叠）
     let p = candidates[0];
     let max_y = (viewport.bottom() - size.y - 6.0).max(viewport.top() + 6.0);
     let max_x = (viewport.right() - size.x - 6.0).max(viewport.left() + 6.0);
@@ -109,8 +96,7 @@ pub(crate) fn place_panel(
 /// 各模式的鼠标光标：标注=箭头/十字，手型=手（拖动时抓握），选字=I 形。
 pub(crate) fn mode_cursor(tool: Tool, _down: bool) -> egui::CursorIcon {
     match tool {
-        // Windows 上 winit 把 Grab/Grabbing 映射成 IDC_SIZEALL（四向箭头，像个罗盘），
-        // 所以在 Windows 用 Pointer（IDC_HAND，手形）才是真正的"手"。
+        // Windows 上 winit 把 Grab/Grabbing 映射为四向箭头，用 Pointer 才是手形。
         Tool::Hand => egui::CursorIcon::PointingHand,
         Tool::TextSelect => egui::CursorIcon::Text,
         Tool::Select => egui::CursorIcon::Default,
@@ -118,10 +104,7 @@ pub(crate) fn mode_cursor(tool: Tool, _down: bool) -> egui::CursorIcon {
     }
 }
 
-/// 页面内坐标的旋转（原点在页面左上角，y 向下）。
-///
-/// `size` 是**未旋转**的页面尺寸（像素或点都行）；`rotation` 取 0/90/180/270，
-/// 表示把页面顺时针转多少度显示。返回值仍在"转后"的页面框内。
+/// 页面内坐标（原点左上、y 向下）顺时针旋转 0/90/180/270：size 未旋转，返回值仍在转后页面框内。
 pub(crate) fn rot_in_page(size: egui::Vec2, rotation: u16, p: egui::Pos2) -> egui::Pos2 {
     match rotation % 360 {
         90 => egui::pos2(size.y - p.y, p.x),
@@ -131,7 +114,6 @@ pub(crate) fn rot_in_page(size: egui::Vec2, rotation: u16, p: egui::Pos2) -> egu
     }
 }
 
-/// `rot_in_page` 的逆运算。
 pub(crate) fn unrot_in_page(size: egui::Vec2, rotation: u16, p: egui::Pos2) -> egui::Pos2 {
     match rotation % 360 {
         90 => egui::pos2(p.y, size.y - p.x),
@@ -141,9 +123,7 @@ pub(crate) fn unrot_in_page(size: egui::Vec2, rotation: u16, p: egui::Pos2) -> e
     }
 }
 
-/// 指针是否落在浮动窗（属性面板 / 文字编辑）上。
-///
-/// 只有这两个窗会挡住画布；画布本身绝不能被算成「在 UI 上」。
+/// 指针是否落在浮动窗（属性/文字编辑）上；画布本身绝不算 UI。
 pub(crate) fn over_floating(rects: &[Option<egui::Rect>], pos: Option<egui::Pos2>) -> bool {
     let Some(pos) = pos else { return false };
     rects
@@ -152,7 +132,6 @@ pub(crate) fn over_floating(rects: &[Option<egui::Rect>], pos: Option<egui::Pos2
         .any(|r| r.contains(pos))
 }
 
-/// 标注类型的中文名（用于属性窗标题）。
 pub(crate) fn shape_kind_label(shape: &Shape) -> &'static str {
     kurisupdf::annotations::shape_label(shape)
 }
@@ -217,7 +196,6 @@ pub(crate) fn translate_shape(shape: &mut Shape, dx: f32, dy: f32) {
     }
 }
 
-/// 判断形状是否退化（太小，不值得保留）。
 pub(crate) fn is_degenerate(shape: &Shape) -> bool {
     match shape {
         Shape::Rect { a, b }
@@ -238,17 +216,14 @@ pub(crate) fn is_degenerate(shape: &Shape) -> bool {
         Shape::Radius { center, on } => center.dist(on) < 1.5,
         Shape::Coord { .. } => false,
         Shape::Stamp { a, b, .. } => (a.x - b.x).abs() < 8.0 || (a.y - b.y).abs() < 6.0,
-        // 文字标记只要有一行就算有效
         Shape::TextMark { rects, .. } => rects.is_empty(),
     }
 }
 
-/// 矩形四个角点（闭合）。
 pub(crate) fn rect_pts(r: egui::Rect) -> Vec<egui::Pos2> {
     vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
 }
 
-/// 椭圆采样点。
 pub(crate) fn ellipse_pts(rect: egui::Rect, n: usize) -> Vec<egui::Pos2> {
     let c = rect.center();
     let r = rect.size() * 0.5;
@@ -260,18 +235,15 @@ pub(crate) fn ellipse_pts(rect: egui::Rect, n: usize) -> Vec<egui::Pos2> {
         .collect()
 }
 
-/// 云线浪的半径（屏幕像素）。
 pub(crate) fn cloud_bump(scale: f32, style: &Style) -> f32 {
     (10.0 * scale * style.cloud_scale).clamp(5.0, 160.0)
 }
 
-/// 闭合矩形四角（不重复首点）。
 pub(crate) fn rect_pts_closed(r: egui::Rect) -> Vec<egui::Pos2> {
     vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
 }
 
-/// 把任意闭合折线变成"修订云线"：每条边等分，每段向外画一个半圆浪。
-/// 向外 = 远离图形重心。
+/// 闭合折线变修订云线：每边等分，每段向外（远离重心）画半圆浪。
 pub(crate) fn cloud_path(points: &[egui::Pos2], bump: f32) -> Vec<egui::Pos2> {
     if points.len() < 3 {
         return points.to_vec();
@@ -323,12 +295,7 @@ pub(crate) fn cloud_path(points: &[egui::Pos2], bump: f32) -> Vec<egui::Pos2> {
 }
 
 
-/// 标签引线（屏幕坐标）：`[框上引脚, 肘点, 落点]`。
-///
-/// 引脚固定在文字框**某条边的中点**（按落点在哪一侧选边）；从引脚沿该边的外法向
-/// 走一段"肩"（横平竖直），再由肘点斜着指向落点。制图里的引线就是这么画的：
-/// 和文字框接触的那一段永远平行于坐标轴，而且接在边中间，不会像原来那样
-/// 沿着边上下滑动。
+/// 标签引线（屏幕坐标）：[引脚, 肘点, 落点]；引脚固定在文字框某边中点，沿外法向走水平/垂直肩段再接落点。
 pub(crate) fn label_leader(r: egui::Rect, target: egui::Pos2, shoulder: f32) -> Vec<egui::Pos2> {
     let d = target - r.center();
     let horizontal = d.x.abs() > d.y.abs();
@@ -350,11 +317,7 @@ pub(crate) fn label_leader(r: egui::Rect, target: egui::Pos2, shoulder: f32) -> 
 }
 
 
-/// 计算虚线在屏幕上的 (实线段, 间隔) 像素长度。
-///
-/// 关键：间隔按屏幕像素算并夹紧，绝不随线宽/缩放成比例缩小。
-/// 否则线宽 0.5、缩放 0.2 时间隔会小到 0.4px，一条长线要画几十万个小段，
-/// 每帧重算重绘会把 UI 卡死。
+/// 虚线的 (实线段, 间隔) 屏幕像素：间隔夹紧、绝不随线宽/缩放缩小，否则间隔过小会产生海量小段卡死 UI。
 pub(crate) fn dash_param(line_style: LineStyle, width_px: f32) -> Option<(f32, f32)> {
     let (on, off) = line_style.dash_pattern()?;
     let unit = width_px.max(1.0).clamp(1.0, 4.0);
@@ -364,18 +327,13 @@ pub(crate) fn dash_param(line_style: LineStyle, width_px: f32) -> Option<(f32, f
     ))
 }
 
-/// 把折线按虚线样式切成线段（纯函数，便于测试）。
-///
-/// 为了避免极端参数（间隔极小、线段极长）产生海量小段把 UI 卡死，
-/// 设有硬性最小周期与总段数预算：预算用尽后剩余部分不再细分，
-/// 由调用方按实线补画。
+/// 按虚线样式把折线切成线段（纯函数）：设最小周期与总段数预算，预算用尽后由调用方按实线补画。
 pub(crate) fn dash_segments(pts: &[egui::Pos2], dash: (f32, f32), budget: usize) -> Vec<[egui::Pos2; 2]> {
     let on = dash.0.max(1.0) as f64;
     let off = dash.1.max(1.0) as f64;
     let period = (on + off).max(3.0);
     let mut segs: Vec<[egui::Pos2; 2]> = Vec::new();
-    // 累计弧长始终折回一个周期内，避免长折线累计到很大后 f32 精度不够、
-    // 步进量小于该数量级的最小间隔而“原地踏步”造成死循环。
+    // 弧长折回一个周期内并设迭代上限，避免 f32 精度不足导致原地踏步死循环。
     let mut acc: f64 = 0.0;
     for w in pts.windows(2) {
         let (p0, p1) = (w[0], w[1]);
@@ -387,7 +345,6 @@ pub(crate) fn dash_segments(pts: &[egui::Pos2], dash: (f32, f32), budget: usize)
         let dirx = d.x as f64 / seg;
         let diry = d.y as f64 / seg;
         let mut t = 0.0f64;
-        // 硬性迭代上限：每像素最多推进一次，彻底杜绝任何浮点不前进的死循环
         let max_iter = seg as usize + 4;
         let mut iter = 0usize;
         while t < seg && segs.len() < budget && iter < max_iter {
@@ -435,7 +392,6 @@ pub(crate) fn paint_dashed(
         painter.line_segment(*s, stroke);
     }
     if done {
-        // 预算用尽：从最后一段的终点到折线末尾补一条实线
         if let Some(last) = pts.last() {
             let tail_start = segs.last().map(|s| s[1]).unwrap_or(*last);
             if tail_start.distance(*last) > 0.5 {
@@ -460,7 +416,6 @@ pub(crate) fn dedup_pos(pts: Vec<egui::Pos2>) -> Vec<egui::Pos2> {
     out
 }
 
-/// 画箭头头部。
 pub(crate) fn paint_arrow_head(
     painter: &egui::Painter,
     from: egui::Pos2,

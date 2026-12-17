@@ -1,6 +1,4 @@
 //! 各类对话框：设置、快捷键、帮助、密码、页码范围、图库、文字编辑、PDFium 提示。
-//!
-//! 从 `main.rs` 搬出来的第五阶段。它们都是"弹一个窗口、读状态、改一个状态"。
 
 use crate::shortcuts;
 use crate::{
@@ -13,10 +11,7 @@ use kurisupdf::annotations::{fmt_value, units_to_mm, MeasureUnit, SubSel, Tool};
 use crate::PdfApp;
 
 impl PdfApp {
-    /// 叠在一起的标注候选列表：单击叠放处就弹出来，被大框盖住的小框也点得到。
-    ///
-    /// 从上到下列出（第一条 = 压在最上面的那个）；弹出时属性条先收起，
-    /// 否则两个浮层挨在一起会互相挡。点画布 / `Esc` / 指针走开就收。
+    /// 叠放标注的候选列表：列出被压住的标注，弹出时属性条先收起，点画布 / Esc / 指针走开就收。
     pub(crate) fn pick_window(&mut self, ctx: &egui::Context) {
         let Some(mut pick) = self.pick_list.take() else {
             self.pick_hover = None;
@@ -196,7 +191,6 @@ impl PdfApp {
         }
     }
 
-    /// 比例尺校准弹窗：输入两点的真实长度。
     pub(crate) fn calib_window(&mut self, ctx: &egui::Context) {
         let Some((page, a, b, mut text)) = self.calib_dialog.take() else {
             return;
@@ -277,7 +271,6 @@ impl PdfApp {
         }
     }
 
-    /// F1 帮助浮层。
     pub(crate) fn help_window(&mut self, ctx: &egui::Context) {
         if !self.show_help {
             return;
@@ -332,7 +325,6 @@ impl PdfApp {
         self.show_help = open;
     }
 
-    /// 文字内容编辑弹窗。
     /// 把文字编辑框里的内容写回标注并关闭编辑框。
     pub(crate) fn commit_text_editor(&mut self) {
         let Some(ed) = self.text_editor.take() else {
@@ -407,7 +399,6 @@ impl PdfApp {
     }
 
     /// 还没打开文档时的画布：整块都能点，点了就弹文件选择。
-    /// 加密 PDF 的密码输入框。
     pub(crate) fn pwd_window(&mut self, ctx: &egui::Context) {
         if self.pwd_dialog.is_none() {
             return;
@@ -483,7 +474,6 @@ impl PdfApp {
         } else if cancel || !open {
             self.pwd_dialog = None;
             self.password = None;
-            // 这个标签没打开成功，收掉它
             if self.doc.is_none() && !self.tabs.is_empty() {
                 self.close_tab(self.active_tab);
             }
@@ -835,7 +825,6 @@ impl PdfApp {
             self.capture_symbol = Some(dlg);
             self.commit_capture_symbol();
         } else if cancel || !open {
-            // 取消：什么都不做
         } else {
             self.capture_symbol = Some(dlg);
         }
@@ -998,7 +987,6 @@ impl PdfApp {
                         for def in &items {
                             let selected = self.pending_symbol.as_deref() == Some(def.id.as_str());
                             let row = ui.horizontal(|ui| {
-                                // 预览：把归一化路径画进 34×26 的小框
                                 let (rect, _) =
                                     ui.allocate_exact_size(egui::vec2(34.0, 26.0), egui::Sense::hover());
                                 let p = ui.painter_at(rect.shrink(2.0));
@@ -1120,7 +1108,6 @@ impl PdfApp {
             .default_pos(pos)
             .default_width(win_w)
             .show(ctx, |ui| {
-                // ---- 比例尺：两种确定方式 ----
                 ui.label(egui::RichText::new("比例尺").small().weak());
                 ui.radio_value(
                     &mut self.scale_mode,
@@ -1284,7 +1271,6 @@ impl PdfApp {
                     self.export_csv();
                 }
 
-                // ---- 自动编号：序号标注 ----
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(egui::RichText::new("自动编号").small().weak());
@@ -1338,7 +1324,6 @@ impl PdfApp {
                     );
                 }
 
-                // ---- 快捷键 ----
                 ui.add_space(4.0);
                 ui.separator();
                 ui.label(egui::RichText::new("快捷键").small().weak());
@@ -1351,7 +1336,6 @@ impl PdfApp {
                     self.show_settings = false;
                 }
 
-                // ---- 诊断：出问题时用户不该自己去 %TEMP% 里翻文件 ----
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(egui::RichText::new("诊断").small().weak());
