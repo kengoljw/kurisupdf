@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn image_mesh_is_sampled() {
         // 一张 2×2 的纯红纹理，铺成矩形
-        let mut ci = egui::ColorImage::new([2, 2], vec![egui::Color32::RED; 4]);
+        let ci = egui::ColorImage::new([2, 2], vec![egui::Color32::RED; 4]);
         for p in ci.pixels() {
             let _ = p;
         }

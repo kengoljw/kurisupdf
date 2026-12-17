@@ -525,7 +525,7 @@ pub fn button_selected(
 
     let label = if tip.is_empty() { name } else { tip };
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, label)
     });
     if enabled {
         resp.on_hover_text(tip)
@@ -594,7 +594,7 @@ pub fn menu_item(
         paint(p, check, "check", visual.selection.bg_fill);
     }
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text)
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, text)
     });
     resp
 }

@@ -717,6 +717,7 @@ fn check_appearance_stream(w: f32, h: f32, on: bool, radio: bool) -> Stream {
     )
 }
 
+#[cfg(test)]
 fn widget_ap_n<'a>(doc: &'a Document, wid: ObjectId) -> Option<&'a Dictionary> {
     let wd = doc.get_object(wid).ok()?.as_dict().ok()?;
     let ap = dict_of(doc, wd.get(b"AP").ok()?)?;

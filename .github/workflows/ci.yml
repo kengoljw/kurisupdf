@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
 
@@ -35,6 +35,7 @@ jobs:
         continue-on-error: true
         run: cargo fmt --all -- --check
 
+      # 下方 -A 为既有代码风格豁免；新代码尽量不新增豁免
       - name: Clippy
         run: >
           cargo clippy --all-targets -- -D warnings
@@ -80,9 +81,6 @@ jobs:
           -A clippy::unnecessary_min_or_max
           -A clippy::useless_format
           -A clippy::vec_init_then_push
-          -A dead_code
-          -A deprecated
-          -A unused_mut
 
       - name: Test
         run: cargo test -- --include-ignored

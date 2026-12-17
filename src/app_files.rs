@@ -60,9 +60,13 @@ pub(crate) fn backup_corrupt_sidecar(path: &std::path::Path) -> Option<std::path
 /// 侧车 JSON 原子写：同目录临时文件 → 落盘 → rename 覆盖；返回最后一个错误。
 pub(crate) fn write_sidecar_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    // 侧车名为 `<stem>.kurisu.json`：去掉 `.json` 与 `.kurisu` 后缀，临时名不再重复 kurisu
     let stem = path
-        .file_stem()
+        .file_name()
         .map(|s| s.to_string_lossy().into_owned())
+        .map(|s| s.strip_suffix(".json").unwrap_or(&s).to_owned())
+        .map(|s| s.strip_suffix(".kurisu").unwrap_or(&s).to_owned())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "project".into());
     let tmp = dir.join(format!(
         ".{stem}.kurisu-tmp-{}-{}.json",
@@ -1646,7 +1650,8 @@ impl PdfApp {
             }
             Err(e) => {
                 self.autosave_failures = self.autosave_failures.saturating_add(1);
-                let secs = 2u64.saturating_mul(1u64 << self.autosave_failures.min(5));
+                // 首次失败 2s，之后 4/8/16/32/60s 封顶
+                let secs = 1u64 << self.autosave_failures.min(6);
                 let wait = std::time::Duration::from_secs(secs.min(60));
                 self.autosave_retry_at = Some(std::time::Instant::now() + wait);
                 // 失败后也要安排下一次唤醒，不能等用户碰窗口才重试
@@ -1657,20 +1662,6 @@ impl PdfApp {
                 if self.autosave_failures == 1 {
                     self.toast(self.autosave_error.clone().unwrap_or_default());
                 }
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn autosave_tick_legacy(&mut self) {
-        if let (Some(d), Some(p)) = (self.save_dirty.take(), self.save_path.clone()) {
-            if d.elapsed() > std::time::Duration::from_millis(1500) {
-                let text = self.annot.to_project_json();
-                if std::fs::write(&p, text).is_ok() {
-                    self.status = "已自动保存".to_owned();
-                }
-            } else {
-                self.save_dirty = Some(d);
             }
         }
     }

@@ -125,9 +125,6 @@ impl PdfApp {
             } else if self.any_unsaved() && !self.close_allowed {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_confirm = true;
-            } else if !self.clean_exit_saved && self.close_allowed {
-                self.mark_clean_exit();
-                self.clean_exit_saved = true;
             } else if !self.clean_exit_saved {
                 self.mark_clean_exit();
                 self.clean_exit_saved = true;

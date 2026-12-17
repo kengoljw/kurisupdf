@@ -581,7 +581,7 @@ mod tests {
 
         let keep = read_encryption_info(&src).expect("应能读出 /P /O");
         assert_eq!(keep.0, -1028);
-        let mut plain = Document::load_with_password(&src, "user-pw").unwrap();
+        let plain = Document::load_with_password(&src, "user-pw").unwrap();
         save_encrypted_with(&plain, &dst, "user-pw", Some(keep.clone()), None).unwrap();
         let out_keep = read_encryption_info(&dst).expect("产物加密信息");
         assert_eq!(out_keep.0, -1028, "权限位必须保留");

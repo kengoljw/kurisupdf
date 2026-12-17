@@ -822,7 +822,8 @@ pub fn write_annotations_with_inherited(
     Ok(report)
 }
 
-/// 启动清理：删掉 `%TEMP%` 中超过 1 小时的明文工作副本 `kurisupdf-work-*.pdf`（防崩溃残留）；返回删除个数。
+/// 启动清理：删除 `%TEMP%` 中超过 1 小时的 `kurisupdf-work-*.pdf`、
+/// `kurisupdf-saveas-*.pdf` 与 `*.kurisu-tmp-*` 残留；返回删除个数。
 pub fn cleanup_stale_work_copies() -> usize {
     cleanup_stale_work_copies_in(&std::env::temp_dir())
 }
@@ -837,7 +838,12 @@ pub fn cleanup_stale_work_copies_in(dir: &std::path::Path) -> usize {
     for e in rd.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with("kurisupdf-work-") || !name.ends_with(".pdf") {
+        let residue = (name.starts_with("kurisupdf-work-")
+            || name.starts_with("kurisupdf-saveas-"))
+            && name.ends_with(".pdf");
+        let tmp_residue = name.contains(".kurisu-tmp-")
+            && (name.ends_with(".pdf") || name.ends_with(".json"));
+        if !residue && !tmp_residue {
             continue;
         }
         let Ok(meta) = e.metadata() else { continue };
@@ -957,22 +963,28 @@ mod tests {
     use super::*;
     use crate::annotations::{Pt, Style};
 
-    /// 只清理超时的 `kurisupdf-work-*.pdf`，不碰其它文件。
+    /// 只清理超时残留（work / saveas / kurisu-tmp），不碰新文件与普通文件。
     #[test]
     fn stale_work_copies_cleanup_only_old_ones() {
         let dir = std::env::temp_dir().join(format!("kurisu_work_p14_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let old = dir.join("kurisupdf-work-1-2.pdf");
+        let old_saveas = dir.join("kurisupdf-saveas-1-2.pdf");
+        let old_tmp_pdf = dir.join(".doc.kurisu-tmp-1-2.pdf");
+        let old_tmp_json = dir.join(".doc.kurisu-tmp-1-2.json");
         let fresh = dir.join("kurisupdf-work-3-4.pdf");
         let other = dir.join("keep.pdf");
-        for p in [&old, &fresh, &other] {
+        for p in [&old, &old_saveas, &old_tmp_pdf, &old_tmp_json, &fresh, &other] {
             std::fs::write(p, b"%PDF-1.4").unwrap();
         }
         let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
-        f.set_modified(long_ago).expect("设置旧修改时间");
-        assert_eq!(cleanup_stale_work_copies_in(&dir), 1);
-        assert!(!old.exists(), "超时的明文副本必须删掉");
+        for p in [&old, &old_saveas, &old_tmp_pdf, &old_tmp_json] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(long_ago).expect("设置旧修改时间");
+        }
+        assert_eq!(cleanup_stale_work_copies_in(&dir), 4);
+        assert!(!old.exists() && !old_saveas.exists(), "超时的副本必须删掉");
+        assert!(!old_tmp_pdf.exists() && !old_tmp_json.exists(), "超时的写盘临时文件必须删掉");
         assert!(fresh.exists() && other.exists(), "新副本和普通文件不能动");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1149,24 +1161,5 @@ mod tests {
         assert!(!err.is_empty());
         assert_eq!(std::fs::read(&dst).expect("原文件仍在"), sentinel);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 找 pdfium.dll（与 main.rs 的查找顺序一致，测试用）
-    fn test_pdfium() -> Option<&'static pdfium_render::prelude::Pdfium> {
-        use pdfium_render::prelude::*;
-        let candidates: Vec<std::path::PathBuf> = vec![
-            std::env::var("PDFIUM_LIB_PATH")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default(),
-            std::path::PathBuf::from("lib/bin/pdfium.dll"),
-        ];
-        for p in candidates {
-            if !p.as_os_str().is_empty() && p.exists() {
-                if let Ok(b) = Pdfium::bind_to_library(&p) {
-                    return Some(Box::leak(Box::new(Pdfium::new(b))));
-                }
-            }
-        }
-        None
     }
 }

@@ -329,8 +329,7 @@ impl PdfApp {
                                 }
                             });
                             let editable = !field.readonly && field.kind.editable();
-                            let fid = egui::Id::new(("kpdf_form_field", i));
-                            ui.push_id(fid, |ui| {
+                            ui.push_id(("kpdf_form_field", i), |ui| {
                                 ui.add_enabled_ui(editable, |ui| match &field.kind {
                                     FormKind::Text { multiline, max_len, .. } => {
                                         let mut te = egui::TextEdit::singleline(&mut field.value)
