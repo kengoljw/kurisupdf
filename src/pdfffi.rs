@@ -412,7 +412,7 @@ impl PdfFfi {
         }
 
         // BGRA -> RGBA
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         Some(egui::ColorImage::from_rgba_unmultiplied(

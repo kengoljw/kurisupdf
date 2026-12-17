@@ -194,7 +194,7 @@ mod tests {
 
     fn mesh_area(mesh: &egui::Mesh) -> f32 {
         let mut a = 0.0;
-        for t in mesh.indices.chunks_exact(3) {
+        for t in mesh.indices.as_chunks::<3>().0 {
             let p0 = mesh.vertices[t[0] as usize].pos;
             let p1 = mesh.vertices[t[1] as usize].pos;
             let p2 = mesh.vertices[t[2] as usize].pos;

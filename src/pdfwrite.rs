@@ -420,7 +420,7 @@ pub fn write_annotations(
                 // 拆成 RGB + 单独一张 alpha（SMask），PDF 的图片对象不支持 RGBA
                 let mut rgb = Vec::with_capacity(iw * ih * 3);
                 let mut alpha = Vec::with_capacity(iw * ih);
-                for px in rgba.chunks_exact(4) {
+                for px in rgba.as_chunks::<4>().0 {
                     rgb.extend_from_slice(&px[0..3]);
                     alpha.push(px[3]);
                 }

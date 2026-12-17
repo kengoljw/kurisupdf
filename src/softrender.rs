@@ -180,7 +180,7 @@ pub fn render(
             continue;
         }
         let vtx = &mesh.vertices;
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let (a, b, c) = (vtx[tri[0] as usize], vtx[tri[1] as usize], vtx[tri[2] as usize]);
             let (pa, pb, pc) = (
                 [a.pos.x * ss as f32, a.pos.y * ss as f32],

@@ -26,6 +26,8 @@ allow = [
     "NCSA",
     "0BSD",
     "OpenSSL",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
 ]
 
 [bans]
