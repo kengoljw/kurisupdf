@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
-use kurisupdf::textlayer::PageText;
+use kurisupdf::textlayer::{FoldedText, PageText};
 
 /// 单个搜索结果。
 #[derive(Clone, Debug)]
@@ -224,7 +224,7 @@ impl SearchService {
 
 fn search_loop(rx: &mpsc::Receiver<SearchCmd>, reply_tx: mpsc::Sender<SearchReply>) {
     let mut gen: u64 = u64::MAX;
-    let mut layers: Vec<Option<PageText>> = Vec::new();
+    let mut layers: Vec<Option<PageLayer>> = Vec::new();
     for cmd in rx {
         match cmd {
             SearchCmd::Run {
@@ -240,7 +240,7 @@ fn search_loop(rx: &mpsc::Receiver<SearchCmd>, reply_tx: mpsc::Sender<SearchRepl
                 }
                 let hits = if let Some(d) = doc.as_ref() {
                     ensure_layers(d, &mut layers);
-                    search_layers(&layers, &query, ci)
+                    search_layers(&mut layers, &query, ci)
                 } else {
                     Vec::new()
                 };
@@ -255,13 +255,39 @@ fn search_loop(rx: &mpsc::Receiver<SearchCmd>, reply_tx: mpsc::Sender<SearchRepl
     }
 }
 
+/// 一页的文本层，外加按需折出的小写副本。
+///
+/// `folded` 与 `text` 同生同改（只在这里造、只在 `text` 不变时留着），
+/// 所以「换文档就整层丢掉重建」时缓存不会过期——`gen` 变就 `layers = Vec::new()`。
+struct PageLayer {
+    text: PageText,
+    folded: Option<FoldedText>,
+}
+
+impl PageLayer {
+    fn new(text: PageText) -> Self {
+        Self {
+            text,
+            folded: None,
+        }
+    }
+
+    /// 搜这一页；不区分大小写时第一次顺手折好整页，之后同页再搜直接用。
+    fn search(&mut self, query: &str, ci: bool) -> Vec<[f32; 4]> {
+        if ci && self.folded.is_none() && !self.text.is_empty() {
+            self.folded = Some(self.text.fold());
+        }
+        self.text.search_in(query, ci, self.folded.as_ref())
+    }
+}
+
 /// 保证每页的文本层都抽好（缺的抽，抽过跳过）。协作让路：渲染/区域图在忙就先歇。
-fn ensure_layers(doc: &Arc<PdfDocument<'static>>, layers: &mut Vec<Option<PageText>>) {
+fn ensure_layers(doc: &Arc<PdfDocument<'static>>, layers: &mut Vec<Option<PageLayer>>) {
     let page_count = {
         let _g = kurisupdf::pdfguard::lock();
         doc.pages().len() as usize
     };
-    layers.resize(page_count, None);
+    layers.resize_with(page_count, || None);
     for i in 0..page_count {
         if layers[i].is_some() {
             continue;
@@ -282,19 +308,16 @@ fn ensure_layers(doc: &Arc<PdfDocument<'static>>, layers: &mut Vec<Option<PageTe
                 Err(_) => PageText::default(),
             })
             .unwrap_or_default();
-        layers[i] = Some(pt);
+        layers[i] = Some(PageLayer::new(pt));
     }
 }
 
 /// 纯内存匹配：把每页文本层里的命中翻成 `SearchHit`（不碰 pdfium、不拿锁）。
-fn search_layers(layers: &[Option<PageText>], query: &str, ci: bool) -> Vec<SearchHit> {
+fn search_layers(layers: &mut [Option<PageLayer>], query: &str, ci: bool) -> Vec<SearchHit> {
     let mut hits = Vec::new();
-    for (page, layer) in layers.iter().enumerate() {
-        if let Some(pt) = layer {
-            if pt.is_empty() {
-                continue;
-            }
-            for b in pt.search(query, ci) {
+    for (page, layer) in layers.iter_mut().enumerate() {
+        if let Some(pl) = layer {
+            for b in pl.search(query, ci) {
                 // `b` 是 [left, top, right, bottom]，PDF 的 y 向上 → top > bottom。
                 // 而 `egui::Rect` 要求 min ≤ max，所以 min 用 bottom、max 用 top，
                 // 这样 `draw_search_highlights` 里那套换算（min.y 当下边）才对得上。
