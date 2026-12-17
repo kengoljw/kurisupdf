@@ -23,6 +23,9 @@ curl -L --ssl-no-revoke \
   -o /tmp/pdfium-win-x64.tgz
 tar xzf /tmp/pdfium-win-x64.tgz -C lib/
 # → lib/bin/pdfium.dll
+
+# 完整性校验（PDFium 8125 pdfium-win-x64.tgz）：
+# sha256 = 9a964261760cff52570aabf038ab346d3a5034dd8b30d0d5fe8861235d356b8b
 ```
 
 运行时查找顺序：
@@ -45,7 +48,7 @@ tar xzf /tmp/pdfium-win-x64.tgz -C lib/
 ```bash
 cargo build             # debug：命令行子系统（日志/输出可见）
 cargo build --release   # 发布：GUI 子系统（双击不弹黑框）
-cargo test              # 162 个测试
+cargo test              # 308 个测试（含 9 个 #[ignore]，无 pdfium.dll 时默认不跑）
 ```
 
 **子系统的区别只有一个属性**（`src/main.rs` 顶部）：

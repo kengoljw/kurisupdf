@@ -153,6 +153,49 @@ fn visuals_dark() -> egui::Visuals {
     v
 }
 
+/// 画布上的渲染提示块：背景 / 边框 / 主文字 / 副文字。
+/// 按主题分支，深色模式下不再出现亮白贴片。
+pub fn hint_bg(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgba_unmultiplied(0x3A, 0x2C, 0x23, 246)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(255, 248, 244, 246)
+    }
+}
+
+pub fn hint_border(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0xC8, 0x7A, 0x4E)
+    } else {
+        egui::Color32::from_rgb(190, 122, 96)
+    }
+}
+
+pub fn hint_text(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0xF1, 0xE3, 0xD4)
+    } else {
+        egui::Color32::from_rgb(120, 72, 56)
+    }
+}
+
+pub fn hint_subtext(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0xC2, 0xA8, 0x90)
+    } else {
+        egui::Color32::from_rgb(107, 82, 60)
+    }
+}
+
+/// 渲染转圈的白底：浅色模式是纯白，深色模式用深栗色。
+pub fn spinner_bg(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0x2C, 0x20, 0x1A)
+    } else {
+        egui::Color32::from_gray(255)
+    }
+}
+
 /// 面板底色（给窗口标题栏用）。
 pub fn panel_rgb(dark: bool) -> (u8, u8, u8) {
     let v = if dark { visuals_dark() } else { visuals_light() };
@@ -247,4 +290,35 @@ mod tests {
             }
         }
     }
+    /// P1-5 回归：提示块文字与背景在深/浅两套主题下都达 WCAG AA；
+    /// 深色提示背景必须是暗色，不能是亮白贴片。
+    #[test]
+    fn hint_colors_are_readable_in_both_themes() {
+        for dark in [false, true] {
+            let bg = hint_bg(dark);
+            let text = hint_text(dark);
+            let sub = hint_subtext(dark);
+            assert!(
+                contrast(text, bg) >= 4.5,
+                "dark={dark} 主文字对比度 {:.2} 不足 4.5",
+                contrast(text, bg)
+            );
+            assert!(
+                contrast(sub, bg) >= 4.5,
+                "dark={dark} 副文字对比度 {:.2} 不足 4.5",
+                contrast(sub, bg)
+            );
+        }
+        let dark_bg = hint_bg(true);
+        assert!(
+            luminance(dark_bg) < 0.10,
+            "深色提示背景太亮（亮度 {:.3}），会出现亮白块",
+            luminance(dark_bg)
+        );
+        assert!(
+            contrast(spinner_bg(true), visuals_dark().extreme_bg_color) < 3.0,
+            "深色转圈底色不能是刺眼的亮色"
+        );
+    }
+
 }

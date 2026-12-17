@@ -497,6 +497,7 @@ mod tests {
 
     /// 分块拼出来的整页必须和 pdfium-render 的整页渲染基本一致（有接缝就会崩坏）。
     #[test]
+    #[ignore = "needs pdfium.dll"]
     fn chunked_page_matches_full_render() {
         let Some(dll) = pdfium_path() else {
             eprintln!("跳过：没有 pdfium.dll");
@@ -568,6 +569,7 @@ mod tests {
     /// 同一页反复渲染必须复用页面句柄：`FPDF_LoadPage` 在密集图纸上单次要 400ms，
     /// 每次渲染都重开就等于把 99% 的时间花在建页面对象上（实测提速 ~20 倍）。
     #[test]
+    #[ignore = "needs pdfium.dll"]
     fn page_hands_are_cached_per_document() {
         let Some(dll) = pdfium_path() else {
             eprintln!("跳过：没有 pdfium.dll");
@@ -611,6 +613,7 @@ mod tests {
     /// 以前这里会直接拒绝（矩阵不处理旋转），于是这类图纸的深度放大只能退回整页渲染，
     /// 放大到像素上限之后就越看越糊。
     #[test]
+    #[ignore = "needs pdfium.dll"]
     fn rotated_page_region_matches_rotated_full_render() {
         let Some(dll) = pdfium_path() else {
             eprintln!("跳过：没有 pdfium.dll");
@@ -741,6 +744,7 @@ mod tests {
     /// 关键验证：区域渲染必须和"整页渲染的对应裁剪"一致。
     /// 只在**有内容的像素**上比较（白底会稀释误差），并验证 y 方向搞反会明显变差。
     #[test]
+    #[ignore = "needs pdfium.dll"]
     fn region_render_matches_full_page_crop() {
         let Some(dll) = pdfium_path() else {
             eprintln!("跳过：没有 pdfium.dll");
@@ -836,6 +840,9 @@ mod perf_probe {
     #[test]
     #[ignore]
     fn two_renders_same_page() {
+        if std::env::var("KURISU_PERF_PDF").is_err() {
+            return;
+        }
         let dll = std::env::var("PDFIUM_LIB_PATH")
             .ok()
             .map(std::path::PathBuf::from)

@@ -345,11 +345,81 @@
         std::env::consts::OS.to_string()
     }
 
+    /// 把诊断文本里的个人路径与用户名脱敏：
+    /// 用户目录换成 `~`、临时目录换成 `%TEMP%`、用户名换成 `%USER%`。
+    pub fn redact_diagnostic_text(
+        text: &str,
+        home: Option<&str>,
+        temp: Option<&str>,
+        user: Option<&str>,
+    ) -> String {
+        let mut out = text.to_owned();
+        if let Some(t) = temp.filter(|t| t.len() > 2) {
+            for v in [t.to_owned(), t.replace('\\', "/")] {
+                out = out.replace(&v, "%TEMP%");
+            }
+        }
+        if let Some(h) = home.filter(|h| h.len() > 2) {
+            for v in [h.to_owned(), h.replace('\\', "/")] {
+                out = out.replace(&v, "~");
+            }
+        }
+        // 通用 `C:\\Users\\<name>` 形式（可能来自日志里的其他路径）
+        let mut cleaned = String::with_capacity(out.len());
+        let bytes = out.as_bytes();
+        let mut i = 0;
+        while i < out.len() {
+            if out[i..].starts_with("Users\\") || out[i..].starts_with("Users/") {
+                cleaned.push_str(&out[i..i + 6]);
+                let rest = &out[i + 6..];
+                let end = rest
+                    .find(['\\', '/'])
+                    .unwrap_or(rest.len());
+                if end > 0 {
+                    cleaned.push_str("%USER%");
+                    i += 6 + end;
+                    continue;
+                }
+            }
+            let ch = out[i..].chars().next().unwrap_or(' ');
+            cleaned.push(ch);
+            i += ch.len_utf8();
+            let _ = bytes;
+        }
+        out = cleaned;
+        if let Some(u) = user.filter(|u| u.len() >= 2) {
+            out = out.replace(u, "%USER%");
+        }
+        out
+    }
+
+    /// 诊断报告脱敏版本（读取当前用户环境）。
+    fn redact_current_user(text: &str) -> String {
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok();
+        let temp = std::env::temp_dir().to_str().map(|s| s.to_owned());
+        let user = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .ok();
+        redact_diagnostic_text(
+            text,
+            home.as_deref(),
+            temp.as_deref(),
+            user.as_deref(),
+        )
+    }
+
     /// 诊断报告：用户出问题时点一下就能把这一份发出去，不用自己找日志。
     ///
     /// 只放**判断问题必需**的东西：版本、系统、内存档位、pdfium 在哪/几份、
     /// 有没有崩溃记录。不放文件内容、不放路径以外的任何用户数据。
     pub fn diagnostic_report(pixels_per_point: f32) -> String {
+        let raw = diagnostic_report_inner(pixels_per_point);
+        redact_current_user(&raw)
+    }
+
+    fn diagnostic_report_inner(pixels_per_point: f32) -> String {
         let mut out = String::new();
         out.push_str(&format!("kurisupdf {}\n", env!("CARGO_PKG_VERSION")));
         out.push_str(&format!("Windows {}\n", windows_version()));

@@ -21,6 +21,15 @@ impl PdfApp {
     pub(crate) fn ui_impl(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         diag::heartbeat();
+        if !self.render_spawn_warned {
+            if let Some(e) = self.renderer.spawn_error() {
+                self.toast(format!("{e}（已降级：暂停渲染）"));
+                self.render_spawn_warned = true;
+            } else if let Some(e) = self.region_renderer.spawn_error() {
+                self.toast(format!("{e}（已降级为整页渲染）"));
+                self.render_spawn_warned = true;
+            }
+        }
         // 自动编号：每帧重算一遍（几十条标注的排序，代价可以忽略），
         // 好处是增删/拖动/改顺序时号自己就接上，不需要任何"重新编号"按钮
         self.seq_nums = self.annot.seq_numbers();
@@ -57,6 +66,7 @@ impl PdfApp {
             match done {
                 Some(Ok((Ok(()), w))) => {
                     self.close_save_rx = None;
+                    self.close_save_slot = None;
                     if let Some(w) = w {
                         let _ = std::fs::remove_file(&w.temp);
                     }
@@ -70,15 +80,31 @@ impl PdfApp {
                 }
                 Some(Ok((Err(e), w))) => {
                     self.close_save_rx = None;
-                    self.working = w;
+                    // 线程正常返回但写盘失败：工作副本由 channel 带回来
+                    self.working = w.or_else(|| {
+                        self.close_save_slot
+                            .take()
+                            .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).take())
+                    });
+                    self.close_save_slot = None;
                     self.toast(format!("保存失败：{e}"));
                     self.close_allowed = false;
                     self.close_confirm = true;
                 }
                 Some(Err(())) => {
                     self.close_save_rx = None;
-                    self.toast("保存线程异常退出");
+                    // 线程异常终止（panic 超出 catch_unwind 范围）：从共享槽捡回工作副本
+                    let recovered = self.close_save_slot.take().and_then(|s| {
+                        s.lock().unwrap_or_else(|p| p.into_inner()).take()
+                    });
+                    if recovered.is_some() {
+                        self.working = recovered;
+                        self.toast("保存线程异常退出，未保存的改动已保留，请重新保存");
+                    } else {
+                        self.toast("保存线程异常退出");
+                    }
                     self.close_allowed = false;
+                    self.close_confirm = true;
                 }
                 None => {}
             }
@@ -609,7 +635,7 @@ impl PdfApp {
         }
         self.help_window(&ctx);
         self.pdfium_help_window(&ctx);
-        self.autosave_tick();
+        self.autosave_tick(&ctx);
         self.apply_cursor(&ctx);
 
         if let (Some(b), Some(t0)) = (self.bench.as_mut(), bench_t0) {
@@ -752,6 +778,24 @@ impl PdfApp {
         );
         painter.rect_filled(rect, 8.0, egui::Color32::from_black_alpha(alpha));
         painter.galley(rect.min + pad, galley, egui::Color32::WHITE);
+    }
+
+    /// 自动保存失败时常驻的红字（不随时间淡出，直到保存成功）。
+    pub(crate) fn draw_autosave_error(&self, painter: &egui::Painter, avail: egui::Rect) {
+        let Some(err) = &self.autosave_error else { return };
+        let galley = painter.layout_no_wrap(
+            format!("⚠ {err}（稍后自动重试）"),
+            egui::FontId::proportional(12.0),
+            egui::Color32::from_rgb(220, 80, 70),
+        );
+        let pad = egui::vec2(10.0, 5.0);
+        let size = galley.size() + pad * 2.0;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(avail.left() + 12.0, avail.bottom() - size.y - 12.0),
+            size,
+        );
+        painter.rect_filled(rect, 6.0, egui::Color32::from_black_alpha(190));
+        painter.galley(rect.min + pad, galley, egui::Color32::from_rgb(240, 150, 140));
     }
 
     /// 画文字选中高亮。

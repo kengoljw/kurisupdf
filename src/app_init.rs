@@ -14,6 +14,11 @@ use std::collections::HashMap;
 
 impl PdfApp {
     pub(crate) fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        // 上次崩溃/强杀留下的明文工作副本：超过 1 小时的启动即清。
+        let removed = kurisupdf::pdfwrite::cleanup_stale_work_copies();
+        if removed > 0 {
+            eprintln!("已清理 {removed} 个残留工作副本");
+        }
         fonts::setup_chinese_fonts(&_cc.egui_ctx);
         // 记下显卡/驱动，卡顿日志里能看到（老 Intel 驱动 / 软件渲染一目了然）
         if let Some(gl) = &_cc.gl {
@@ -192,6 +197,9 @@ impl PdfApp {
             doc_path: None,
             save_path: None,
             save_dirty: None,
+            autosave_retry_at: None,
+            autosave_failures: 0,
+            autosave_error: None,
             pointer_pos: None,
             pointer_down: false,
             pick_list: None,
@@ -208,6 +216,8 @@ impl PdfApp {
             pending_view_reload: None,
             pending_replace_base: None,
             close_save_rx: None,
+            close_save_slot: None,
+            render_spawn_warned: false,
             export_rx: None,
             inbox_poll_at: None,
             compare: None,

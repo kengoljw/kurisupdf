@@ -130,6 +130,43 @@ fn pseudo_random(seed: u64, n: usize) -> Vec<u8> {
     out
 }
 
+/// 密码学安全随机：Windows 用 BCryptGenRandom，其它平台读 /dev/urandom，
+/// 都失败才退回原来的时间种子（仅极端环境兜底）。
+fn secure_random(n: usize) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h: *mut std::ffi::c_void,
+                buf: *mut u8,
+                len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        if n > 0 && n <= u32::MAX as usize {
+            let mut out = vec![0u8; n];
+            let r = unsafe {
+                BCryptGenRandom(std::ptr::null_mut(), out.as_mut_ptr(), n as u32, 0x2)
+            };
+            if r == 0 {
+                return out;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut out = vec![0u8; n];
+            if f.read_exact(&mut out).is_ok() {
+                return out;
+            }
+        }
+    }
+    pseudo_random(seed_now(), n)
+}
+
 fn seed_now() -> u64 {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -188,7 +225,7 @@ fn compute_u(file_key: &[u8], id0: &[u8]) -> [u8; 32] {
     let mut u = [0u8; 32];
     u[..16].copy_from_slice(&out[..16]);
     // R3+：后面 16 字节可以是任意值
-    u[16..].copy_from_slice(&pseudo_random(seed_now(), 16));
+    u[16..].copy_from_slice(&secure_random(16));
     u
 }
 
@@ -209,9 +246,8 @@ fn object_key(file_key: &[u8], id: ObjectId) -> [u8; 16] {
     out
 }
 
-fn enc_string(s: &[u8], key: &[u8; 16], seed: &mut u64) -> Result<Vec<u8>, String> {
-    *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let rnd = pseudo_random(*seed, 16);
+fn enc_string(s: &[u8], key: &[u8; 16], _seed: &mut u64) -> Result<Vec<u8>, String> {
+    let rnd = secure_random(16);
     let iv: [u8; 16] = rnd.try_into().map_err(|_| "IV 生成失败".to_string())?;
     aes128_cbc_encrypt(key, &iv, s)
 }
@@ -316,8 +352,41 @@ pub fn encrypt_document(
     if doc.is_encrypted() {
         return Err("这个文档已经是加密的".to_string());
     }
-    let id0 = pseudo_random(seed_now(), 16);
+    let id0 = secure_random(16);
     let o = compute_o(owner_pw, user_pw);
+    let file_key = compute_file_key(user_pw, &o, permissions, &id0);
+    let u = compute_u(&file_key, &id0);
+
+    let mut seed = seed_now();
+    let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
+    for id in ids {
+        if let Some(obj) = doc.objects.get_mut(&id) {
+            encrypt_object(obj, &file_key, id, &mut seed)?;
+        }
+    }
+    build_encrypt_dict(doc, &o, &u, permissions, &id0)
+}
+
+/// 与 `encrypt_document` 相同，但允许直接指定 `/O` 与 `/P`：
+/// 沿用原文件的 owner 值就等价于保留原所有者密码和权限位。
+fn encrypt_document_with(
+    doc: &mut Document,
+    user_pw: &str,
+    owner_o: Option<&[u8]>,
+    permissions: i32,
+) -> Result<(), String> {
+    if doc.is_encrypted() {
+        return Err(String::from("这个文档已经是加密的"));
+    }
+    let id0 = secure_random(16);
+    let o = match owner_o {
+        Some(v) if v.len() == 32 => {
+            let mut a = [0u8; 32];
+            a.copy_from_slice(v);
+            a
+        }
+        _ => compute_o(user_pw, user_pw),
+    };
     let file_key = compute_file_key(user_pw, &o, permissions, &id0);
     let u = compute_u(&file_key, &id0);
 
@@ -333,8 +402,37 @@ pub fn encrypt_document(
 
 /// 把（明文）文档加密后保存到 `path`；原文档保持不变。
 pub fn save_encrypted(doc: &Document, path: &Path, password: &str) -> Result<(), String> {
+    save_encrypted_with(doc, path, password, None, None)
+}
+
+/// 读取加密文件的 `/P` 权限位与 `/O`（owner 口令派生值）。
+/// 加密字典本身不加密，所以 `Document::load` 后就能拿到。
+pub fn read_encryption_info(path: &Path) -> Option<(i32, Vec<u8>)> {
+    let doc = Document::load(path).ok()?;
+    let enc = doc.get_encrypted().ok()?;
+    let p = enc.get(b"P").ok()?.as_i64().ok()? as i32;
+    let o = enc.get(b"O").ok()?.as_str().ok()?.to_vec();
+    if o.len() != 32 {
+        return None;
+    }
+    Some((p, o))
+}
+
+/// `keep`: 从原文件继承的 `(权限位, /O)`；给出时保持原权限与 owner 口令不变。
+/// 没给时按常规默认 `-3904`（禁复制/禁修改）重写，UI 需提示权限已重置。
+pub fn save_encrypted_with(
+    doc: &Document,
+    path: &Path,
+    password: &str,
+    keep: Option<(i32, Vec<u8>)>,
+    requested_permissions: Option<i32>,
+) -> Result<(), String> {
     let mut copy = doc.clone();
-    encrypt_document(&mut copy, password, password, -1)?;
+    let (permissions, owner_o) = match keep {
+        Some((p, o)) => (p, Some(o)),
+        None => (requested_permissions.unwrap_or(-3904), None),
+    };
+    encrypt_document_with(&mut copy, password, owner_o.as_deref(), permissions)?;
     // 交叉引用表一律用**传统 xref 表**：xref 流按规范不加密，但不少读取器（含 lopdf 自己）
     // 看到 /Encrypt 就会去解密它，解出乱码后整份文件都读不出来。传统表最省事也最兼容。
     copy.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
@@ -474,6 +572,45 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// P2-6 回归：加密随机数来自安全随机源，两次采样不能相同。
+    #[test]
+    fn secure_random_is_not_repeated() {
+        let a = secure_random(16);
+        let b = secure_random(16);
+        assert_eq!(a.len(), 16);
+        assert_ne!(a, b);
+        assert_ne!(secure_random(16), vec![0u8; 16]);
+    }
+
+    /// P1-1 回归：另存后权限位与 owner 口令（/O）都沿用原文件。
+    #[test]
+    fn save_encrypted_with_keeps_permissions_and_owner() {
+        let dir = std::env::temp_dir().join(format!("kurisu_p11_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src.pdf");
+        let dst = dir.join("out.pdf");
+        let mut doc = tiny_doc();
+        // 自定义权限位与 owner 口令（与用户口令不同）
+        encrypt_document(&mut doc, "user-pw", "owner-pw", -1028).unwrap();
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        doc.save(&src).unwrap();
+
+        let keep = read_encryption_info(&src).expect("应能读出 /P /O");
+        assert_eq!(keep.0, -1028);
+        let mut plain = Document::load_with_password(&src, "user-pw").unwrap();
+        save_encrypted_with(&plain, &dst, "user-pw", Some(keep.clone()), None).unwrap();
+        let out_keep = read_encryption_info(&dst).expect("产物加密信息");
+        assert_eq!(out_keep.0, -1028, "权限位必须保留");
+        assert_eq!(out_keep.1, keep.1, "/O 必须保留（owner 口令不变）");
+        // 用户口令仍能打开；换口令后 owner 值会被替换
+        assert!(Document::load_with_password(&dst, "user-pw").is_ok());
+        save_encrypted_with(&plain, &dst, "new-pw", None, None).unwrap();
+        let reset = read_encryption_info(&dst).unwrap();
+        assert_eq!(reset.0, -3904, "换密码时权限按默认收紧");
+        assert_ne!(reset.1, keep.1, "换密码时 owner 值应重算");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn object_key_depends_on_object_id() {
         let fk = [1u8; 16];
@@ -483,4 +620,5 @@ mod tests {
         assert_eq!(object_key(&fk, (5, 0)), object_key(&fk, (5, 0)));
     }
 }
+
 

@@ -19,6 +19,7 @@ mod app_props;
 mod app_session;
 mod app_render;
 mod app_view;
+mod app_paint;
 mod app_ui;
 mod clipboard;
 mod console;
@@ -1375,6 +1376,10 @@ struct PdfApp {
     /// 标注自动保存状态
     save_path: Option<std::path::PathBuf>,
     save_dirty: Option<std::time::Instant>,
+    /// 自动保存失败状态：指数退避的下一时刻 + 连续失败次数 + 常驻提示文字
+    autosave_retry_at: Option<std::time::Instant>,
+    autosave_failures: u32,
+    autosave_error: Option<String>,
     /// 上次保存时的结构哈希
     saved_hash: u64,
     /// 尺寸标注的第一点
@@ -1462,6 +1467,10 @@ struct PdfApp {
     close_save_rx: Option<
         std::sync::mpsc::Receiver<(Result<(), String>, Option<WorkingDoc>)>,
     >,
+    /// 与保存线程共享的工作副本槽：线程 panic / spawn 失败时从这里捡回
+    close_save_slot: Option<crate::app_files::SaveSlot>,
+    /// 渲染线程启动失败的提示是否已经弹过
+    render_spawn_warned: bool,
     /// 后台导出 PNG 的结果（导出大图纸时不能把 UI 卡住）
     export_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// 上次检查单实例交接目录的时刻

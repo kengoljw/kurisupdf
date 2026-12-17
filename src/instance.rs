@@ -23,10 +23,15 @@ mod win {
 /// 尝试成为唯一实例。返回 `true` 表示当前进程是第一个实例；
 /// 返回 `false` 表示已有实例在跑（调用方应把文件交过去然后退出）。
 pub fn acquire_single_instance() -> bool {
+    acquire_named_mutex("Local\\KURISUpdf_SingleInstance")
+}
+
+/// 按名字拿一个命名互斥体；返回 `false` 表示已有实例持有同名互斥体。
+pub fn acquire_named_mutex(mutex_name: &str) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        let name: Vec<u16> = std::ffi::OsStr::new("Local\\KURISUpdf_SingleInstance")
+        let name: Vec<u16> = std::ffi::OsStr::new(mutex_name)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -41,6 +46,7 @@ pub fn acquire_single_instance() -> bool {
     }
     #[cfg(not(windows))]
     {
+        let _ = mutex_name;
         true
     }
 }
@@ -94,6 +100,35 @@ pub fn take_inbox() -> Vec<PathBuf> {
     take_inbox_from(&inbox_dir())
 }
 
+/// 交接内容必须是一个本地盘上的 .pdf 绝对路径，长度 ≤ 520。
+/// 拒绝 UNC / 设备路径：网络共享路径会让 `Path::exists()` 发 SMB，
+/// 在同用户目录下泄露 NTLM 信息。
+pub fn valid_handoff_path(s: &str) -> Option<PathBuf> {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 520 {
+        return None;
+    }
+    // Windows: 只接受本地盘符绝对路径；UNC / 设备路径 / 相对路径一律拒。
+    #[cfg(windows)]
+    {
+        let b = s.as_bytes();
+        if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+            return None;
+        }
+        if s.contains("\\..") {
+            return None;
+        }
+    }
+    let path = PathBuf::from(s);
+    if !path
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("pdf"))
+    {
+        return None;
+    }
+    Some(path)
+}
+
 pub fn take_inbox_from(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -107,11 +142,11 @@ pub fn take_inbox_from(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in files {
         if let Ok(s) = std::fs::read_to_string(&p) {
-            let s = s.trim();
-            if !s.is_empty() {
-                out.push(PathBuf::from(s));
+            if let Some(path) = valid_handoff_path(&s) {
+                out.push(path);
             }
         }
+        // 不合法的也删掉，避免每帧反复读同一个坏文件
         let _ = std::fs::remove_file(&p);
     }
     out
@@ -289,8 +324,41 @@ mod tests {
 
     #[test]
     fn second_mutex_acquire_reports_existing_instance() {
-        // 同一个进程里再拿一次同名互斥体也会带 ERROR_ALREADY_EXISTS
-        assert!(acquire_single_instance(), "第一次应成功");
-        assert!(!acquire_single_instance(), "第二次应发现已有实例");
+        // 用独立名字测试：不能和正在运行的真实实例抢固定互斥体
+        let name = format!(
+            "Local\\KURISUpdf_Test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        assert!(acquire_named_mutex(&name), "第一次应成功");
+        assert!(!acquire_named_mutex(&name), "第二次应发现已有实例");
     }
+    /// P1-3 回归：UNC / 非 pdf / 超长交接内容被拒，正确本地路径放行。
+    #[test]
+    fn handoff_path_validation() {
+        assert!(valid_handoff_path(r"\\attacker\share\x.pdf").is_none());
+        assert!(valid_handoff_path(r"\\?\UNC\server\x.pdf").is_none());
+        assert!(valid_handoff_path(r"C:\Users\me\a.txt").is_none());
+        assert!(valid_handoff_path("a.pdf").is_none());
+        assert!(valid_handoff_path(&format!("C:\\a{}.pdf", "x".repeat(520))).is_none());
+        let ok = valid_handoff_path(r"C:\Users\me\图纸.PDF").expect("本地 pdf 应放行");
+        assert_eq!(ok.extension().unwrap(), "PDF");
+    }
+
+    #[test]
+    fn take_inbox_drops_invalid_entries() {
+        let dir = std::env::temp_dir().join(format!("kurisu_inbox_p13_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("bad.open"), r"\\attacker\share\x.pdf").unwrap();
+        std::fs::write(dir.join("good.open"), r"C:\tmp\ok.pdf").unwrap();
+        let got = take_inbox_from(&dir);
+        assert_eq!(got.len(), 1, "非法交接项不能返回");
+        assert_eq!(got[0], PathBuf::from(r"C:\tmp\ok.pdf"));
+        assert!(!dir.join("bad.open").exists(), "非法交接文件也要删掉");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

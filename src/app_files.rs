@@ -16,6 +16,86 @@ use eframe::egui;
 
 use crate::PdfApp;
 
+/// 「保存并退出」期间工作副本的共享槽：线程 panic / spawn 失败时 UI 还能把它捡回来。
+pub(crate) type SaveSlot = std::sync::Arc<std::sync::Mutex<Option<WorkingDoc>>>;
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("保存线程异常：{s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("保存线程异常：{s}")
+    } else {
+        String::from("保存线程异常退出")
+    }
+}
+
+/// 在 panic 保护下执行保存闭包。
+///
+/// 无论成功、返回 Err 还是 panic，`WorkingDoc` 都留在槽里不丢；
+/// 调用方在成功后再把槽清空，失败/异常时交给 UI 归还。
+pub(crate) fn guarded_save(
+    slot: &SaveSlot,
+    job: impl FnOnce(&mut WorkingDoc) -> Result<(), String>,
+) -> Result<(), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = guard.as_mut() else {
+            return Err(String::from("工作副本已被取走，无法保存"));
+        };
+        job(w)
+    }))
+    .unwrap_or_else(|payload| Err(panic_message(&payload)))
+}
+
+/// 侧车文件读坏时改名留存（`<name>.kurisu.json.corrupt-<unix秒>`），
+/// 免得下一次自动保存把坏文件和里面残存的标注一起覆盖掉。
+/// 返回备份路径；文件不存在或改名失败返回 None。
+pub(crate) fn backup_corrupt_sidecar(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned())?;
+    let backup = path.with_file_name(format!("{name}.corrupt-{stamp}"));
+    std::fs::rename(path, &backup).ok()?;
+    Some(backup)
+}
+
+/// 侧车 JSON 原子写：同目录临时文件 → 落盘 → rename 覆盖。
+/// 返回最后一个错误（避免半截 JSON 被下次打开当成坏文件）。
+pub(crate) fn write_sidecar_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "project".into());
+    let tmp = dir.join(format!(
+        ".{stem}.kurisu-tmp-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let res = std::fs::write(&tmp, text)
+        .map_err(|e| format!("{e}"))
+        .and_then(|_| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| e.to_string())
+        })
+        .and_then(|_| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 impl PdfApp {
     // ===== 文件与页面操作 =====
 
@@ -33,19 +113,25 @@ impl PdfApp {
         }
         let dirty = self.working.as_ref().map(|w| w.dirty).unwrap_or(false);
         if dirty {
-            let bak = self.backup_once();
+            // 备份失败是硬失败：绝不冒着丢原文件的风险继续写盘
+            let bak = match self.backup_once() {
+                Ok(b) => b,
+                Err(e) => {
+                    self.toast(e);
+                    return;
+                }
+            };
+            let pw = self.password.clone();
+            // 原文件带密码且密码没变：沿用 /P、/O，别把权限位和 owner 口令偷偷改掉
+            let inherited = kurisupdf::pdfcrypt::read_encryption_info(&path);
             let res = {
                 let w = self.working.as_mut().unwrap();
-                match self.password.clone() {
-                    Some(pw) if !pw.is_empty() => {
-                        kurisupdf::pdfcrypt::save_encrypted(&w.doc, &path, &pw)
-                    }
-                    _ => w
-                        .doc
-                        .save(&path)
-                        .map(|_| ())
-                        .map_err(|e| format!("保存失败：{e}")),
-                }
+                kurisupdf::pdfwrite::save_pdf_atomic_with(
+                    &mut w.doc,
+                    &path,
+                    pw.as_deref(),
+                    inherited,
+                )
             };
             match res {
                 Ok(_) => {
@@ -86,14 +172,20 @@ impl PdfApp {
     }
 
     /// 备份一次原文件（`<名字>.bak.pdf`，已存在就不覆盖）。
-    pub(crate) fn backup_once(&self) -> Option<std::path::PathBuf> {
-        let bak = self.backup_path_for()?;
+    ///
+    /// 备份失败必须返回 Err：调用方要中止保存，原文件一个字节都不能动。
+    pub(crate) fn backup_once(&self) -> Result<Option<std::path::PathBuf>, String> {
+        let Some(bak) = self.backup_path_for() else {
+            return Ok(None);
+        };
         if !bak.exists() {
-            if let Some(src) = self.doc_path.as_ref() {
-                let _ = std::fs::copy(src, &bak);
-            }
+            let Some(src) = self.doc_path.as_ref() else {
+                return Ok(None);
+            };
+            std::fs::copy(src, &bak)
+                .map_err(|e| format!("备份原文件失败：{e}；已中止保存，原文件未改动"))?;
         }
-        Some(bak)
+        Ok(Some(bak))
     }
 
     /// 「保存并退出」：侧车 json 先写（很小），整份 PDF 的写盘/备份放后台线程，
@@ -115,43 +207,58 @@ impl PdfApp {
         let pdf_dirty = self.working.as_ref().map(|w| w.dirty).unwrap_or(false);
         if pdf_dirty {
             let Some(path) = self.doc_path.clone() else { return };
-            let Some(mut w) = self.working.take() else { return };
+            let Some(w) = self.working.take() else { return };
             let password = self.password.clone();
+            let inherited = kurisupdf::pdfcrypt::read_encryption_info(&path);
             let bak = self.backup_path_for();
+            let slot: SaveSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(w)));
+            let thread_slot = slot.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             self.close_save_rx = Some(rx);
-            std::thread::Builder::new()
+            self.close_save_slot = Some(slot.clone());
+            let spawned = std::thread::Builder::new()
                 .name("save-on-exit".into())
                 .spawn(move || {
-                    let res: Result<(), String> = (|| {
+                    let res = guarded_save(&thread_slot, |w| {
                         if let Some(bak) = &bak {
                             if !bak.exists() {
                                 std::fs::copy(&path, bak)
                                     .map_err(|e| format!("备份失败：{e}"))?;
                             }
                         }
-                        match &password {
-                            Some(pw) if !pw.is_empty() => {
-                                kurisupdf::pdfcrypt::save_encrypted(&w.doc, &path, pw)
-                            }
-                            _ => w
-                                .doc
-                                .save(&path)
-                                .map(|_| ())
-                                .map_err(|e| format!("保存失败：{e}")),
-                        }?;
+                        kurisupdf::pdfwrite::save_pdf_atomic_with(
+                            &mut w.doc,
+                            &path,
+                            password.as_deref(),
+                            inherited.clone(),
+                        )?;
                         w.dirty = false;
                         Ok(())
-                    })();
-                    let keep = if res.is_ok() {
-                        let _ = std::fs::remove_file(&w.temp);
-                        None
-                    } else {
-                        Some(w)
+                    });
+                    // 成功：清空槽并删临时镜像；失败/panic：把工作副本送回 UI。
+                    let keep = {
+                        let mut guard = thread_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        let w = guard.take();
+                        if res.is_ok() {
+                            if let Some(w) = &w {
+                                let _ = std::fs::remove_file(&w.temp);
+                            }
+                            None
+                        } else {
+                            w
+                        }
                     };
                     let _ = tx.send((res, keep));
-                })
-                .ok();
+                });
+            if let Err(e) = spawned {
+                // spawn 失败也要把工作副本还回去，绝不让编辑凭空消失
+                self.close_save_rx = None;
+                self.close_save_slot = None;
+                self.working = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                self.toast(format!("启动保存线程失败：{e}"));
+                self.close_allowed = false;
+                return;
+            }
             self.status = "正在保存 PDF，完成后自动退出…".to_owned();
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
             return;
@@ -503,7 +610,11 @@ impl PdfApp {
             .cloned()
             .collect();
         let name = dst.file_name().unwrap_or_default().to_string_lossy().to_string();
-        if mine.is_empty() {
+        // 原文件带密码时，即使没有标注也不能走裸 copy：
+        // 有未保存页面改动时 src 是明文暂存文件，copy 出去会把密码弄丢。
+        let pw = self.password.as_deref();
+        let keep_encrypted = pw.is_some_and(|p| !p.is_empty());
+        if mine.is_empty() && !keep_encrypted {
             match std::fs::copy(&src, &dst) {
                 Ok(_) => self.toast(format!("已另存为 {name}")),
                 Err(e) => self.toast(format!("另存为失败：{e}")),
@@ -514,11 +625,16 @@ impl PdfApp {
                 &dst,
                 &self.annot.items,
                 &self.annot.hidden_pdf,
-                self.password.as_deref(),
+                pw,
+                pw, // 输出沿用原密码：另存副本不能悄悄变成明文
                 &self.symbols,
                 &self.annot.seq,
             ) {
-                Ok(r) => self.toast(format!("已另存为 {name}（含 {} 个标注）", r.written)),
+                Ok(r) => self.toast(format!(
+                    "已另存为 {name}（含 {} 个标注{}）",
+                    r.written,
+                    if keep_encrypted { "，保留原密码" } else { "" }
+                )),
                 Err(e) => self.toast(format!("另存为失败：{e}")),
             }
         }
@@ -1075,6 +1191,7 @@ impl PdfApp {
                             &store.items,
                             &store.hidden_pdf,
                             None,
+                            None,
                             &symbols,
                             &store.seq,
                         ) {
@@ -1411,6 +1528,7 @@ impl PdfApp {
                 &self.annot.items,
                 &self.annot.hidden_pdf,
                 self.password.as_deref(),
+                self.password.as_deref(), // 写回产物保持加密语义
                 &self.symbols,
                 &self.annot.seq,
             ) {
@@ -1495,13 +1613,16 @@ impl PdfApp {
         }
     }
 
-    /// 立即保存项目文件（标注 + 比例尺），返回结果。
+    /// 立即保存项目文件（标注 + 比例尺）：先写同目录临时文件再原子替换。
     pub(crate) fn save_project_now(&mut self) {
-        if let Some(path) = &self.save_path {
+        if let Some(path) = &self.save_path.clone() {
             let text = self.annot.to_project_json();
-            match std::fs::write(path, text) {
+            match write_sidecar_atomic(path, &text) {
                 Ok(_) => {
                     self.save_dirty = None;
+                    self.autosave_error = None;
+                    self.autosave_retry_at = None;
+                    self.autosave_failures = 0;
                 }
                 Err(e) => {
                     self.status = format!("保存项目失败：{e}");
@@ -1515,12 +1636,18 @@ impl PdfApp {
     }
 
     /// 自动保存：用结构哈希判断有没有改动（这样拖动顶点、改样式也能捕获）
-    pub(crate) fn autosave_tick(&mut self) {
+    pub(crate) fn autosave_tick(&mut self, ctx: &egui::Context) {
         let Some(path) = self.save_path.clone() else { return };
         let h = self.annot.user_hash();
         if h == self.saved_hash {
             self.save_dirty = None;
             return;
+        }
+        // 失败后指数退避：2s → 4s → 8s … 上限 60s，不再每 1.5s 刷一次 toast。
+        if let Some(t) = self.autosave_retry_at {
+            if std::time::Instant::now() < t {
+                return;
+            }
         }
         match self.save_dirty {
             None => {
@@ -1531,14 +1658,27 @@ impl PdfApp {
             _ => {}
         }
         let text = self.annot.to_project_json();
-        match std::fs::write(&path, text) {
+        match write_sidecar_atomic(&path, &text) {
             Ok(_) => {
                 self.saved_hash = h;
                 self.save_dirty = None;
+                self.autosave_error = None;
+                self.autosave_retry_at = None;
+                self.autosave_failures = 0;
             }
             Err(e) => {
-                self.toast(format!("自动保存失败：{e}"));
+                self.autosave_failures = self.autosave_failures.saturating_add(1);
+                let secs = 2u64.saturating_mul(1u64 << self.autosave_failures.min(5));
+                let wait = std::time::Duration::from_secs(secs.min(60));
+                self.autosave_retry_at = Some(std::time::Instant::now() + wait);
+                // 失败后也要安排下一次唤醒，不能等用户碰窗口才重试
+                ctx.request_repaint_after(wait);
+                self.autosave_error = Some(format!("自动保存失败：{e}"));
                 self.save_dirty = None;
+                // 只提示一次；之后由底部状态行常驻显示。
+                if self.autosave_failures == 1 {
+                    self.toast(self.autosave_error.clone().unwrap_or_default());
+                }
             }
         }
     }

@@ -808,7 +808,7 @@ impl PdfApp {
                             .desired_width(190.0)
                             .hint_text("user-door-1"),
                     )
-                    .on_hover_text("写进侧车的标识；改了图库内容别复用旧编号");
+                    .on_hover_text("写进侧车的标识；只允许字母、数字、-、_（1–64 字符），改了图库内容别复用旧编号");
                 });
                 ui.horizontal(|ui| {
                     ui.label("分类");

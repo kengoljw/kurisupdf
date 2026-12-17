@@ -58,9 +58,9 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 `view_reload_defers_instead_of_blocking_the_ui_thread`、
 `loupe_paints_from_region_texture_without_page_texture`。
 
-## 测试清单（303 个）
+## 测试清单（308 个）
 
-### lib（175 个）
+### lib（173 个）
 
 | 模块 | 数量 | 覆盖 |
 |---|---|---|
@@ -83,7 +83,7 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `icons::audit` | 1 | 所有工具栏图标名真实存在 |
 | `render::tests` | 1 | 被顶掉的请求批量回传"取消"结果（每个请求一条、`cancelled=true`、`image=None`）——保证 `busy` 计数平衡、主线程清掉在途标记 |
 
-### bin（128 个）
+### bin（135 个）
 
 | 分组 | 覆盖 |
 |---|---|

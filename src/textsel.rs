@@ -161,7 +161,7 @@ impl TextSel {
         chars
             .iter()
             .enumerate()
-            .min_by(|a, b| a.1.dist2(x, y).partial_cmp(&b.1.dist2(x, y)).unwrap())
+            .min_by(|a, b| a.1.dist2(x, y).total_cmp(&b.1.dist2(x, y)))
             .filter(|(_, c)| c.dist2(x, y) <= (pad * 6.0).powi(2))
             .map(|(i, _)| i)
     }

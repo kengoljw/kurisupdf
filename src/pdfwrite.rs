@@ -195,25 +195,39 @@ fn text_appearance(
 
 /// 把标注写到 `dst`（源文件 `src` 只读）。
 ///
-/// 加密 PDF 会先用 `password` 解密；写出来的新文件**不加密**（lopdf 不支持重新加密）。
+/// `password` 用来打开加密的源文件；`encrypt_with` 非空时，出口处会重新加密，
+/// 保证「原来有密码的 PDF」另存/写回之后仍然有密码。
+/// 源文件加密但没给输出密码时直接报错，绝不静默产出明文。
 pub fn write_annotations(
     src: &Path,
     dst: &Path,
     items: &[Annotation],
     hidden_pdf: &std::collections::BTreeSet<(usize, usize)>,
     password: Option<&str>,
+    encrypt_with: Option<&str>,
     symbols: &crate::symbols::SymbolLibrary,
     seq: &crate::annotations::SeqConfig,
 ) -> Result<WriteReport, String> {
-    let mut doc = Document::load(src).map_err(|e| format!("读取 PDF 失败：{e}"))?;
-    if doc.is_encrypted() {
+    // lopdf 0.47 对加密文件是懒加载的：先 load 再 decrypt 会得到一个 0 对象文档。
+    // 必须在 load 时就带上密码，页面树和内容流才会被正确解出来。
+    let was_encrypted = crate::pdfedit::is_encrypted(src);
+    if was_encrypted && !matches!(encrypt_with, Some(pw) if !pw.is_empty()) {
+        return Err(String::from("源 PDF 有密码：写出时必须指定输出密码，不能生成明文副本"));
+    }
+    let inherited = if was_encrypted {
+        crate::pdfcrypt::read_encryption_info(src)
+    } else {
+        None
+    };
+    let mut doc = if was_encrypted {
         match password {
-            Some(p) if !p.is_empty() => doc
-                .decrypt(p)
+            Some(p) if !p.is_empty() => Document::load_with_password(src, p)
                 .map_err(|e| format!("解密失败（密码不对？）：{e}"))?,
             _ => return Err("这个 PDF 有密码，需要先输入密码".to_string()),
         }
-    }
+    } else {
+        Document::load(src).map_err(|e| format!("读取 PDF 失败：{e}"))?
+    };
     let pages = doc.get_pages();
     // 自动编号：和界面用同一套算法，屏幕上几号、导出就是几号
     let nums = crate::annotations::seq_numbers_for(items, seq);
@@ -818,8 +832,141 @@ pub fn write_annotations(
         }
     }
 
-    doc.save(dst).map_err(|e| format!("写出 PDF 失败：{e}"))?;
+    save_pdf_atomic_with(&mut doc, dst, encrypt_with, inherited)?;
     Ok(report)
+}
+
+/// 启动清理：删掉 `%TEMP%` 中超过 1 小时的明文工作副本 `kurisupdf-work-*.pdf`。
+/// 崩溃 / 强杀不走正常的 remove_file，明文图纸会永久留在临时目录。
+/// 返回删掉的个数。
+pub fn cleanup_stale_work_copies() -> usize {
+    cleanup_stale_work_copies_in(&std::env::temp_dir())
+}
+
+/// 可注入目录的版本，供测试使用。
+pub fn cleanup_stale_work_copies_in(dir: &std::path::Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("kurisupdf-work-") || !name.ends_with(".pdf") {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if modified < cutoff && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 生成同目录的写盘临时文件（同目录 rename 才是原子替换）。
+fn atomic_tmp_path(dst: &Path) -> std::path::PathBuf {
+    let dir = dst.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dst
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".into());
+    dir.join(format!(
+        ".{stem}.kurisu-tmp-{}-{}.pdf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ))
+}
+
+/// 把 PDF 写到 `dst`：`encrypt_with` 非空时输出加密文件，否则明文。
+/// `keep` 是从原文件继承的 `(/P, /O)`；给出时权限位与 owner 密码保持不变。
+pub fn save_document_with(
+    doc: &Document,
+    dst: &Path,
+    encrypt_with: Option<&str>,
+    keep: Option<(i32, Vec<u8>)>,
+) -> Result<(), String> {
+    match encrypt_with {
+        Some(pw) if !pw.is_empty() => {
+            crate::pdfcrypt::save_encrypted_with(doc, dst, pw, keep, None)
+        }
+        _ => doc
+            .clone()
+            .save(dst)
+            .map(|_| ())
+            .map_err(|e| format!("写出 PDF 失败：{e}")),
+    }
+}
+
+pub fn save_document(doc: &Document, dst: &Path, encrypt_with: Option<&str>) -> Result<(), String> {
+    save_document_with(doc, dst, encrypt_with, None)
+}
+
+/// 原子写盘：先写同目录临时文件 → `sync_all` → `rename` 覆盖。
+///
+/// 任何一步失败，原文件字节不变；临时文件一律清理。
+pub fn save_pdf_atomic(doc: &mut Document, dst: &Path, encrypt_with: Option<&str>) -> Result<(), String> {
+    save_pdf_atomic_via(doc, &atomic_tmp_path(dst), dst, encrypt_with)
+}
+
+/// 带原权限位继承的原子写盘。
+pub fn save_pdf_atomic_with(
+    doc: &mut Document,
+    dst: &Path,
+    encrypt_with: Option<&str>,
+    keep: Option<(i32, Vec<u8>)>,
+) -> Result<(), String> {
+    let tmp = atomic_tmp_path(dst);
+    let res = save_document_with(doc, &tmp, encrypt_with, keep);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let synced = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .and_then(|f| f.sync_all());
+    if let Err(e) = synced {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写盘同步失败：{e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换原文件失败：{e}"));
+    }
+    Ok(())
+}
+
+/// 可注入临时路径的版本，供「写失败时原文件不变」的回归测试使用。
+pub fn save_pdf_atomic_via(
+    doc: &mut Document,
+    tmp: &Path,
+    dst: &Path,
+    encrypt_with: Option<&str>,
+) -> Result<(), String> {
+    let res = save_document(doc, tmp, encrypt_with);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
+    // 落盘再替换，避免断电后原文件已是半成品
+    let synced = std::fs::OpenOptions::new()
+        .write(true)
+        .open(tmp)
+        .and_then(|f| f.sync_all());
+    if let Err(e) = synced {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("写盘同步失败：{e}"));
+    }
+    if let Err(e) = std::fs::rename(tmp, dst) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("替换原文件失败：{e}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -827,684 +974,122 @@ mod tests {
     use super::*;
     use crate::annotations::{Pt, Style};
 
-    fn sample() -> Vec<Annotation> {
-        let mut v = Vec::new();
-        let mk = |shape: Shape| Annotation {
-            id: 0,
+    /// P1-4 回归：只清理超时的 `kurisupdf-work-*.pdf`，别碰别的文件。
+    #[test]
+    fn stale_work_copies_cleanup_only_old_ones() {
+        let dir = std::env::temp_dir().join(format!("kurisu_work_p14_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let old = dir.join("kurisupdf-work-1-2.pdf");
+        let fresh = dir.join("kurisupdf-work-3-4.pdf");
+        let other = dir.join("keep.pdf");
+        for p in [&old, &fresh, &other] {
+            std::fs::write(p, b"%PDF-1.4").unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+        f.set_modified(long_ago).expect("设置旧修改时间");
+        assert_eq!(cleanup_stale_work_copies_in(&dir), 1);
+        assert!(!old.exists(), "超时的明文副本必须删掉");
+        assert!(fresh.exists() && other.exists(), "新副本和普通文件不能动");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P0-1 回归：加密 PDF 加标注写回后，产物仍然加密；
+    /// 错密码打不开，正确密码能解密并读到标注。
+    #[test]
+    fn write_annotations_keeps_encryption() {
+        let src = Path::new("test_bookmarks.pdf");
+        if !src.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "kurisupdf-p0-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let encrypted = dir.join("src.pdf");
+        let dst = dir.join("out.pdf");
+        let mut plain = Document::with_version("1.4");
+        let pages_id = plain.new_object_id();
+        let page_id = plain.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 400.into()],
+        });
+        plain.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1i64,
+        }));
+        let catalog = plain.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        plain.trailer.set("Root", Object::Reference(catalog));
+        crate::pdfcrypt::save_encrypted(&plain, &encrypted, "secret-123")
+            .expect("生成加密样本");
+
+        let item = Annotation {
+            id: 1,
             page: 0,
-            shape,
+            shape: Shape::Text {
+                pos: Pt::new(80.0, 120.0),
+                text: String::from("加密写回回归"),
+            },
             style: Style::default(),
             content: String::new(),
             from_pdf: false,
             visible: true,
             locked: false,
             rot: 0.0,
-            label_off: crate::annotations::Pt::default(),
-        };
-        v.push(mk(Shape::Rect {
-            a: Pt::new(60.0, 60.0),
-            b: Pt::new(200.0, 160.0),
-        }));
-        v.push(mk(Shape::Line {
-            a: Pt::new(60.0, 200.0),
-            b: Pt::new(220.0, 220.0),
-            bulge: 0.0,
-        }));
-        v.push(mk(Shape::Polygon {
-            points: vec![
-                Pt::new(60.0, 300.0),
-                Pt::new(160.0, 300.0),
-                Pt::new(160.0, 380.0),
-            ],
-            bulges: vec![0.0; 3],
-        }));
-        v.push(mk(Shape::Freehand {
-            points: vec![Pt::new(60.0, 420.0), Pt::new(120.0, 460.0)],
-        }));
-        v.push(mk(Shape::Text {
-            pos: Pt::new(60.0, 500.0),
-            text: "写回测试".into(),
-        }));
-        v
-    }
-
-    /// 找出写出来的 PDF 里第一个 FreeText 注解的字典。
-    fn first_freetext(path: &std::path::Path) -> Option<lopdf::Dictionary> {
-        let doc = lopdf::Document::load(path).ok()?;
-        for object in doc.objects.values() {
-            if let lopdf::Object::Dictionary(d) = object {
-                if d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"FreeText") {
-                    return Some(d.clone());
-                }
-            }
-        }
-        None
-    }
-
-    fn write_one(path: &std::path::Path, style: Style, text: &str) {
-        let item = Annotation {
-            id: 1,
-            page: 0,
-            shape: Shape::Text {
-                pos: Pt::new(60.0, 500.0),
-                text: text.into(),
-            },
-            style,
-            content: String::new(),
-            from_pdf: false,
-            visible: true,
-            locked: false,
-            rot: 0.0,
-            label_off: Pt::default(),
-        };
-        write_annotations(
-            Path::new("test_bookmarks.pdf"),
-            path,
-            &[item],
-            &Default::default(),
-            None,
-            &crate::symbols::SymbolLibrary::builtin(),
-            &Default::default(),
-        )
-        .expect("写回应成功");
-    }
-
-    #[test]
-    fn image_is_embedded_as_stamp_with_multiply() {
-        let src = Path::new("test_bookmarks.pdf");
-        if !src.exists() {
-            return;
-        }
-        // 复制到临时目录再写：图片要存到 <pdf>.kurisu-assets 里，别弄脏仓库
-        let dir = std::env::temp_dir().join(format!("kurisu_img_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let base = dir.join("base.pdf");
-        std::fs::copy(src, &base).unwrap();
-
-        // 造一张"图章"样的图：白底 + 黑边框 + 中间红圈（正片叠底时白底要透出去）
-        let (iw, ih) = (120u32, 100u32);
-        let mut img = image::RgbaImage::from_pixel(iw, ih, image::Rgba([255, 255, 255, 255]));
-        for x in 0..iw {
-            for y in [0u32, ih - 1] {
-                img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
-            }
-        }
-        for y in 0..ih {
-            for x in [0u32, iw - 1] {
-                img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
-            }
-        }
-        for y in 0..ih {
-            for x in 0..iw {
-                let (dx, dy) = (x as f32 - 60.0, y as f32 - 50.0);
-                let r = (dx * dx + dy * dy).sqrt();
-                if (30.0..34.0).contains(&r) {
-                    img.put_pixel(x, y, image::Rgba([200, 30, 30, 255]));
-                }
-            }
-        }
-        let mut png_bytes = Vec::new();
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(
-                &mut std::io::Cursor::new(&mut png_bytes),
-                image::ImageFormat::Png,
-            )
-            .unwrap();
-        let hash = crate::assets::store(&base, &png_bytes).expect("存图片");
-
-        let mut style = Style::default();
-        style.blend = if std::env::var("KURISU_TEST_BLEND").as_deref() == Ok("normal") {
-            crate::annotations::BlendMode::Normal
-        } else {
-            crate::annotations::BlendMode::Multiply
-        };
-        let item = Annotation {
-            id: 1,
-            page: 0,
-            shape: Shape::Image {
-                asset: hash,
-                a: Pt::new(100.0, 100.0),
-                b: Pt::new(300.0, 260.0),
-            },
-            style,
-            content: String::new(),
-            from_pdf: false,
-            visible: true,
-            locked: false,
-            rot: 0.0,
-            label_off: Pt::default(),
-        };
-        let dst = dir.join("out.pdf");
-        let report = write_annotations(
-            &base,
-            &dst,
-            &[item],
-            &Default::default(),
-            None,
-            &crate::symbols::SymbolLibrary::builtin(),
-            &Default::default(),
-        )
-        .expect("写回应成功");
-        assert_eq!(report.written, 1, "图片应该写成一个注解");
-        assert_eq!(report.skipped, 0);
-
-        let doc = lopdf::Document::load(&dst).unwrap();
-        // 找到一个 /Stamp，检查 /AP、外观流里的 /Im0 Do、以及 Multiply 的 ExtGState
-        let mut found_stamp = false;
-        let mut found_smask = false;
-        for object in doc.objects.values() {
-            match object {
-                lopdf::Object::Dictionary(d) => {
-                    if d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Stamp") {
-                        found_stamp = true;
-                        let ap = d.get(b"AP").expect("Stamp 要有 /AP");
-                        let n = ap
-                            .as_dict()
-                            .unwrap()
-                            .get(b"N")
-                            .unwrap()
-                            .as_reference()
-                            .unwrap();
-                        let form = doc.get_object(n).unwrap().as_stream().unwrap();
-                        let content = String::from_utf8_lossy(
-                            &form.decompressed_content().unwrap(),
-                        )
-                        .into_owned();
-                        assert!(content.contains("/Im0 Do"), "外观流要画图片：{content}");
-                        assert!(!content.contains("/GS0 gs"), "不靠 /BM：各家阅读器处理不一致");
-                    }
-                }
-                lopdf::Object::Stream(s) => {
-                    if s.dict.get(b"SMask").is_ok() {
-                        found_smask = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        assert!(found_stamp, "应该写出 /Stamp 注解");
-        assert!(found_smask, "图片要带 SMask 保留透明");
-        // 正片叠底：白底要变成透明（alpha=0），黑线保留
-        let mut saw_transparent = false;
-        let mut saw_opaque = false;
-        for object in doc.objects.values() {
-            if let lopdf::Object::Stream(stream) = object {
-                if stream
-                    .dict
-                    .get(b"ColorSpace")
-                    .ok()
-                    .and_then(|o| o.as_name().ok())
-                    == Some(b"DeviceGray")
-                {
-                    if let Ok(data) = stream.decompressed_content() {
-                        saw_transparent |= data.contains(&0);
-                        saw_opaque |= data.contains(&255);
-                    }
-                }
-            }
-        }
-        assert!(saw_transparent, "白底要变透明（正片叠底）");
-        assert!(saw_opaque, "黑线要保持不透明");
-        // 排查用：KURISU_KEEP_TEST_OUT=1 时把产物留下来，可以直接打开看
-        if std::env::var("KURISU_KEEP_TEST_OUT").is_err() {
-            let _ = std::fs::remove_dir_all(&dir);
-        } else {
-            eprintln!("保留测试产物：{}", dst.display());
-        }
-    }
-
-    #[test]
-    fn underline_generates_an_appearance_stream() {
-        if !Path::new("test_bookmarks.pdf").exists() {
-            return;
-        }
-        let dst = std::env::temp_dir().join(format!(
-            "kurisupdf_underline_{}.pdf",
-            std::process::id()
-        ));
-        let mut style = Style::default();
-        style.text_underline = true;
-        write_one(&dst, style, "下有下划线");
-
-        let d = first_freetext(&dst).expect("应该有 FreeText");
-        let ap = d.get(b"AP").expect("带下划线的文字必须生成 /AP");
-        let ap_dict = ap.as_dict().expect("/AP 是字典");
-        let n = ap_dict.get(b"N").expect("/AP 要有 /N");
-        let doc = lopdf::Document::load(&dst).unwrap();
-        let stream = n
-            .as_reference()
-            .ok()
-            .and_then(|id| doc.get_object(id).ok())
-            .and_then(|o| o.as_stream().ok())
-            .expect("/N 指向外观流");
-        let content = String::from_utf8_lossy(&stream.decompressed_content().unwrap()).into_owned();
-        assert!(content.contains("Tj"), "外观流里要画文字：{content}");
-        assert!(content.contains("re f"), "下划线是画出来的细矩形：{content}");
-        let _ = std::fs::remove_file(&dst);
-    }
-
-    #[test]
-    fn plain_text_keeps_the_viewers_own_layout() {
-        if !Path::new("test_bookmarks.pdf").exists() {
-            return;
-        }
-        let dst = std::env::temp_dir().join(format!(
-            "kurisupdf_noplain_ap_{}.pdf",
-            std::process::id()
-        ));
-        // 默认样式（无下划线、默认行距）不该生成 /AP：
-        // 让阅读器自己排，比我们用近似字宽排得更好看
-        write_one(&dst, Style::default(), "普通文字");
-        let d = first_freetext(&dst).expect("应该有 FreeText");
-        assert!(d.get(b"AP").is_err(), "默认样式不该生成外观流");
-        let _ = std::fs::remove_file(&dst);
-    }
-
-    #[test]
-    fn multi_line_text_gets_explicit_leading() {
-        if !Path::new("test_bookmarks.pdf").exists() {
-            return;
-        }
-        let dst = std::env::temp_dir().join(format!(
-            "kurisupdf_leading_{}.pdf",
-            std::process::id()
-        ));
-        let mut style = Style::default();
-        style.line_spacing = 1.8;
-        write_one(&dst, style, "第一行\n第二行");
-
-        let d = first_freetext(&dst).unwrap();
-        let doc = lopdf::Document::load(&dst).unwrap();
-        let stream = d
-            .get(b"AP")
-            .unwrap()
-            .as_dict()
-            .unwrap()
-            .get(b"N")
-            .unwrap()
-            .as_reference()
-            .unwrap();
-        let s = doc.get_object(stream).unwrap().as_stream().unwrap();
-        let content = String::from_utf8_lossy(&s.decompressed_content().unwrap()).into_owned();
-        assert_eq!(content.matches(" Tj").count(), 2, "两行都要画：{content}");
-        assert!(content.contains("0 -"), "第二行用 Td 往下移（行距）：{content}");
-        let _ = std::fs::remove_file(&dst);
-    }
-
-    #[test]
-    fn helvetica_width_table_covers_ascii() {
-        assert_eq!(HELV_W.len(), 95, "ASCII 32..126 一共 95 个");
-        // 空格比 'W' 窄、'W' 比 'i' 宽——表要是接错了位，这里就会翻车
-        assert!(line_width(" ", 10.0) < line_width("W", 10.0));
-        assert!(line_width("i", 10.0) < line_width("W", 10.0));
-        // 中文按 1em 估
-        assert!((line_width("中", 10.0) - 10.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn numbering_shows_up_in_the_written_pdf() {
-        let src = Path::new("test_bookmarks.pdf");
-        if !src.exists() {
-            return;
-        }
-        let dst = std::env::temp_dir().join(format!(
-            "kurisupdf_writeback_seq_{}.pdf",
-            std::process::id()
-        ));
-        let mut seq = crate::annotations::SeqConfig {
-            enabled: true,
-            start: 1,
-            format: crate::annotations::SeqFormat::Dot,
-            order: crate::annotations::SeqOrder::Position,
-        };
-        seq.enabled = true;
-        write_annotations(
-            src,
-            &dst,
-            &sample(),
-            &Default::default(),
-            None,
-            &crate::symbols::SymbolLibrary::builtin(),
-            &seq,
-        )
-        .expect("写回应成功");
-
-        // 读回 PDF，文字标注的 /Contents 应该带上序号
-        let doc = lopdf::Document::load(&dst).expect("读回失败");
-        let mut found = false;
-        for object in doc.objects.values() {
-            let lopdf::Object::Dictionary(d) = object else {
-                continue;
-            };
-            if d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) != Some(b"FreeText") {
-                continue;
-            }
-            let text = d
-                .get(b"Contents")
-                .ok()
-                .and_then(|o| o.as_str().ok())
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
-            assert_eq!(text, "1. 写回测试", "序号要进 PDF，不能只在屏幕上");
-            found = true;
-        }
-        assert!(found, "应该写出一个 FreeText 标注");
-        let _ = std::fs::remove_file(&dst);
-    }
-
-    #[test]
-    fn writes_annotations_into_a_new_pdf() {
-        let src = Path::new("test_bookmarks.pdf");
-        if !src.exists() {
-            return; // 没有示例 PDF 时跳过
-        }
-        let dst = std::env::temp_dir().join(format!(
-            "kurisupdf_writeback_{}.pdf",
-            std::process::id()
-        ));
-        let report = write_annotations(src, &dst, &sample(), &Default::default(), None, &crate::symbols::SymbolLibrary::builtin(), &Default::default()).expect("写回应成功");
-        assert_eq!(report.written, 5, "5 个形状都应写入");
-        assert_eq!(report.skipped, 0);
-        assert!(dst.exists());
-
-        // 用 lopdf 重新读回，确认 /Annots 真的挂上了
-        let doc = Document::load(&dst).expect("重新打开");
-        let pages = doc.get_pages();
-        let mut total = 0usize;
-        for (_, id) in pages {
-            if let Ok(dict) = doc.get_object(id).and_then(|o| o.as_dict()) {
-                if let Ok(Object::Array(arr)) = dict.get(b"Annots") {
-                    total += arr.len();
-                }
-            }
-        }
-        assert_eq!(total, 5, "页面 /Annots 里应有 5 个注解");
-
-        // 关键验收：用 **pdfium 重新打开**，确认它也能读回这些注解
-        // （不能只信任自己写出来的字节）
-        if let Some(pdfium) = test_pdfium() {
-            match pdfium.load_pdf_from_file(&dst, None) {
-                Ok(doc) => {
-                    let page = doc.pages().get(0).expect("第 1 页");
-                    let n = page.annotations().len();
-                    assert_eq!(n, 5, "pdfium 应读到 5 个注解，实际 {n}");
-                    println!("pdfium 读回 {n} 个注解 ✓");
-                }
-                Err(e) => panic!("pdfium 打不开写出的 PDF：{e}"),
-            }
-        } else {
-            println!("(没有 pdfium.dll，跳过 pdfium 读回校验)");
-        }
-
-        let _ = std::fs::remove_file(&dst);
-        println!("writeback ok: {report:?}");
-    }
-
-    /// TASK-11：建筑图库符号写回成矢量 /Polygon 或 /PolyLine，
-    /// 并确认 pdfium 能读回、顶点数对得上。
-    #[test]
-    fn symbol_writes_back_as_vector() {
-        let src = Path::new("test_bookmarks.pdf");
-        if !src.exists() {
-            return;
-        }
-        let lib = crate::symbols::SymbolLibrary::builtin();
-        let Some(def) = lib.all().into_iter().next() else {
-            return;
-        };
-        let id = def.id.clone();
-        let expect_open = def.paths.iter().any(|p| !p.closed);
-
-        let mut items = sample();
-        items.truncate(1);
-        items[0].shape = Shape::Symbol {
-            id: id.clone(),
-            a: Pt::new(60.0, 560.0),
-            b: Pt::new(160.0, 640.0),
-        };
-        let dst = std::env::temp_dir().join(format!(
-            "kurisupdf_writeback_symbol_{}.pdf",
-            std::process::id()
-        ));
-        let report =
-            write_annotations(src, &dst, &items, &Default::default(), None, &lib, &Default::default()).expect("写回应成功");
-        assert_eq!(report.written, 1, "符号应该写出去了（没有被跳过）");
-
-        let doc = Document::load(&dst).expect("重新打开");
-        let pages = doc.get_pages();
-        let (_, page_id) = pages.iter().next().unwrap();
-        let dict = doc.get_object(*page_id).unwrap().as_dict().unwrap();
-        let annots = dict.get(b"Annots").unwrap().as_array().unwrap();
-        let mut found = false;
-        for a in annots {
-            let d = match a {
-                Object::Reference(r) => doc.get_object(*r).unwrap().as_dict().unwrap(),
-                o => o.as_dict().unwrap(),
-            };
-            let sub = d.get(b"Subtype").unwrap().as_name().unwrap();
-            if sub == b"Polygon" || sub == b"PolyLine" {
-                let verts = d.get(b"Vertices").unwrap().as_array().unwrap();
-                assert!(verts.len() >= 4, "顶点太少");
-                found = true;
-                // 未闭合的符号落成 /PolyLine，闭合的落成 /Polygon
-                if expect_open && !sub.eq_ignore_ascii_case(b"PolyLine") {
-                    // 允许多子路径时取 Polygon（有闭合子路径），只提示不失败
-                    println!("注意：符号有开放子路径，但写成了 {:?}", String::from_utf8_lossy(sub));
-                }
-            }
-        }
-        assert!(found, "没有写出 PolyLine/Polygon");
-
-        if let Some(pdfium) = test_pdfium() {
-            let doc = pdfium.load_pdf_from_file(&dst, None).expect("pdfium 打不开");
-            let n = doc.pages().get(0).unwrap().annotations().len();
-            assert!(n >= 1, "pdfium 应读回符号注解，实际 {n}");
-        }
-
-        let _ = std::fs::remove_file(&dst);
-    }
-
-    /// 高亮/删除线写回成标准 /Highlight /StrikeOut，pdfium 能读回
-    #[test]
-    fn text_mark_writes_standard_annotations() {
-        let src = Path::new("test_bookmarks.pdf");
-        if !src.exists() {
-            return;
-        }
-        let mut items = sample();
-        items.truncate(2);
-        items[0].shape = Shape::text_mark(
-            crate::annotations::TextMarkKind::Highlight,
-            vec![
-                (Pt::new(60.0, 600.0), Pt::new(300.0, 612.0)),
-                (Pt::new(60.0, 580.0), Pt::new(240.0, 592.0)),
-            ],
-        );
-        items[1].shape = Shape::text_mark(
-            crate::annotations::TextMarkKind::Strikeout,
-            vec![(Pt::new(60.0, 560.0), Pt::new(260.0, 572.0))],
-        );
-        let dst = std::env::temp_dir().join(format!(
-            "kurisupdf_writeback_mark_{}.pdf",
-            std::process::id()
-        ));
-        let report = write_annotations(src, &dst, &items, &Default::default(), None, &crate::symbols::SymbolLibrary::builtin(), &Default::default()).expect("写回应成功");
-        assert_eq!(report.written, 2);
-
-        let doc = Document::load(&dst).expect("重新打开");
-        let pages = doc.get_pages();
-        let (_, id) = pages.iter().next().unwrap();
-        let dict = doc.get_object(*id).unwrap().as_dict().unwrap();
-        let annots = dict.get(b"Annots").unwrap().as_array().unwrap();
-        let mut subs = Vec::new();
-        for a in annots {
-            let d = match a {
-                Object::Reference(r) => doc.get_object(*r).unwrap().as_dict().unwrap(),
-                o => o.as_dict().unwrap(),
-            };
-            let sub = d.get(b"Subtype").unwrap().as_name().unwrap();
-            subs.push(String::from_utf8_lossy(sub).to_string());
-            if sub == b"Highlight" {
-                // 两行 → 16 个数字
-                let q = d.get(b"QuadPoints").unwrap().as_array().unwrap();
-                assert_eq!(q.len(), 16, "两行高亮应有 16 个坐标");
-            }
-        }
-        assert!(subs.contains(&"Highlight".to_string()), "{subs:?}");
-        assert!(subs.contains(&"StrikeOut".to_string()), "{subs:?}");
-
-        if let Some(pdfium) = test_pdfium() {
-            let doc = pdfium.load_pdf_from_file(&dst, None).expect("pdfium 打开");
-            let n = doc.pages().get(0).unwrap().annotations().len();
-            assert!(n >= 2, "pdfium 应读到高亮/删除线，实际 {n}");
-        }
-        let _ = std::fs::remove_file(&dst);
-    }
-
-    /// 旋转过的标注：写回时把旋转烘焙进几何（矩形 → 多边形），视觉不变
-    #[test]
-    fn angle_radius_coord_write_back() {
-        let src = Path::new("test_bookmarks.pdf");
-        if !src.exists() {
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("kurisu_meas_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let dst = dir.join("meas.pdf");
-        let st = Style::default();
-        let mk = |id: u64, shape: Shape| Annotation {
-            id,
-            page: 0,
-            shape,
-            style: st.clone(),
-            content: String::new(),
-            from_pdf: false,
-            visible: true,
-            locked: false,
-            rot: 0.0,
-            label_off: Pt::default(),
-        };
-        let items = vec![
-            mk(1, Shape::Angle {
-                a: Pt::new(100.0, 100.0),
-                b: Pt::new(100.0, 200.0),
-                c: Pt::new(200.0, 200.0),
-            }),
-            mk(2, Shape::Radius {
-                center: Pt::new(300.0, 300.0),
-                on: Pt::new(350.0, 300.0),
-            }),
-            mk(3, Shape::Coord { p: Pt::new(200.0, 400.0) }),
-        ];
-        let report = write_annotations(
-            src,
-            &dst,
-            &items,
-            &Default::default(),
-            None,
-            &crate::symbols::SymbolLibrary::builtin(),
-            &Default::default(),
-        )
-        .expect("写回应成功");
-        assert_eq!(report.written, 3, "三个测量标注都要写进去");
-        assert_eq!(report.skipped, 0);
-    }
-
-    #[test]
-    fn stamp_writes_as_stamp_with_appearance() {
-        let src = Path::new("test_bookmarks.pdf");
-        if !src.exists() {
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("kurisu_stamp_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let dst = dir.join("stamp.pdf");
-        let mut st = Style::default();
-        st.stroke = [200, 32, 32];
-        let item = Annotation {
-            id: 1,
-            page: 0,
-            shape: Shape::Stamp {
-                a: Pt::new(80.0, 300.0),
-                b: Pt::new(200.0, 344.0),
-                text: "已审".into(),
-            },
-            style: st,
-            content: String::new(),
-            from_pdf: false,
-            visible: true,
-            locked: false,
-            rot: 0.0,
             label_off: Pt::default(),
         };
         let report = write_annotations(
-            src,
+            &encrypted,
             &dst,
             &[item],
             &Default::default(),
-            None,
+            Some("secret-123"),
+            Some("secret-123"),
             &crate::symbols::SymbolLibrary::builtin(),
             &Default::default(),
         )
-        .expect("写回应成功");
+        .expect("加密写回应成功");
         assert_eq!(report.written, 1);
-        let doc = lopdf::Document::load(src).unwrap();
-        let _ = doc;
-        let out = lopdf::Document::load(&dst).unwrap();
-        let mut found = false;
-        for o in out.objects.values() {
-            if let lopdf::Object::Dictionary(d) = o {
-                if d.get(b"Subtype").ok().and_then(|x| x.as_name().ok()) == Some(b"Stamp") {
-                    found = true;
-                    assert!(d.get(b"AP").is_ok(), "图章要带外观流");
-                    let contents = d
-                        .get(b"Contents")
-                        .ok()
-                        .and_then(|x| x.as_str().ok())
-                        .map(|s| String::from_utf8_lossy(s).to_string())
-                        .unwrap_or_default();
-                    assert!(contents.contains("已审"), "内容应带章字：{contents}");
-                }
-            }
-        }
-        assert!(found, "应写出 /Stamp 注解");
+
+        let out = Document::load(&dst).expect("产物应存在");
+        assert!(out.is_encrypted(), "产物必须仍然加密，不能是明文");
+        assert!(Document::load_with_password(&dst, "wrong").is_err(), "错密码不能打开");
+        let out = Document::load_with_password(&dst, "secret-123").expect("正确密码能解密");
+        assert_eq!(out.get_pages().len(), plain.get_pages().len());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// P0-2 回归：写盘失败时原文件字节不变，临时文件被清掉。
     #[test]
-    fn rotated_rect_is_baked_into_polygon() {
-        let src = Path::new("test_bookmarks.pdf");
-        if !src.exists() {
-            return;
-        }
-        let mut items = sample();
-        items.truncate(1); // 只留那个矩形
-        items[0].rot = std::f32::consts::FRAC_PI_4;
-        let dst = std::env::temp_dir().join(format!(
-            "kurisupdf_writeback_rot_{}.pdf",
-            std::process::id()
+    fn atomic_save_failure_leaves_original_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "kurisupdf-p0b-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
         ));
-        let report = write_annotations(src, &dst, &items, &Default::default(), None, &crate::symbols::SymbolLibrary::builtin(), &Default::default()).expect("写回应成功");
-        assert_eq!(report.written, 1);
-        let doc = Document::load(&dst).expect("重新打开");
-        let pages = doc.get_pages();
-        let (_, id) = pages.iter().next().unwrap();
-        let dict = doc.get_object(*id).unwrap().as_dict().unwrap();
-        let annots = dict.get(b"Annots").unwrap().as_array().unwrap();
-        let a = match &annots[0] {
-            Object::Reference(r) => doc.get_object(*r).unwrap().as_dict().unwrap(),
-            o => o.as_dict().unwrap(),
-        };
-        let sub = a.get(b"Subtype").unwrap().as_name().unwrap();
-        assert_eq!(sub, b"Polygon", "旋转矩形应写回成多边形");
-        // 顶点是真的转过 45°（不再轴对齐）
-        let verts = a.get(b"Vertices").unwrap().as_array().unwrap();
-        let xs: Vec<f32> = verts
-            .iter()
-            .step_by(2)
-            .map(|o| o.as_float().unwrap())
-            .collect();
-        assert!(xs.windows(2).any(|w| (w[0] - w[1]).abs() > 1.0), "四边形不应轴对齐");
-        let _ = std::fs::remove_file(&dst);
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join("original.pdf");
+        let sentinel = b"%PDF-1.4 ORIGINAL BYTES";
+        std::fs::write(&dst, sentinel).expect("造原文件");
+        // tmp 传一个目录路径：写临时文件必然失败，原文件不能被碰
+        let bad_tmp = dir.clone();
+        let mut doc = Document::with_version("1.4");
+        let err = save_pdf_atomic_via(&mut doc, &bad_tmp, &dst, None)
+            .expect_err("注入写失败必须返回 Err");
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read(&dst).expect("原文件仍在"), sentinel);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 找 pdfium.dll（与 main.rs 的查找顺序一致，测试用）

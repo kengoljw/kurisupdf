@@ -10,7 +10,65 @@ use kurisupdf::mem;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// 文档状态的唯一字段清单：take 和 put 都由这一份列表生成，
+/// 新增字段只需改这一处，不会出现「换出/换入漏一边」的跨标签串状态。
+macro_rules! doc_state_fields {
+    ( $( $field:ident $(=> $take:expr)? ),* $(,)? ) => {
+        fn take_doc_fields(&mut self) -> DocState {
+            DocState {
+                $( $field: doc_state_fields!(@take self, $field $(, $take)?), )*
+            }
+        }
+        fn put_doc_fields(&mut self, d: DocState) {
+            let DocState { $( $field, )* } = d;
+            $( self.$field = $field; )*
+        }
+    };
+    (@take $app:expr, $field:ident) => { $app.$field };
+    (@take $app:expr, $field:ident, $take:expr) => { $take($app) };
+}
+
 impl PdfApp {
+    doc_state_fields! {
+        doc => |s: &mut PdfApp| s.doc.take(),
+        doc_path => |s: &mut PdfApp| s.doc_path.take(),
+        page_count,
+        page_index,
+        page_dims => |s: &mut PdfApp| std::mem::take(&mut s.page_dims),
+        dims_known => |s: &mut PdfApp| std::mem::take(&mut s.dims_known),
+        pdf_annots_scanned => |s: &mut PdfApp| std::mem::take(&mut s.pdf_annots_scanned),
+        scale,
+        offset,
+        scroll_y,
+        page_textures => |s: &mut PdfApp| std::mem::take(&mut s.page_textures),
+        streaming_page => |s: &mut PdfApp| std::mem::take(&mut s.streaming_page),
+        requested => |s: &mut PdfApp| std::mem::take(&mut s.requested),
+        sidebar => |s: &mut PdfApp| std::mem::replace(&mut s.sidebar, sidebar::Sidebar::new()),
+        continuous_mode,
+        search => |s: &mut PdfApp| std::mem::replace(&mut s.search, search::SearchState::new()),
+        annot => |s: &mut PdfApp| std::mem::replace(&mut s.annot, AnnotStore::new()),
+        text_editor => |s: &mut PdfApp| s.text_editor.take(),
+        calib_first => |s: &mut PdfApp| s.calib_first.take(),
+        scale_ref => |s: &mut PdfApp| s.scale_ref.take(),
+        calib_dialog => |s: &mut PdfApp| s.calib_dialog.take(),
+        save_path => |s: &mut PdfApp| s.save_path.take(),
+        save_dirty => |s: &mut PdfApp| s.save_dirty.take(),
+        saved_hash,
+        dim_first => |s: &mut PdfApp| s.dim_first.take(),
+        pending_pick => |s: &mut PdfApp| s.pending_pick.take(),
+        snap_hint => |s: &mut PdfApp| s.snap_hint.take(),
+        rotation,
+        textsel => |s: &mut PdfApp| std::mem::take(&mut s.textsel),
+        chars_cache => |s: &mut PdfApp| std::mem::take(&mut s.chars_cache),
+        drag => |s: &mut PdfApp| s.drag.take(),
+        password => |s: &mut PdfApp| s.password.take(),
+        working => |s: &mut PdfApp| s.working.take(),
+        forms => |s: &mut PdfApp| std::mem::take(&mut s.forms),
+        forms_loaded,
+        forms_dirty,
+        form_selected => |s: &mut PdfApp| s.form_selected.take(),
+    }
+
     /// 标签页标题：优先文件名，没名字就用「新标签」。
     pub(crate) fn tab_title(path: &std::path::Path) -> String {
         path.file_name()
@@ -32,86 +90,12 @@ impl PdfApp {
 
     /// 把 `self` 里的文档字段整体取出。
     pub(crate) fn take_doc_state(&mut self) -> DocState {
-        DocState {
-            doc: self.doc.take(),
-            doc_path: self.doc_path.take(),
-            page_index: self.page_index,
-            page_count: self.page_count,
-            page_dims: std::mem::take(&mut self.page_dims),
-            dims_known: std::mem::take(&mut self.dims_known),
-            pdf_annots_scanned: std::mem::take(&mut self.pdf_annots_scanned),
-            scale: self.scale,
-            offset: self.offset,
-            scroll_y: self.scroll_y,
-            page_textures: std::mem::take(&mut self.page_textures),
-            streaming_page: std::mem::take(&mut self.streaming_page),
-            requested: std::mem::take(&mut self.requested),
-            sidebar: std::mem::replace(&mut self.sidebar, sidebar::Sidebar::new()),
-            continuous_mode: self.continuous_mode,
-            search: std::mem::replace(&mut self.search, search::SearchState::new()),
-            annot: std::mem::replace(&mut self.annot, AnnotStore::new()),
-            text_editor: self.text_editor.take(),
-            calib_first: self.calib_first.take(),
-            scale_ref: self.scale_ref.take(),
-            calib_dialog: self.calib_dialog.take(),
-            save_path: self.save_path.take(),
-            save_dirty: self.save_dirty.take(),
-            saved_hash: self.saved_hash,
-            dim_first: self.dim_first.take(),
-            pending_pick: self.pending_pick.take(),
-            snap_hint: self.snap_hint.take(),
-            rotation: self.rotation,
-            textsel: std::mem::take(&mut self.textsel),
-            chars_cache: std::mem::take(&mut self.chars_cache),
-            drag: self.drag.take(),
-            password: self.password.take(),
-            working: self.working.take(),
-            forms: std::mem::take(&mut self.forms),
-            forms_loaded: self.forms_loaded,
-            forms_dirty: self.forms_dirty,
-            form_selected: self.form_selected.take(),
-        }
+        self.take_doc_fields()
     }
 
     /// 把一份文档状态装回 `self`。
     pub(crate) fn put_doc_state(&mut self, d: DocState) {
-        self.doc = d.doc;
-        self.doc_path = d.doc_path;
-        self.page_index = d.page_index;
-        self.page_count = d.page_count;
-        self.page_dims = d.page_dims;
-        self.dims_known = d.dims_known;
-        self.pdf_annots_scanned = d.pdf_annots_scanned;
-        self.scale = d.scale;
-        self.offset = d.offset;
-        self.scroll_y = d.scroll_y;
-        self.page_textures = d.page_textures;
-        self.streaming_page = d.streaming_page;
-        self.requested = d.requested;
-        self.sidebar = d.sidebar;
-        self.continuous_mode = d.continuous_mode;
-        self.search = d.search;
-        self.annot = d.annot;
-        self.text_editor = d.text_editor;
-        self.calib_first = d.calib_first;
-        self.scale_ref = d.scale_ref;
-        self.calib_dialog = d.calib_dialog;
-        self.save_path = d.save_path;
-        self.save_dirty = d.save_dirty;
-        self.saved_hash = d.saved_hash;
-        self.dim_first = d.dim_first;
-        self.pending_pick = d.pending_pick;
-        self.snap_hint = d.snap_hint;
-        self.rotation = d.rotation;
-        self.textsel = d.textsel;
-        self.chars_cache = d.chars_cache;
-        self.drag = d.drag;
-        self.password = d.password;
-        self.working = d.working;
-        self.forms = d.forms;
-        self.forms_loaded = d.forms_loaded;
-        self.forms_dirty = d.forms_dirty;
-        self.form_selected = d.form_selected;
+        self.put_doc_fields(d);
         // 换了文档：旧的在途请求作废，浮动窗位置也重算
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.page_tops_cache.borrow_mut().take();
@@ -346,7 +330,15 @@ impl PdfApp {
                     Err(e) => {
                         // 没有项目文件是常态，不必吵
                         if !e.contains("os error 2") && !e.contains("找不到") {
-                            eprintln!("加载项目文件失败 {proj:?}: {e}");
+                            // 坏文件先改名留存，否则随后的 autosave 会把它直接覆盖掉
+                            match crate::app_files::backup_corrupt_sidecar(&proj) {
+                                Some(bak) => self.toast(format!(
+                                    "项目文件读不出来（{}），已备份为 {}（标注未恢复）",
+                                    e,
+                                    bak.file_name().unwrap_or_default().to_string_lossy()
+                                )),
+                                None => eprintln!("加载项目文件失败 {proj:?}: {e}"),
+                            }
                         }
                     }
                 }

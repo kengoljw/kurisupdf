@@ -91,6 +91,21 @@ fn default_text_ratio() -> f32 {
     0.12
 }
 
+/// 校验符号 id：只允许字母、数字、`-`、`_`，长度 1–64。
+/// 返回规范化后的 id（去掉首尾空白）。
+pub fn sanitize_id(id: &str) -> Result<&str, String> {
+    let id = id.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(String::from("符号编号只允许字母、数字、-、_（1–64 字符）"));
+    }
+    Ok(id)
+}
+
 /// 一个图库符号。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SymbolDef {
@@ -221,7 +236,11 @@ impl SymbolDef {
     }
 
     /// 写成一个符号文件（`symbols/<id>.kurisu-symbol.json`）。
+    ///
+    /// `id` 只接受 `[A-Za-z0-9_-]{1,64}`：它会被拼进文件名，不能让 `..\` 之类的
+    /// 输入把文件写到图库目录之外。
     pub fn save_to_dir(&self, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        sanitize_id(&self.id)?;
         std::fs::create_dir_all(dir).map_err(|e| format!("建不了图库目录：{e}"))?;
         let path = dir.join(format!("{}.kurisu-symbol.json", self.id));
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
@@ -311,7 +330,7 @@ impl SymbolLibrary {
     }
 
     pub fn add(&mut self, def: SymbolDef) -> bool {
-        if def.id.trim().is_empty() || self.get(&def.id).is_some() {
+        if sanitize_id(&def.id).is_err() || self.get(&def.id).is_some() {
             return false;
         }
         self.defs.push(def);
@@ -700,4 +719,31 @@ mod capture_tests {
         assert_eq!(back.paths.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// P1-2 回归：路径穿越 id 被拒，合法 id 可写。
+    #[test]
+    fn sanitize_id_rejects_path_traversal() {
+        assert!(sanitize_id(r"..\\..\\Users\\Public\\x").is_err());
+        assert!(sanitize_id("a/b").is_err());
+        assert!(sanitize_id("").is_err());
+        assert!(sanitize_id(&"x".repeat(65)).is_err());
+        assert_eq!(sanitize_id(" door-1_2 ").unwrap(), "door-1_2");
+
+        let dir = std::env::temp_dir().join(format!("kurisu_symbol_p12_{}", std::process::id()));
+        let mut def = SymbolDef {
+            id: String::from("../escape"),
+            name: String::from("x"),
+            category: SymbolCategory::Sanitary,
+            tags: Vec::new(),
+            paths: Vec::new(),
+            texts: Vec::new(),
+        };
+        assert!(def.save_to_dir(&dir).is_err(), "穿越 id 不能写出文件");
+        let mut lib = SymbolLibrary::new();
+        assert!(!lib.add(def.clone()), "非法 id 不能进图库");
+        def.id = String::from("ok-id_1");
+        assert!(def.save_to_dir(&dir).is_ok());
+        assert!(lib.add(def));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

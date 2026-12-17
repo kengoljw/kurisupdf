@@ -189,7 +189,13 @@ impl PdfApp {
         let id = if dlg.id.trim().is_empty() {
             format!("user-{}", new_symbol_slug(&dlg.name, &self.symbols))
         } else {
-            dlg.id.trim().to_string()
+            match kurisupdf::symbols::sanitize_id(&dlg.id) {
+                Ok(s) => s.to_string(),
+                Err(e) => {
+                    self.toast(e);
+                    return;
+                }
+            }
         };
         let name = if dlg.name.trim().is_empty() {
             id.clone()

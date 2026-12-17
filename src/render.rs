@@ -76,6 +76,8 @@ pub struct Renderer {
     busy: Arc<AtomicUsize>,
     /// 每次发新批次 +1：渲染线程据此判断"正在渲的这一页是否已被顶掉"
     req_gen: Arc<AtomicU64>,
+    /// 渲染线程启动失败的原因（None = 正常）
+    spawn_failed: Option<String>,
 }
 
 impl Renderer {
@@ -85,20 +87,28 @@ impl Renderer {
         let busy = Arc::new(AtomicUsize::new(0));
         let req_gen = Arc::new(AtomicU64::new(0));
 
-        std::thread::Builder::new()
+        // spawn 失败不能让整个应用崩掉：记下原因，调用方提示后降级。
+        let spawn_failed = std::thread::Builder::new()
             .name("pdfium-render".into())
             .spawn({
                 let req_gen = req_gen.clone();
                 move || render_loop(cmd_rx, result_tx, req_gen)
             })
-            .expect("spawn render thread failed");
+            .err()
+            .map(|e| format!("启动渲染线程失败：{e}"));
 
         Self {
             cmd_tx,
             result_rx,
             busy,
             req_gen,
+            spawn_failed,
         }
+    }
+
+    /// 渲染线程是否启动失败（失败时 UI 负责提示并降级，不再等待结果）。
+    pub fn spawn_error(&self) -> Option<&str> {
+        self.spawn_failed.as_deref()
     }
 
     /// 切换当前文档（渲染线程会持有同一个 `Arc`）。
@@ -120,7 +130,7 @@ impl Renderer {
     }
 
     pub fn request_batch(&self, requests: Vec<RenderReq>) {
-        if requests.is_empty() {
+        if requests.is_empty() || self.spawn_failed.is_some() {
             return;
         }
         self.req_gen.fetch_add(1, Ordering::Relaxed);
@@ -520,6 +530,7 @@ pub struct RegionRenderer {
     cmd_tx: mpsc::Sender<RegionCmd>,
     result_rx: mpsc::Receiver<RenderResult>,
     busy: Arc<AtomicUsize>,
+    spawn_failed: Option<String>,
 }
 
 impl RegionRenderer {
@@ -527,15 +538,22 @@ impl RegionRenderer {
         let (cmd_tx, cmd_rx) = mpsc::channel::<RegionCmd>();
         let (result_tx, result_rx) = mpsc::channel::<RenderResult>();
         let busy = Arc::new(AtomicUsize::new(0));
-        std::thread::Builder::new()
+        let spawn_failed = std::thread::Builder::new()
             .name("pdfium-region".into())
             .spawn(move || region_loop(cmd_rx, result_tx))
-            .expect("spawn region thread failed");
+            .err()
+            .map(|e| format!("启动区域渲染线程失败：{e}"));
         Self {
             cmd_tx,
             result_rx,
             busy,
+            spawn_failed,
         }
+    }
+
+    /// 启动失败时返回原因；调用方降级为整页渲染。
+    pub fn spawn_error(&self) -> Option<&str> {
+        self.spawn_failed.as_deref()
     }
 
     /// 告诉渲染线程"哪个文件、哪个 dll、什么密码"（换文档时调用）。
@@ -546,7 +564,7 @@ impl RegionRenderer {
     }
 
     pub fn request(&self, reqs: Vec<RenderReq>) {
-        if !reqs.is_empty() {
+        if !reqs.is_empty() && self.spawn_failed.is_none() {
             self.busy.fetch_add(reqs.len(), Ordering::Relaxed);
             let _ = self.cmd_tx.send(RegionCmd::Batch(reqs));
         }

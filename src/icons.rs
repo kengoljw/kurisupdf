@@ -545,6 +545,10 @@ pub fn button_selected(
     };
     paint(ui.painter(), rect.shrink(size * 0.17), name, color);
 
+    let label = if tip.is_empty() { name } else { tip };
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+    });
     if enabled {
         resp.on_hover_text(tip)
     } else if tip.is_empty() {
@@ -612,6 +616,9 @@ pub fn menu_item(
         );
         paint(p, check, "check", visual.selection.bg_fill);
     }
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text)
+    });
     resp
 }
 
