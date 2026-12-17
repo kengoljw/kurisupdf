@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+env:
+  CARGO_TERM_COLOR: always
+  PDFIUM_URL: https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8125/pdfium-win-x64.tgz
+  PDFIUM_SHA256: 9a964261760cff52570aabf038ab346d3a5034dd8b30d0d5fe8861235d356b8b
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download PDFium 8125
+        shell: bash
+        run: |
+          mkdir -p lib
+          curl -L --ssl-no-revoke "$PDFIUM_URL" -o pdfium-win-x64.tgz
+          echo "$PDFIUM_SHA256  pdfium-win-x64.tgz" | sha256sum -c -
+          tar xzf pdfium-win-x64.tgz -C lib/
+
+      - name: Format check (informational)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: >
+          cargo clippy --all-targets -- -D warnings
+          -A clippy::blocks_in_conditions
+          -A clippy::bool_assert_comparison
+          -A clippy::chars_next_cmp
+          -A clippy::collapsible_if
+          -A clippy::collapsible_match
+          -A clippy::collapsible_str_replace
+          -A clippy::doc_lazy_continuation
+          -A clippy::empty_line_after_doc_comments
+          -A clippy::field_reassign_with_default
+          -A clippy::into_iter_on_ref
+          -A clippy::items_after_test_module
+          -A clippy::let_and_return
+          -A clippy::manual_c_str_literals
+          -A clippy::manual_div_ceil
+          -A clippy::manual_is_multiple_of
+          -A clippy::manual_map
+          -A clippy::manual_range_contains
+          -A clippy::manual_repeat_n
+          -A clippy::match_result_ok
+          -A clippy::mem_replace_with_default
+          -A clippy::needless_borrow
+          -A clippy::needless_borrows_for_generic_args
+          -A clippy::needless_character_iteration
+          -A clippy::needless_lifetimes
+          -A clippy::needless_range_loop
+          -A clippy::neg_cmp_op_on_partial_ord
+          -A clippy::new_without_default
+          -A clippy::no_effect_replace
+          -A clippy::nonminimal_bool
+          -A clippy::option_as_ref_deref
+          -A clippy::question_mark
+          -A clippy::redundant_closure
+          -A clippy::redundant_comparisons
+          -A clippy::single_match
+          -A clippy::too_many_arguments
+          -A clippy::type_complexity
+          -A clippy::unnecessary_cast
+          -A clippy::unnecessary_lazy_evaluations
+          -A clippy::unnecessary_min_or_max
+          -A clippy::useless_format
+          -A dead_code
+          -A deprecated
+          -A unused_mut
+
+      - name: Test
+        run: cargo test -- --include-ignored
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
