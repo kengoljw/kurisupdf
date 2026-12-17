@@ -277,11 +277,14 @@ impl AnnotStore {
             h ^= v;
             h = h.wrapping_mul(0x100000001b3);
         };
+        // 复用的序列化缓冲：每帧都要算这个哈希，不能每条标注再开一个 String
+        let mut buf: Vec<u8> = Vec::new();
         mix(self.scale.mm_per_pt.to_bits() as u64);
         mix(self.measure_unit as u64);
         // 编号设置也是文档内容的一部分：改了就该触发自动保存
-        if let Ok(s) = serde_json::to_string(&self.seq) {
-            for b in s.as_bytes() {
+        buf.clear();
+        if serde_json::to_writer(&mut buf, &self.seq).is_ok() {
+            for b in &buf {
                 mix(*b as u64);
             }
         }
@@ -292,9 +295,10 @@ impl AnnotStore {
             mix(a.page as u64);
             mix(a.shape.points_count() as u64);
             mix(a.rot.to_bits() as u64);
-            // 样式/内容：用序列化数据算，加了新字段也不会漏
-            if let Ok(s) = serde_json::to_string(&(a.style.clone(), &a.shape, &a.content)) {
-                for b in s.as_bytes() {
+            // 样式/内容：用序列化数据算，加了新字段也不会漏（字节与 to_string 一致）
+            buf.clear();
+            if serde_json::to_writer(&mut buf, &(&a.style, &a.shape, &a.content)).is_ok() {
+                for b in &buf {
                     mix(*b as u64);
                 }
             }

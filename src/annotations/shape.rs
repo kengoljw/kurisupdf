@@ -1,5 +1,49 @@
 use super::*;
 
+/// 包围盒累加器：边采样边取最小/最大，省掉「先收集成 Vec 再扫一遍」的两份开销。
+struct BoxAcc {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    any: bool,
+}
+
+impl BoxAcc {
+    fn new() -> Self {
+        Self {
+            min_x: f32::INFINITY,
+            min_y: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            max_y: f32::NEG_INFINITY,
+            any: false,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, p: Pt) {
+        self.any = true;
+        self.min_x = self.min_x.min(p.x);
+        self.min_y = self.min_y.min(p.y);
+        self.max_x = self.max_x.max(p.x);
+        self.max_y = self.max_y.max(p.y);
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.any
+    }
+
+    fn get(&self) -> (Pt, Pt) {
+        if !self.any {
+            return (Pt::new(0.0, 0.0), Pt::new(0.0, 0.0));
+        }
+        (
+            Pt::new(self.min_x, self.min_y),
+            Pt::new(self.max_x, self.max_y),
+        )
+    }
+}
+
 impl Shape {
     /// 测面积形状。
     pub fn measure_area(points: Vec<Pt>) -> Self {
@@ -104,21 +148,63 @@ impl Shape {
     }
 
     pub fn bounds(&self) -> (Pt, Pt) {
-        let pts = self.bounds_points();
-        if pts.is_empty() {
-            return (Pt::new(0.0, 0.0), Pt::new(0.0, 0.0));
+        // 逐点累加，不先把参与计算的点收集成 Vec（弧线边每边 33 点点集不再各开一份）
+        let mut acc = BoxAcc::new();
+        match self {
+            Shape::Rect { a, b }
+            | Shape::Ellipse { a, b }
+            | Shape::Line { a, b, .. }
+            | Shape::Arrow { a, b, .. }
+            | Shape::Symbol { a, b, .. }
+            | Shape::Image { a, b, .. }
+            | Shape::Stamp { a, b, .. } => {
+                acc.add(*a);
+                acc.add(*b);
+            }
+            Shape::Angle { a, b, c } => {
+                acc.add(*a);
+                acc.add(*b);
+                acc.add(*c);
+            }
+            Shape::Radius { center, on } => {
+                acc.add(*center);
+                acc.add(*on);
+            }
+            Shape::Coord { p } => acc.add(*p),
+            Shape::TextMark { rects, .. } => {
+                for (a, b) in rects {
+                    acc.add(*a);
+                    acc.add(*b);
+                }
+            }
+            Shape::Polyline { .. }
+            | Shape::Polygon { .. }
+            | Shape::MeasureLen { .. }
+            | Shape::MeasureArea { .. }
+            | Shape::Dimension { .. } => {
+                for i in 0..self.edge_count() {
+                    if let Some((a, b, bulge)) = self.edge(i) {
+                        Self::for_each_arc_pt(a, b, bulge, |p| acc.add(p));
+                    }
+                }
+                if acc.is_empty() {
+                    for p in self.control_points() {
+                        acc.add(p);
+                    }
+                }
+            }
+            Shape::Freehand { points } => {
+                for p in points {
+                    acc.add(*p);
+                }
+            }
+            Shape::Label { pos, anchor, .. } => {
+                acc.add(*pos);
+                acc.add(*anchor);
+            }
+            Shape::Text { pos, .. } => acc.add(*pos),
         }
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for p in &pts {
-            min_x = min_x.min(p.x);
-            min_y = min_y.min(p.y);
-            max_x = max_x.max(p.x);
-            max_y = max_y.max(p.y);
-        }
-        (Pt::new(min_x, min_y), Pt::new(max_x, max_y))
+        acc.get()
     }
 
     /// 把旋转烘焙进几何（写回 PDF 用：PDF 没有通用的"旋转注解"）。
@@ -226,46 +312,6 @@ impl Shape {
     /// 符号要先绕放置框中心刚性旋转再展开路径，所以不能烘焙。
     pub fn bakes_rotation(&self) -> bool {
         !matches!(self, Shape::Symbol { .. } | Shape::Stamp { .. })
-    }
-
-    /// 参与包围盒计算的点（折线/多边形会采样弧线边）。
-    fn bounds_points(&self) -> Vec<Pt> {
-        match self {
-            Shape::Rect { a, b }
-            | Shape::Ellipse { a, b }
-            | Shape::Line { a, b, .. }
-            | Shape::Arrow { a, b, .. }
-            | Shape::Symbol { a, b, .. }
-            | Shape::Image { a, b, .. }
-            | Shape::Stamp { a, b, .. } => vec![*a, *b],
-            Shape::Angle { a, b, c } => vec![*a, *b, *c],
-            Shape::Radius { center, on } => vec![*center, *on],
-            Shape::Coord { p } => vec![*p],
-            Shape::TextMark { rects, .. } => rects
-                .iter()
-                .flat_map(|(a, b)| [*a, *b])
-                .collect::<Vec<Pt>>(),
-            Shape::Polyline { .. }
-            | Shape::Polygon { .. }
-            | Shape::MeasureLen { .. }
-            | Shape::MeasureArea { .. }
-            | Shape::Dimension { .. } => {
-                let mut v = Vec::new();
-                for i in 0..self.edge_count() {
-                    if let Some((a, b, bulge)) = self.edge(i) {
-                        v.extend(Shape::sample_arc(a, b, bulge));
-                    }
-                }
-                if v.is_empty() {
-                    self.control_points()
-                } else {
-                    v
-                }
-            }
-            Shape::Freehand { points } => points.clone(),
-            Shape::Label { pos, anchor, .. } => vec![*pos, *anchor],
-            Shape::Text { pos, .. } => vec![*pos],
-        }
     }
 
     /// 文字/标签的近似包围盒（PDF 坐标，y 向上）。按字号粗估，用于命中与选中框。
@@ -586,20 +632,22 @@ impl Shape {
                 let n = self.edge_count();
                 for i in 0..n {
                     if let Some((a, b, bulge)) = self.edge(i) {
-                        let seg = Shape::sample_arc(a, b, bulge);
-                        // 从第二条边起跳过重复的首点
-                        for (k, p) in seg.iter().enumerate() {
-                            if i > 0 && k == 0 {
-                                continue;
+                        let mut k = 0usize;
+                        Shape::for_each_arc_pt(a, b, bulge, |p| {
+                            let idx = k;
+                            k += 1;
+                            // 从第二条边起跳过重复的首点
+                            if i > 0 && idx == 0 {
+                                return;
                             }
                             if out
                                 .last()
-                                .map(|q| q.dist(p) > 1e-4)
+                                .map(|q| q.dist(&p) > 1e-4)
                                 .unwrap_or(true)
                             {
-                                out.push(*p);
+                                out.push(p);
                             }
-                        }
+                        });
                     }
                 }
                 // 闭合多边形最后的点会回到起点，去掉重复的首尾点
@@ -803,10 +851,12 @@ impl Shape {
 
     pub const ARC_SAMPLES: usize = 32;
 
-    /// 采样弧线（或直线）上的点。直线边（bulge≈0）只返回两个端点，避免无谓的密集采样。
-    pub fn sample_arc(a: Pt, b: Pt, bulge: f32) -> Vec<Pt> {
+    /// 弧线采样的唯一样本生成点：逐个送出，不分配。直线边（bulge≈0）只给两个端点。
+    pub fn for_each_arc_pt(a: Pt, b: Pt, bulge: f32, mut f: impl FnMut(Pt)) {
         if bulge.abs() < 1e-4 {
-            return vec![a, b];
+            f(a);
+            f(b);
+            return;
         }
         let n = Self::ARC_SAMPLES;
         let mid = a.lerp(&b, 0.5);
@@ -815,15 +865,25 @@ impl Shape {
         let nx = -dy / len;
         let ny = dx / len;
         let ctrl = Pt::new(mid.x + nx * bulge * 2.0, mid.y + ny * bulge * 2.0);
-        let mut pts = Vec::with_capacity(n + 1);
         for i in 0..=n {
             let t = i as f32 / n as f32;
             let mt = 1.0 - t;
-            pts.push(Pt::new(
+            f(Pt::new(
                 mt * mt * a.x + 2.0 * mt * t * ctrl.x + t * t * b.x,
                 mt * mt * a.y + 2.0 * mt * t * ctrl.y + t * t * b.y,
             ));
         }
+    }
+
+    /// 采样弧线（或直线）上的点。直线边（bulge≈0）只返回两个端点，避免无谓的密集采样。
+    pub fn sample_arc(a: Pt, b: Pt, bulge: f32) -> Vec<Pt> {
+        let cap = if bulge.abs() < 1e-4 {
+            2
+        } else {
+            Self::ARC_SAMPLES + 1
+        };
+        let mut pts = Vec::with_capacity(cap);
+        Self::for_each_arc_pt(a, b, bulge, |p| pts.push(p));
         pts
     }
 
