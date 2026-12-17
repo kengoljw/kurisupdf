@@ -15,6 +15,7 @@ path = "src/main.rs"
 pdfium-render = "0.9.6"
 # GUI 框架
 eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
     "default_fonts",
     "glow",
     "wayland",
