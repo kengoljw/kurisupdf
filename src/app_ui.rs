@@ -783,10 +783,11 @@ impl PdfApp {
     /// 自动保存失败时常驻的红字（不随时间淡出，直到保存成功）。
     pub(crate) fn draw_autosave_error(&self, painter: &egui::Painter, avail: egui::Rect) {
         let Some(err) = &self.autosave_error else { return };
+        let dark = self.theme_dark;
         let galley = painter.layout_no_wrap(
             format!("⚠ {err}（稍后自动重试）"),
             egui::FontId::proportional(12.0),
-            egui::Color32::from_rgb(220, 80, 70),
+            theme::error_text(dark),
         );
         let pad = egui::vec2(10.0, 5.0);
         let size = galley.size() + pad * 2.0;
@@ -794,8 +795,8 @@ impl PdfApp {
             egui::pos2(avail.left() + 12.0, avail.bottom() - size.y - 12.0),
             size,
         );
-        painter.rect_filled(rect, 6.0, egui::Color32::from_black_alpha(190));
-        painter.galley(rect.min + pad, galley, egui::Color32::from_rgb(240, 150, 140));
+        painter.rect_filled(rect, 6.0, theme::error_bg(dark));
+        painter.galley(rect.min + pad, galley, theme::error_text(dark));
     }
 
     /// 画文字选中高亮。

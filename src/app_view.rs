@@ -789,18 +789,16 @@ impl PdfApp {
         let text = format!("清晰化中{}", ".".repeat(1 + (time as usize * 2) % 3));
         let anchor = avail.right_top() + egui::vec2(-14.0, 12.0);
         let font = egui::FontId::proportional(12.0);
-        let galley = painter.layout_no_wrap(text, font, egui::Color32::from_rgb(120, 96, 60));
+        let dark = self.theme_dark;
+        let text_color = crate::theme::region_hint_text(dark);
+        let galley = painter.layout_no_wrap(text, font, text_color);
         let pad = egui::vec2(8.0, 4.0);
         let rect = egui::Rect::from_min_size(
             anchor - egui::vec2(galley.size().x + pad.x * 2.0, 0.0),
             galley.size() + pad * 2.0,
         );
-        painter.rect_filled(
-            rect,
-            4.0,
-            egui::Color32::from_rgba_unmultiplied(255, 250, 240, 230),
-        );
-        painter.galley(rect.min + pad, galley, egui::Color32::from_rgb(120, 96, 60));
+        painter.rect_filled(rect, 4.0, crate::theme::region_hint_bg(dark));
+        painter.galley(rect.min + pad, galley, text_color);
     }
 
     /// 把区域图贴到页面矩形里它对应的那一块（盖在整页图上面，更清晰）。

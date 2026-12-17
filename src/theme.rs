@@ -196,6 +196,42 @@ pub fn spinner_bg(dark: bool) -> egui::Color32 {
     }
 }
 
+/// 画布右上角「清晰化中…」小徽标的底色。
+pub fn region_hint_bg(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgba_unmultiplied(0x3A, 0x2C, 0x23, 230)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(255, 250, 240, 230)
+    }
+}
+
+/// 「清晰化中…」小徽标的文字色。
+pub fn region_hint_text(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0xE8, 0xD6, 0xB8)
+    } else {
+        egui::Color32::from_rgb(120, 96, 60)
+    }
+}
+
+/// 自动保存失败提示条的底色。
+pub fn error_bg(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgba_unmultiplied(0x2C, 0x20, 0x1A, 230)
+    } else {
+        egui::Color32::from_black_alpha(190)
+    }
+}
+
+/// 自动保存失败提示条的文字色。
+pub fn error_text(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0xFF, 0xB0, 0xA6)
+    } else {
+        egui::Color32::from_rgb(240, 150, 140)
+    }
+}
+
 /// 面板底色（给窗口标题栏用）。
 pub fn panel_rgb(dark: bool) -> (u8, u8, u8) {
     let v = if dark { visuals_dark() } else { visuals_light() };
@@ -318,6 +354,30 @@ mod tests {
         assert!(
             contrast(spinner_bg(true), visuals_dark().extreme_bg_color) < 3.0,
             "深色转圈底色不能是刺眼的亮色"
+        );
+        // R-4 回归：「清晰化中…」徽标与自动保存失败提示条在两套主题下都要清晰，
+        // 深色模式下不能再出现写死浅底或写死黑底。
+        for dark in [false, true] {
+            assert!(
+                contrast(region_hint_text(dark), region_hint_bg(dark)) >= 4.5,
+                "dark={dark} 区域徽标对比度 {:.2} 不足 4.5",
+                contrast(region_hint_text(dark), region_hint_bg(dark))
+            );
+            assert!(
+                contrast(error_text(dark), error_bg(dark)) >= 4.5,
+                "dark={dark} 自动保存错误条对比度 {:.2} 不足 4.5",
+                contrast(error_text(dark), error_bg(dark))
+            );
+        }
+        assert!(
+            luminance(region_hint_bg(true)) < 0.10,
+            "深色区域徽标背景太亮（亮度 {:.3}）",
+            luminance(region_hint_bg(true))
+        );
+        assert!(
+            luminance(error_bg(true)) < 0.10,
+            "深色错误提示条背景太亮（亮度 {:.3}）",
+            luminance(error_bg(true))
         );
     }
 
