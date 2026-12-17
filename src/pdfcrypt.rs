@@ -400,6 +400,10 @@ fn encrypt_document_with(
     build_encrypt_dict(doc, &o, &u, permissions, &id0)
 }
 
+/// 默认权限位：允许打印(4)、复制(16)、批注(32)、填表(256)，
+/// 不允许修改/装配/高质量打印。低 12 位 = `0x1F4`，连同保留位 `0x0C0` 即 `0xFFFFF1F4 = -3596`。
+pub const DEFAULT_PERMISSIONS: i32 = -3596;
+
 /// 把（明文）文档加密后保存到 `path`；原文档保持不变。
 pub fn save_encrypted(doc: &Document, path: &Path, password: &str) -> Result<(), String> {
     save_encrypted_with(doc, path, password, None, None)
@@ -419,7 +423,7 @@ pub fn read_encryption_info(path: &Path) -> Option<(i32, Vec<u8>)> {
 }
 
 /// `keep`: 从原文件继承的 `(权限位, /O)`；给出时保持原权限与 owner 口令不变。
-/// 没给时按常规默认 `-3904`（禁复制/禁修改）重写，UI 需提示权限已重置。
+/// 没给时按 `DEFAULT_PERMISSIONS`（可打印/复制/批注/填表）重写，UI 需提示权限已重置。
 pub fn save_encrypted_with(
     doc: &Document,
     path: &Path,
@@ -430,7 +434,7 @@ pub fn save_encrypted_with(
     let mut copy = doc.clone();
     let (permissions, owner_o) = match keep {
         Some((p, o)) => (p, Some(o)),
-        None => (requested_permissions.unwrap_or(-3904), None),
+        None => (requested_permissions.unwrap_or(DEFAULT_PERMISSIONS), None),
     };
     encrypt_document_with(&mut copy, password, owner_o.as_deref(), permissions)?;
     // 交叉引用表一律用**传统 xref 表**：xref 流按规范不加密，但不少读取器（含 lopdf 自己）
@@ -606,7 +610,13 @@ mod tests {
         assert!(Document::load_with_password(&dst, "user-pw").is_ok());
         save_encrypted_with(&plain, &dst, "new-pw", None, None).unwrap();
         let reset = read_encryption_info(&dst).unwrap();
-        assert_eq!(reset.0, -3904, "换密码时权限按默认收紧");
+        assert_eq!(reset.0, DEFAULT_PERMISSIONS, "默认权限位应为可打印/复制/批注/填表");
+        // 逐位确认默认值：打印(4) 复制(16) 批注(32) 填表(256) 打开，修改(8) 关闭
+        assert_eq!(reset.0 & 4, 4, "默认应允许打印");
+        assert_eq!(reset.0 & 16, 16, "默认应允许复制");
+        assert_eq!(reset.0 & 32, 32, "默认应允许批注");
+        assert_eq!(reset.0 & 256, 256, "默认应允许填表");
+        assert_eq!(reset.0 & 8, 0, "默认不允许修改正文");
         assert_ne!(reset.1, keep.1, "换密码时 owner 值应重算");
         let _ = std::fs::remove_dir_all(&dir);
     }
