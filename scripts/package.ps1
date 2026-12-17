@@ -27,7 +27,7 @@ New-Item -ItemType Directory -Path $dist | Out-Null
 
 Write-Host '[3/5] 拷贝程序与依赖'
 Copy-Item $exe (Join-Path $dist 'kurisupdf.exe')
-# 图标也单独放一份：做快捷方式 / 固定到任务栏时可以手动指定
+# 附一份图标，便于手动做快捷方式
 $ico = Join-Path $root 'assets\icon.ico'
 if (Test-Path $ico) { Copy-Item $ico (Join-Path $dist 'kurisupdf.ico') }
 $dll = Join-Path $root 'lib\bin\pdfium.dll'
@@ -43,7 +43,7 @@ if (Test-Path $fonts) {
     Write-Host '   已包含 fonts/'
 }
 
-# 许可与第三方声明：BSD-3（PDFium）与 OFL（Noto）都要求随二进制附带
+# 许可与第三方声明必须随二进制分发
 foreach ($f in @('LICENSE', 'NOTICE', 'THIRD-PARTY-NOTICES.md')) {
     $src2 = Join-Path $root $f
     if (Test-Path $src2) { Copy-Item $src2 (Join-Path $dist $f) }
@@ -55,7 +55,7 @@ $shot = Join-Path $dist 'selftest.png'
 $env:KURISU_SNAPSHOT = $shot
 $pdf = Join-Path $root 'test_bookmarks.pdf'
 if (Test-Path $pdf) {
-    # 屏幕外截图、自己退出：打包过程不弹窗口
+    # 屏幕外截图后自动退出，不弹窗
     $p = Start-Process -FilePath (Join-Path $dist 'kurisupdf.exe') -ArgumentList @($pdf) -PassThru -Wait
     if (Test-Path $shot) {
         Write-Host ("   截图 OK（{0} 字节）" -f (Get-Item $shot).Length)

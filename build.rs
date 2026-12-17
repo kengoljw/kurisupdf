@@ -1,13 +1,9 @@
-//! 把应用图标（assets/icon.ico）嵌进 exe 资源。
-//!
-//! 绿色软件不想引入额外 crate，所以直接调用 Windows SDK 的 `rc.exe` 编出 `.res`，
-//! 再用 `cargo:rustc-link-arg` 交给 MSVC 链接器。找不到 SDK 就安静跳过——
-//! 这样在只装了 Rust 的机器上也能 `cargo build --offline` 成功，只是 exe 没图标。
+//! 用 Windows SDK 的 `rc.exe` 把 `assets/icon.ico` 嵌进 exe 资源；找不到 SDK 时跳过。
 
 use std::path::PathBuf;
 use std::process::Command;
 
-/// 找 rc.exe：先在 PATH 里找，再翻 Windows Kits（取版本号最大的那个）。
+/// 找 rc.exe：先 PATH，再 Windows Kits 最大版本。
 fn find_rc() -> Option<PathBuf> {
     if Command::new("rc.exe").arg("/?").output().is_ok() {
         return Some(PathBuf::from("rc.exe"));
@@ -40,7 +36,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/app_icon.rc");
 
-    // 只有 MSVC 目标才吃得下 .res
+    // 仅 MSVC 目标使用 .res
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if env != "msvc" {
         return;

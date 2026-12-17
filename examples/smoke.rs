@@ -36,7 +36,7 @@ fn main() {
     let h = page.height().value;
     println!("   首页尺寸: {:.1} x {:.1} pt ({:.1} x {:.1} mm)", w, h, w * 25.4 / 72.0, h * 25.4 / 72.0);
 
-    // 以 1.5 倍（108 DPI）渲染，验证位图输出
+    // 以 1.5 倍（108 DPI）渲染
     let config = PdfRenderConfig::new().set_target_width((w * 1.5).round() as i32);
     let img = page
         .render_with_config(&config)

@@ -1,4 +1,4 @@
-//! 阶段 2 功能验证：书签解析 + 文本搜索。
+//! 验证书签解析、文本搜索与文本提取。
 //! 运行：cargo run --example stage2_check -- <pdf路径> [搜索关键词]
 
 use pdfium_render::prelude::*;

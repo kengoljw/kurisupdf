@@ -33,10 +33,10 @@ fn main() {
 
     let renderer = Renderer::new();
     renderer.set_doc(doc.clone());
-    // 给渲染线程一点时间接收 set_doc
+    // 等待渲染线程接收文档
     std::thread::sleep(Duration::from_millis(50));
 
-    // 请求前 5 页，宽度 900px（模拟连续模式批量请求）
+    // 模拟连续模式批量请求前 5 页
     let n = page_count.min(5);
     let reqs: Vec<RenderReq> = (0..n)
         .map(|page| RenderReq {

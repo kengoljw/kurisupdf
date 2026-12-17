@@ -1,10 +1,5 @@
-﻿# kurisupdf 自验收脚本
-#
-# 目的：把「靠人点到才发现」的问题变成可重跑的检查。
-# 关键原则是**用外部工具独立核对**，别用被测程序自己的读取函数去证明它写成功了。
-#
-# 用法： powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1
-# 退出码：0 = 全部通过
+﻿# kurisupdf 自验收：构建、单测、系统边界自检、外部独立核对剪贴板/截图。
+# 用法： powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1（退出码 0 = 通过）
 
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -23,8 +18,7 @@ $tests = (cmd /c "cargo test --manifest-path `"$root\Cargo.toml`" 2>&1" | Out-St
 if ($tests -notmatch 'test result: ok') { $failed += 'cargo test' }
 
 Write-Host '== 3. 自检（真实系统边界）=='
-# 屏幕锁定时 Windows 不允许访问剪贴板（连 Set-Clipboard 都会失败）。
-# 这种情况标成"跳过"，不要误判成程序坏了。
+# 屏幕锁定时剪贴板不可访问：标成跳过，避免误判。
 $clipUsable = $false
 try {
     $prevClip = Get-Clipboard -Raw -ErrorAction Stop
@@ -44,7 +38,7 @@ Write-Host ($out.TrimEnd() -replace '(?m)^', '   ')
 if ($LASTEXITCODE -ne 0) { $failed += 'exe --selftest 退出码非 0' }
 if ($out -notmatch 'SELFTEST PASS') { $failed += '--selftest 未输出 PASS' }
 
-# 关键一步：外部工具读剪贴板，证明真的进了系统剪贴板
+# 用外部工具读剪贴板，确认写入生效
 if ($clipUsable) {
     $clip = Get-Clipboard -Raw
     if ($clip -ne $marker) {
@@ -52,7 +46,7 @@ if ($clipUsable) {
     } else {
         Write-Host "   剪贴板核对通过：$clip"
     }
-    # 恢复用户原来的剪贴板；原来是空的就清空（Set-Clipboard 不接受空字符串）
+    # 恢复原剪贴板（空内容需单独清空）
     if ($prevClip) {
         Set-Clipboard -Value $prevClip
     } else {
@@ -73,8 +67,7 @@ if (Test-Path $shot) { Remove-Item $shot -Force }
 $env:KURISU_SNAPSHOT = $shot
 $pdf = Join-Path $root 'test_bookmarks.pdf'
 if (Test-Path $pdf) {
-    # 直接把 exe 跑完（它会把自己放到屏幕外、拍完就退），
-    # 不再 Start-Process 一个看得见的最小化窗口
+    # exe 会移到屏幕外拍完即退
     $p = Start-Process -FilePath $exe -ArgumentList @($pdf) -PassThru -Wait
     if (Test-Path $shot) {
         $size = (Get-Item $shot).Length

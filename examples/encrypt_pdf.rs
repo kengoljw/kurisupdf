@@ -1,9 +1,5 @@
-//! 给 PDF 设打开密码（命令行小工具，行为与界面里的「另存为加密 PDF」一致）。
-//!
-//! 用法：
-//!     cargo run --example encrypt_pdf -- 原文件.pdf 加密后.pdf 密码
-//!
-//! 用的是标准安全处理器 R4 + AES-128，Adobe Reader 8+/pdfium/Chrome/预览都能打开。
+//! 给 PDF 设打开密码（R4 + AES-128，与界面「另存为加密 PDF」一致）。
+//! 用法：cargo run --example encrypt_pdf -- 原文件.pdf 加密后.pdf 密码
 
 use pdfium_render::prelude::*;
 use std::path::Path;
@@ -31,7 +27,7 @@ fn main() {
     }
     println!("已加密：{output}（{pages} 页，AES-128）");
 
-    // 用 pdfium（Chrome 同款内核）独立验证：不带密码打不开、带密码能打开
+    // 用 pdfium 独立验证密码
     let lib = std::env::var("PDFIUM_LIB_PATH")
         .ok()
         .map(std::path::PathBuf::from)
