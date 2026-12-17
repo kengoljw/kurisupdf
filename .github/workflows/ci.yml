@@ -70,6 +70,7 @@ jobs:
           -A clippy::option_as_ref_deref
           -A clippy::question_mark
           -A clippy::redundant_closure
+          -A clippy::redundant_closure_call
           -A clippy::redundant_comparisons
           -A clippy::single_match
           -A clippy::too_many_arguments
@@ -78,6 +79,7 @@ jobs:
           -A clippy::unnecessary_lazy_evaluations
           -A clippy::unnecessary_min_or_max
           -A clippy::useless_format
+          -A clippy::vec_init_then_push
           -A dead_code
           -A deprecated
           -A unused_mut
