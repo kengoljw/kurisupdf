@@ -52,8 +52,17 @@ if ($clipUsable) {
     } else {
         Write-Host "   剪贴板核对通过：$clip"
     }
-    # 恢复用户原来的剪贴板
-    if ($prevClip) { Set-Clipboard -Value $prevClip } else { Set-Clipboard -Value '' }
+    # 恢复用户原来的剪贴板；原来是空的就清空（Set-Clipboard 不接受空字符串）
+    if ($prevClip) {
+        Set-Clipboard -Value $prevClip
+    } else {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+            [System.Windows.Forms.Clipboard]::Clear()
+        } catch {
+            Set-Clipboard -Value ' '
+        }
+    }
 } else {
     Write-Host '   剪贴板核对已跳过'
 }
