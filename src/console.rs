@@ -347,6 +347,8 @@
 
     /// 把诊断文本里的个人路径与用户名脱敏：
     /// 用户目录换成 `~`、临时目录换成 `%TEMP%`、用户名换成 `%USER%`。
+    /// 裸用户名只按独立词替换（前后不是字母/数字/下划线），
+    /// 避免短用户名 `li` 把 `line`/`include` 弄坏。
     pub fn redact_diagnostic_text(
         text: &str,
         home: Option<&str>,
@@ -387,9 +389,44 @@
             let _ = bytes;
         }
         out = cleaned;
+        // 用户名只按独立词替换（R-3）：`user=alice` 这种能脱敏，
+        // 但 `li` 不会把 `line` / `include` 改成 `%USER%ne` / `inc%USER%ude`。
         if let Some(u) = user.filter(|u| u.len() >= 2) {
-            out = out.replace(u, "%USER%");
+            out = replace_standalone(&out, u, "%USER%");
         }
+        out
+    }
+
+    /// 只在独立词边界（前后不是字母/数字/下划线）上替换 `needle`。
+    fn replace_standalone(text: &str, needle: &str, repl: &str) -> String {
+        if needle.is_empty() {
+            return text.to_owned();
+        }
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0usize;
+        for (idx, _) in text.match_indices(needle) {
+            if idx < last {
+                continue;
+            }
+            let before_ok = text[..idx]
+                .chars()
+                .next_back()
+                .map(|c| !is_word(c))
+                .unwrap_or(true);
+            let end = idx + needle.len();
+            let after_ok = text[end..]
+                .chars()
+                .next()
+                .map(|c| !is_word(c))
+                .unwrap_or(true);
+            if before_ok && after_ok {
+                out.push_str(&text[last..idx]);
+                out.push_str(repl);
+                last = end;
+            }
+        }
+        out.push_str(&text[last..]);
         out
     }
 
@@ -490,3 +527,20 @@
         out
     }
 
+
+#[cfg(test)]
+mod tests {
+    use super::redact_diagnostic_text;
+
+    /// R-3 回归：短用户名不能当普通子串全局替换，但路径里的用户名仍要脱敏。
+    #[test]
+    fn redact_keeps_words_but_masks_user_paths() {
+        let text = "include line file\nC:\\Users\\li\\notes.txt\n";
+        let out = redact_diagnostic_text(text, None, None, Some("li"));
+        assert!(out.contains("include line file"), "普通英文词被误伤：{out}");
+        assert!(
+            out.contains("C:\\Users\\%USER%\\notes.txt"),
+            "路径里的用户名仍要脱敏：{out}"
+        );
+    }
+}
