@@ -543,7 +543,7 @@ impl PdfApp {
         };
         match res {
             Ok(_) => self.toast(format!(
-                "已另存为加密 PDF → {}",
+                "已另存为加密 PDF（默认允许打印、复制、批注、填表）→ {}",
                 dst.file_name().unwrap_or_default().to_string_lossy()
             )),
             Err(e) => self.toast(e),
@@ -577,6 +577,12 @@ impl PdfApp {
             self.toast("这就是原文件，请换个名字");
             return;
         }
+        // 加密原文件的权限位与 owner 口令要从原文件读：有未保存页面改动时
+        // 下面会把 src 换成明文暂存文件，那份临时文件里读不到加密信息（R-2）。
+        let inherited = self
+            .doc_path
+            .as_deref()
+            .and_then(kurisupdf::pdfcrypt::read_encryption_info);
         // 有未保存的页面改动就先落一份临时明文，保证「另存为」带的是最新内容
         let mut staging: Option<std::path::PathBuf> = None;
         let src = if let Some(w) = &self.working {
@@ -620,7 +626,7 @@ impl PdfApp {
                 Err(e) => self.toast(format!("另存为失败：{e}")),
             }
         } else {
-            match kurisupdf::pdfwrite::write_annotations(
+            match kurisupdf::pdfwrite::write_annotations_with_inherited(
                 &src,
                 &dst,
                 &self.annot.items,
@@ -629,11 +635,12 @@ impl PdfApp {
                 pw, // 输出沿用原密码：另存副本不能悄悄变成明文
                 &self.symbols,
                 &self.annot.seq,
+                inherited,
             ) {
                 Ok(r) => self.toast(format!(
                     "已另存为 {name}（含 {} 个标注{}）",
                     r.written,
-                    if keep_encrypted { "，保留原密码" } else { "" }
+                    if keep_encrypted { "，保留原密码与权限" } else { "" }
                 )),
                 Err(e) => self.toast(format!("另存为失败：{e}")),
             }

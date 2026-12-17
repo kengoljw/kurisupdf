@@ -208,16 +208,35 @@ pub fn write_annotations(
     symbols: &crate::symbols::SymbolLibrary,
     seq: &crate::annotations::SeqConfig,
 ) -> Result<WriteReport, String> {
+    write_annotations_with_inherited(
+        src, dst, items, hidden_pdf, password, encrypt_with, symbols, seq, None,
+    )
+}
+
+/// 同 `write_annotations`，但可以由调用方显式传入从原文件读到的加密信息
+/// `(权限位, /O)`。用于加密 PDF 有未保存页面改动、经由明文暂存文件另存的场景：
+/// 暂存文件本身不带加密字典，只能从原文件读出后再传进来，才能保留原权限位（R-2）。
+pub fn write_annotations_with_inherited(
+    src: &Path,
+    dst: &Path,
+    items: &[Annotation],
+    hidden_pdf: &std::collections::BTreeSet<(usize, usize)>,
+    password: Option<&str>,
+    encrypt_with: Option<&str>,
+    symbols: &crate::symbols::SymbolLibrary,
+    seq: &crate::annotations::SeqConfig,
+    inherited_override: Option<(i32, Vec<u8>)>,
+) -> Result<WriteReport, String> {
     // lopdf 0.47 对加密文件是懒加载的：先 load 再 decrypt 会得到一个 0 对象文档。
     // 必须在 load 时就带上密码，页面树和内容流才会被正确解出来。
     let was_encrypted = crate::pdfedit::is_encrypted(src);
     if was_encrypted && !matches!(encrypt_with, Some(pw) if !pw.is_empty()) {
         return Err(String::from("源 PDF 有密码：写出时必须指定输出密码，不能生成明文副本"));
     }
-    let inherited = if was_encrypted {
-        crate::pdfcrypt::read_encryption_info(src)
-    } else {
-        None
+    let inherited = match inherited_override {
+        Some(info) => Some(info),
+        None if was_encrypted => crate::pdfcrypt::read_encryption_info(src),
+        None => None,
     };
     let mut doc = if was_encrypted {
         match password {
@@ -1063,6 +1082,88 @@ mod tests {
         assert!(Document::load_with_password(&dst, "wrong").is_err(), "错密码不能打开");
         let out = Document::load_with_password(&dst, "secret-123").expect("正确密码能解密");
         assert_eq!(out.get_pages().len(), plain.get_pages().len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-2 回归：加密 PDF 有未保存页面改动、经明文暂存文件另存时，
+    /// 只要传入从原文件读到的加密信息，产物仍保留原 `/P` 与 `/O`；
+    /// 不传（旧行为）会落回默认权限位并重算 owner。
+    #[test]
+    fn save_as_from_plain_staging_keeps_original_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "kurisupdf-r2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("orig.pdf");
+        let staging = dir.join("staging.pdf");
+        let dst = dir.join("out.pdf");
+        let dst_old = dir.join("out-old.pdf");
+
+        let mut plain = Document::with_version("1.4");
+        let pages_id = plain.new_object_id();
+        let page_id = plain.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 400.into()],
+        });
+        plain.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1i64,
+        }));
+        let catalog = plain.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        plain.trailer.set("Root", Object::Reference(catalog));
+        // 自定义权限位 -1028（允许打印等），与默认值不同
+        crate::pdfcrypt::save_encrypted_with(&plain, &src, "pw", None, Some(-1028))
+            .expect("生成加密样本");
+        let inherited = crate::pdfcrypt::read_encryption_info(&src).expect("读出原加密信息");
+        assert_eq!(inherited.0, -1028);
+        // 模拟 dirty 时的明文暂存文件（不带加密字典）
+        plain.save(&staging).expect("落明文暂存");
+        let symbols = crate::symbols::SymbolLibrary::builtin();
+
+        write_annotations_with_inherited(
+            &staging,
+            &dst,
+            &[],
+            &Default::default(),
+            Some("pw"),
+            Some("pw"),
+            &symbols,
+            &Default::default(),
+            Some(inherited.clone()),
+        )
+        .expect("带继承信息另存应成功");
+        let out = crate::pdfcrypt::read_encryption_info(&dst).expect("产物加密信息");
+        assert_eq!(out.0, -1028, "原权限位必须保留");
+        assert_eq!(out.1, inherited.1, "/O 必须保留（owner 口令不变）");
+        assert!(Document::load_with_password(&dst, "pw").is_ok());
+
+        // 对照：旧行为（不传原文件加密信息）会落回默认权限位
+        write_annotations(
+            &staging,
+            &dst_old,
+            &[],
+            &Default::default(),
+            Some("pw"),
+            Some("pw"),
+            &symbols,
+            &Default::default(),
+        )
+        .expect("无继承信息另存应成功");
+        let old = crate::pdfcrypt::read_encryption_info(&dst_old).expect("旧产物加密信息");
+        assert_eq!(
+            old.0,
+            crate::pdfcrypt::DEFAULT_PERMISSIONS,
+            "不传继承信息会落回默认权限位"
+        );
+        assert_ne!(old.0, -1028);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
