@@ -334,14 +334,19 @@ impl PdfApp {
         };
         let stroke = egui::Stroke::new(w, color);
         let dash = dash_param(style.line_style, w);
-        // 旋转：绕着自身包围盒中心转，再换算到屏幕
         // 旋转：直接把旋转烘焙进几何再画（矩形/椭圆变成多边形，
         // 这样 from_two_pos 那种"轴对齐"画法才不会把形状画歪）
-        let (ob0, ob1) = shape.bounds();
-        let spin_c = Pt::new((ob0.x + ob1.x) * 0.5, (ob0.y + ob1.y) * 0.5);
+        // 包围盒只在真要时算（旋转烘焙、选中框）；弧线多边形的包围盒要逐边采样，每帧白算一次太贵
+        let bb = if rot != 0.0 || selected {
+            Some(shape.bounds())
+        } else {
+            None
+        };
         let baked: Option<Shape> = if rot == 0.0 {
             None
         } else {
+            let (ob0, ob1) = bb.unwrap();
+            let spin_c = Pt::new((ob0.x + ob1.x) * 0.5, (ob0.y + ob1.y) * 0.5);
             shape.rotated(spin_c, rot)
         };
         let shape: &Shape = baked.as_ref().unwrap_or(shape);
@@ -379,16 +384,18 @@ impl PdfApp {
                         }
                         paint_path(pts, true);
                     } else {
-                        self.paint_fill(painter, page, avail, &rect_pts(rect), style);
-                        paint_path(rect_pts(rect), true);
+                        let rp = rect_pts(rect);
+                        self.paint_fill(painter, page, avail, &rp, style);
+                        paint_path(rp, true);
                     }
                 }
             }
             Shape::Ellipse { a, b } => {
                 if let (Some(sa), Some(sb)) = (conv(*a), conv(*b)) {
                     let rect = egui::Rect::from_two_pos(sa, sb);
-                    self.paint_fill(painter, page, avail, &ellipse_pts(rect, 64), style);
-                    paint_path(ellipse_pts(rect, 64), true);
+                    let pts = ellipse_pts(rect, 64);
+                    self.paint_fill(painter, page, avail, &pts, style);
+                    paint_path(pts, true);
                 }
             }
             // 建筑图库符号：几何来自符号库（归一化路径），放置框是 a→b，再按 rot 旋转
@@ -428,9 +435,13 @@ impl PdfApp {
                 }
             }
             Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
-                let arc = Shape::sample_arc(*a, *b, *bulge);
-                let pts: Vec<egui::Pos2> = arc.iter().filter_map(|p| conv(*p)).collect();
-                paint_path(pts.clone(), false);
+                let mut pts: Vec<egui::Pos2> = Vec::with_capacity(Shape::ARC_SAMPLES + 1);
+                Shape::for_each_arc_pt(*a, *b, *bulge, |p| {
+                    if let Some(sp) = conv(p) {
+                        pts.push(sp);
+                    }
+                });
+                paint_path(pts, false);
                 if matches!(shape, Shape::Arrow { .. }) {
                     if let (Some(sa), Some(sb)) = (conv(*a), conv(*b)) {
                         paint_arrow_head(painter, sa, sb, stroke);
@@ -442,11 +453,11 @@ impl PdfApp {
                 let mut screen: Vec<egui::Pos2> = Vec::new();
                 for i in 0..shape.edge_count() {
                     if let Some((a, b, bulge)) = shape.edge(i) {
-                        for p in Shape::sample_arc(a, b, bulge) {
+                        Shape::for_each_arc_pt(a, b, bulge, |p| {
                             if let Some(sp) = conv(p) {
                                 screen.push(sp);
                             }
-                        }
+                        });
                     }
                 }
                 paint_path(dedup_pos(screen), false);
@@ -463,7 +474,7 @@ impl PdfApp {
             }
             Shape::Polygon { .. } => {
                 // 填充：用密集轮廓点（含弧线边）做耳切三角化，支持凹多边形
-                {
+                if style.fill.is_some() {
                     let outline: Vec<egui::Pos2> = shape
                         .outline_points()
                         .iter()
@@ -475,16 +486,16 @@ impl PdfApp {
                 let mut screen: Vec<egui::Pos2> = Vec::new();
                 for i in 0..shape.edge_count() {
                     if let Some((a, b, bulge)) = shape.edge(i) {
-                        for p in Shape::sample_arc(a, b, bulge) {
+                        Shape::for_each_arc_pt(a, b, bulge, |p| {
                             if let Some(sp) = conv(p) {
                                 screen.push(sp);
                             }
-                        }
+                        });
                     }
                 }
                 if style.line_style == LineStyle::Cloud {
                     let bump = cloud_bump(self.scale, style);
-                    paint_path(cloud_path(&dedup_pos(screen.clone()), bump), true);
+                    paint_path(cloud_path(&dedup_pos(screen), bump), true);
                 } else {
                     paint_path(dedup_pos(screen), true);
                 }
@@ -501,11 +512,10 @@ impl PdfApp {
             }
             Shape::Label { pos, anchor, text } => {
                 if let (Some(sp), Some(sa)) = (conv(*pos), conv(*anchor)) {
-                    let shown = match seq {
-                        Some(n) => format!("{}{}", self.annot.seq.format.render(n), text),
-                        None => text.clone(),
-                    };
-                    let galley = self.layout_text(painter, &shown, style, color);
+                    // 只有参与编号的标签才需要拼前缀，没编号直接用原文（省一次 clone）
+                    let shown = seq.map(|n| format!("{}{}", self.annot.seq.format.render(n), text));
+                    let galley = self
+                        .layout_text(painter, shown.as_deref().unwrap_or(text), style, color);
                     let pad = egui::vec2(6.0, 3.0);
                     let box_rect = egui::Rect::from_min_size(sp, galley.size() + pad * 2.0);
                     // 引线：从文字框边先横/竖走一小段"肩"，再斜着指向落点——
@@ -668,6 +678,8 @@ impl PdfApp {
         if selected {
             // 选中框用"原形状的包围盒 + 旋转"来画（不能用烘焙后形状的包围盒，
             // 那是旋转后的轴对齐外框，会再转一次）
+            let (ob0, ob1) = bb.unwrap();
+            let spin_c = Pt::new((ob0.x + ob1.x) * 0.5, (ob0.y + ob1.y) * 0.5);
             let corners = [
                 Pt::new(ob0.x, ob0.y),
                 Pt::new(ob1.x, ob0.y),
