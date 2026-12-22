@@ -408,18 +408,23 @@ impl PdfApp {
                 self.sidebar.set_document(&doc, self.page_count, ctx);
                 phase("侧栏(书签/缩略图初始化)", &mut mark);
                 self.search.reset();
-                // PDF 自带标注只懒加载当前页：逐页读会触发解析内容流；其余页显示时再补读。
-                self.annot.items.clear();
-                self.pdf_annots_scanned.clear();
-                self.scan_page_annots(&doc, 0);
-                phase("读 PDF 自带标注(首页)", &mut mark);
                 self.annot.selected = None;
                 self.annot.draft = None;
                 self.drag = None;
-                self.doc = Some(doc);
+                // PDF 自带标注只懒加载当前页：逐页读会触发解析内容流；其余页显示时再补读。
+                // 只清掉旧的 PDF 自带标注，保留侧车恢复出来的用户标注。
+                self.annot.items.retain(|a| !a.from_pdf);
+                self.pdf_annots_scanned.clear();
+
+                // 先把首屏渲染丢给后台线程：它和下面的标注扫描各占一条路径，
+                // 旧顺序是「先扫标注再渲染」，两者串行，标注多的大图纸要多等一次整页渲染。
+                self.doc = Some(doc.clone());
                 self.opened_at = Some(std::time::Instant::now());
-                self.toast(format!("已打开 {}", path.display()));
                 self.request_render();
+                phase("提交首屏渲染", &mut mark);
+                self.toast(format!("已打开 {}", path.display()));
+                self.scan_page_annots(&doc, 0);
+                phase("读 PDF 自带标注(首页)", &mut mark);
             }
             Err(e) => {
                 if encrypted {

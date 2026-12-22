@@ -296,6 +296,8 @@ fn main() -> eframe::Result {
         .with_inner_size(size)
         // 标题栏自己画（浅栗色）；窗口边框由 titlebar 模块接管
         .with_decorations(false)
+        // 拖文件进来走自己的 WM_DROPFILES：winit 的 OLE 拖放会在拖曳悬停期间持续重绘，低配机上像卡死
+        .with_drag_and_drop(false)
         .with_title("KURISUpdf");
     // 截图/压测模式自动化：窗口移到屏幕外、不抢焦点，拍完立刻退出（KURISU_SNAPSHOT_ONSCREEN=1 可让可见）。
     let automated = std::env::var("KURISU_SNAPSHOT").is_ok()
@@ -664,6 +666,7 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("下移一层", "Ctrl+["),
             ("置于底层", "Ctrl+Shift+["),
             ("删除选中标注", "Delete"),
+            ("微调选中标注位置", "方向键（Shift = 10px）"),
             ("清空我的标注", "—"),
             ("选择全部 PDF 文字", "Ctrl+A（选字模式）"),
             ("复制选中的文字", "Ctrl+C（选字模式）"),

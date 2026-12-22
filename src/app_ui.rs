@@ -130,22 +130,25 @@ impl PdfApp {
                 self.clean_exit_saved = true;
             }
         }
-        // 拖进窗口的 PDF：不管当前有没有打开文档都能直接开（多文件排队）
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
+        // 拖进窗口的 PDF：不管当前有没有打开文档都能直接开（多文件排队）。
+        // Windows 走自己的 WM_DROPFILES 队列（winit 的 OLE 拖放悬停时会让界面持续重绘），其它平台仍用 egui 事件。
+        let mut dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| {
-                    let p = f.path().to_path_buf();
-                    let is_pdf = p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("pdf"))
-                        .unwrap_or(false);
-                    is_pdf.then_some(p)
-                })
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
+        dropped.extend(crate::titlebar::take_dropped_files());
+        let dropped: Vec<PathBuf> = dropped
+            .into_iter()
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false)
+            })
+            .collect();
         if !dropped.is_empty() {
             pdfguard::note_input();
             for p in dropped {
@@ -922,13 +925,23 @@ impl PdfApp {
             dim,
         );
         if !self.status.starts_with("就绪") {
-            painter.text(
-                egui::pos2(c.x, c.y + 58.0),
-                egui::Align2::CENTER_CENTER,
-                &self.status,
+            let galley = painter.layout_no_wrap(
+                self.status.clone(),
                 egui::FontId::proportional(12.0),
                 dim,
             );
+            let pad = egui::vec2(14.0, 9.0);
+            let size = galley.size() + pad * 2.0;
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(c.x - size.x * 0.5, c.y + 58.0),
+                egui::pos2(c.x + size.x * 0.5, c.y + 58.0 + size.y),
+            );
+            painter.rect_filled(
+                rect,
+                8.0,
+                egui::Color32::from_black_alpha(215),
+            );
+            painter.galley(rect.min + pad, galley, egui::Color32::WHITE);
         }
 
         if empty_click_opens(self.doc.is_some(), response.clicked()) {
@@ -1017,7 +1030,7 @@ impl eframe::App for PdfApp {
         }
         if !self.frame_ready {
             self.frame_ready = true;
-            titlebar::enable_custom_frame();
+            titlebar::enable_custom_frame(&ctx);
         }
 
         self.ui_impl(ui);

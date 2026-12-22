@@ -3,6 +3,20 @@
 
 #![allow(dead_code)]
 
+use std::path::PathBuf;
+
+/// 自己接收拖进来的文件（不依赖 winit 的 OLE 拖放）：窗口过程收到 WM_DROPFILES 后放这里，主线程更新时取走。
+static DROP_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+static DROP_CTX: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
+
+/// 取走窗口上刚拖进来的文件列表（Windows 专用入口；其它平台返回空）。
+pub fn take_dropped_files() -> Vec<PathBuf> {
+    DROP_FILES
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::ffi::c_void;
@@ -32,6 +46,13 @@ mod imp {
         pub fn FindWindowW(class: *const u16, title: *const u16) -> Handle;
         pub fn MonitorFromWindow(hwnd: Handle, flags: u32) -> Handle;
         pub fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        pub fn DragAcceptFiles(hwnd: Handle, f_accept: i32);
+        pub fn DragQueryFileW(hdrop: Handle, file: u32, buf: *mut u16, cch: u32) -> u32;
+        pub fn DragFinish(hdrop: Handle);
     }
 
 
@@ -84,6 +105,7 @@ mod imp {
     pub const WM_MOUSEMOVE: u32 = 0x0200;
     pub const WM_LBUTTONUP: u32 = 0x0202;
     pub const WM_CAPTURECHANGED: u32 = 0x0215;
+    pub const WM_DROPFILES: u32 = 0x0233;
     pub const SWP_NOACTIVATE: u32 = 0x0010;
 
     pub const HTCLIENT: isize = 1;
@@ -118,11 +140,14 @@ pub fn main_window() -> Option<imp::Handle> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn enable_custom_frame() -> bool {
+pub fn enable_custom_frame(ctx: &eframe::egui::Context) -> bool {
+    let _ = DROP_CTX.set(ctx.clone());
     let Some(hwnd) = main_window() else {
         return false;
     };
     unsafe {
+        // 拖文件进来用原生 WM_DROPFILES（winit OLE 拖放在悬停时持续要求重绘）
+        imp::DragAcceptFiles(hwnd, 1);
         // 先换窗口过程再改样式，后续 winit 改样式时 WM_STYLECHANGING 才能被钩子拦到。
         let prev = imp::SetWindowLongPtrW(
             hwnd,
@@ -275,6 +300,20 @@ unsafe extern "system" fn wnd_hook(
             RESIZE = None;
             forward(hwnd, msg, wp, lp)
         }
+        // 拖进来的文件：只取路径入队，立刻返回并唤醒界面，绝不在窗口过程里做打开/解析。
+        imp::WM_DROPFILES => {
+            let hdrop = wp as imp::Handle;
+            let paths = drop_files_from_hdrop(hdrop);
+            if !paths.is_empty() {
+                if let Ok(mut q) = DROP_FILES.lock() {
+                    q.extend(paths);
+                }
+                if let Some(ctx) = DROP_CTX.get() {
+                    ctx.request_repaint();
+                }
+            }
+            0
+        }
         // 边缘留给系统做 resize，其余交给我们。
         // 坐标用消息自带的 lParam 屏幕坐标，不要用 GetCursorPos（程序化发消息/合成输入时不可靠）。
         imp::WM_NCHITTEST => {
@@ -317,6 +356,25 @@ unsafe extern "system" fn wnd_hook(
     }
 }
 
+
+#[cfg(target_os = "windows")]
+unsafe fn drop_files_from_hdrop(hdrop: imp::Handle) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut out = Vec::new();
+    let count = imp::DragQueryFileW(hdrop, 0xffff_ffff, std::ptr::null_mut(), 0);
+    for i in 0..count {
+        let len = imp::DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0) as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let got = imp::DragQueryFileW(hdrop, i, buf.as_mut_ptr(), (len + 1) as u32) as usize;
+        buf.truncate(got);
+        out.push(PathBuf::from(std::ffi::OsString::from_wide(&buf)));
+    }
+    imp::DragFinish(hdrop);
+    out
+}
 
 #[cfg(target_os = "windows")]
 fn monitor_rect(hwnd: imp::Handle) -> Option<[i32; 4]> {
@@ -372,7 +430,7 @@ pub fn work_area() -> Option<(i32, i32, i32, i32)> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn enable_custom_frame() -> bool {
+pub fn enable_custom_frame(_ctx: &eframe::egui::Context) -> bool {
     false
 }
 

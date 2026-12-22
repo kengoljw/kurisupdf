@@ -736,6 +736,55 @@
         assert!(app.open_requested, "点空画布应该请求打开文件");
     }
 
+    /// 打开失败等 status 文案在欢迎页底部以黑底 toast 展示，不叠在欢迎语上
+    #[test]
+    fn open_error_status_shows_as_toast_on_welcome() {
+        let mut app = test_app();
+        app.status = "打开失败: 系统找不到指定的文件。".to_owned();
+        app.status_time = Some(std::time::Instant::now());
+        assert!(app.doc.is_none());
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let center = screen.center();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        input.events.push(egui::Event::PointerMoved(center));
+        let mut darks = 0u32;
+        let mut out = ctx.run_ui(input, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(avail);
+            app.empty_state(&painter, avail, &resp, ui.ctx());
+        });
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Rect(rect) = &cs.shape {
+                let c = rect.fill;
+                if c.a() >= 200 && c.r() < 50 && c.g() < 50 && c.b() < 50 {
+                    darks += 1;
+                }
+            }
+        }
+        let mut texts: Vec<String> = Vec::new();
+        fn walk(shapes: &[egui::epaint::ClippedShape], texts: &mut Vec<String>) {
+            for cs in shapes {
+                if let egui::Shape::Text(t) = &cs.shape {
+                    texts.push(t.galley.text().to_owned());
+                } else if let egui::Shape::Vec(v) = &cs.shape {
+                    for s in v {
+                        if let egui::Shape::Text(t) = s {
+                            texts.push(t.galley.text().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        walk(&out.shapes, &mut texts);
+        out.textures_delta.clear();
+        assert!(darks >= 1, "欢迎页底部应有黑底错误提示矩形");
+        assert!(texts.iter().any(|t| t.contains("打开失败")), "错误 status 应在欢迎页画出来：{texts:?}");
+    }
+
     /// 应用图标是 Amadeus 徽记：绯红→青绿 135° 渐变 + 白色 A。
     #[test]
     fn app_icon_is_the_kurisu_badge() {
