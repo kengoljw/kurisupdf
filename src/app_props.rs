@@ -77,6 +77,7 @@ impl PdfApp {
         );
         let is_poly = matches!(a.shape, Shape::Polyline { .. } | Shape::Polygon { .. });
         let is_polygon = matches!(a.shape, Shape::Polygon { .. });
+        let is_line = matches!(a.shape, Shape::Line { .. });
         let is_label = matches!(a.shape, Shape::Label { .. });
         // 云线现在是线型，浪的大小只在这时才有意义
         let is_cloud = a.style.line_style == LineStyle::Cloud;
@@ -86,7 +87,7 @@ impl PdfApp {
         // 高度必须用常数：取上一帧尺寸会与位置互相影响而抖动，背景框还会画出去一行。
         let mut base_h = props_panel_height(
             is_text || is_label,
-            is_poly,
+            is_poly || is_line,
             self.props_more,
             a.from_pdf || self.annot.selected_ids().len() > 1,
         );
@@ -147,7 +148,8 @@ impl PdfApp {
                 }
                 ui.add_enabled_ui(!from_pdf, |ui| {
                     self.props_body(
-                        ui, can_fill, is_poly, is_polygon, is_text, is_label, is_cloud, is_image,
+                        ui, can_fill, is_poly, is_polygon, is_line, is_text, is_label, is_cloud,
+                        is_image,
                     );
                 });
                 ui.horizontal(|ui| {
@@ -192,6 +194,7 @@ impl PdfApp {
         can_fill: bool,
         is_poly: bool,
         is_polygon: bool,
+        is_line: bool,
         is_text: bool,
         is_label: bool,
         is_cloud: bool,
@@ -601,12 +604,26 @@ impl PdfApp {
         }
 
         // 折线/多边形：长度/面积直接显示在图形上。
-        if is_poly {
+        if is_poly || is_line {
             ui.horizontal(|ui| {
                 let mut on = self.annot.style.show_measure;
+                let label = if is_polygon {
+                    "显示面积"
+                } else if is_line {
+                    "标记尺寸"
+                } else {
+                    "显示长度"
+                };
+                let hover = if is_polygon {
+                    "把面积直接标在图形质心（用当前比例尺换算，可拖动）"
+                } else if is_line {
+                    "按建筑制图标准在线段旁标出长度尺寸"
+                } else {
+                    "按建筑制图标准给每段标出长度尺寸"
+                };
                 if ui
-                    .checkbox(&mut on, if is_polygon { "显示面积" } else { "显示长度" })
-                    .on_hover_text("把长度/面积直接标在图形上（用当前比例尺换算）")
+                    .checkbox(&mut on, label)
+                    .on_hover_text(hover)
                     .changed()
                 {
                     self.annot.style.show_measure = on;

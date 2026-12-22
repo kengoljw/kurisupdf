@@ -421,6 +421,17 @@ impl PdfApp {
                         paint_arrow_head(painter, sa, sb, stroke);
                     }
                 }
+                if style.show_measure && matches!(shape, Shape::Line { .. }) {
+                    self.paint_measure_len(
+                        painter,
+                        page,
+                        avail,
+                        &[*a, *b],
+                        &[*bulge],
+                        style,
+                        label_off,
+                    );
+                }
             }
             Shape::Polyline { .. } => {
                 let mut screen: Vec<egui::Pos2> = Vec::new();
@@ -854,14 +865,16 @@ impl PdfApp {
         }
     }
 
-    /// 按建筑制图标准画尺寸标注（界线2mm、尺寸线偏移3mm、45°中粗斜线、字高3.5mm；nrm 为尺寸线所在侧）。
+    /// 按建筑制图标准画一条尺寸标注（GB/T 50001）：尺寸线/尺寸界线细实线、45°中粗斜线、
+    /// 字高 3.5mm，横向字头朝上、竖向字头朝左、斜向沿尺寸线；数字在尺寸线上方（竖向左侧），
+    /// 放不下时移到起端外并加引出线。`side_n` 为从被测点指向尺寸线一侧的单位法线。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_standard_dim(
         &self,
         painter: &egui::Painter,
         sa: egui::Pos2,
         sb: egui::Pos2,
-        nrm: egui::Vec2,
+        side_n: egui::Vec2,
         value: &str,
         color: egui::Color32,
         stroke: egui::Stroke,
@@ -869,50 +882,101 @@ impl PdfApp {
         font: egui::FontId,
     ) {
         let mm = |v: f32| v * MM_TO_PT * self.scale;
-        let dir = (sb - sa) / (sb - sa).length().max(1e-6);
-        let gap = mm(dimstd::DIM_LINE_GAP_MM);
-        let da = sa + nrm * gap;
-        let db = sb + nrm * gap;
+        let side = if side_n.length_sq() > 1e-8 {
+            side_n.normalized()
+        } else {
+            egui::vec2(0.0, -1.0)
+        };
+        let dist = mm(dimstd::DIM_LINE_GAP_MM);
+        let da = sa + side * dist;
+        let db = sb + side * dist;
+        self.paint_dim_core(
+            painter, sa, sb, da, db, side, value, color, stroke, thin, font,
+        );
+    }
 
+    /// 尺寸标注公共画法：sa/sb 为被测点，da/db 为尺寸线端点，ext_n 为尺寸界线伸出方向。
+    #[allow(clippy::too_many_arguments)]
+    fn paint_dim_core(
+        &self,
+        painter: &egui::Painter,
+        sa: egui::Pos2,
+        sb: egui::Pos2,
+        da: egui::Pos2,
+        db: egui::Pos2,
+        ext_n: egui::Vec2,
+        value: &str,
+        color: egui::Color32,
+        stroke: egui::Stroke,
+        thin: egui::Stroke,
+        font: egui::FontId,
+    ) {
+        let mm = |v: f32| v * MM_TO_PT * self.scale;
+        // 尺寸界线：细实线；离被测点 2mm 起笔，越过尺寸线 2mm。
         let g0 = mm(dimstd::WITNESS_GAP_MM);
         let over = mm(dimstd::WITNESS_OVER_MM);
-        painter.line_segment([sa - dir * g0, da + nrm * over], thin);
-        painter.line_segment([sb + dir * g0, db + nrm * over], thin);
+        let ext = if ext_n.length_sq() > 1e-8 {
+            ext_n.normalized()
+        } else {
+            egui::vec2(0.0, -1.0)
+        };
+        painter.line_segment([sa + ext * g0, da + ext * over], thin);
+        painter.line_segment([sb + ext * g0, db + ext * over], thin);
 
-        painter.line_segment([da, db], stroke);
+        // 尺寸线：细实线。方向规范化成“向右 / 向上”，横平竖直的数字与斜线才不会随点击顺序翻转。
+        painter.line_segment([da, db], thin);
+        let mut dir = db - da;
+        let len = dir.length();
+        if len < 1e-4 {
+            return;
+        }
+        dir /= len;
+        let flip = dir.x < -1e-6 || (dir.x.abs() <= 1e-6 && dir.y > 0.0);
+        if flip {
+            dir = -dir;
+        }
+        let (d0, d1) = if flip { (db, da) } else { (da, db) };
+        // 对应 PDF y 向上的“上方/左侧”法线；横向上在尺寸线上方，竖向上在尺寸线左侧。
+        let up = egui::vec2(dir.y, -dir.x);
 
+        // 起止符：45° 中粗斜线“/”（与尺寸界线顺时针成 45°），长度 2.5mm。
         let half = mm(dimstd::TICK_MM) * 0.5;
-        let tdir = (dir + nrm).normalized();
+        let tdir = (dir + up).normalized();
+        let tick_stroke = egui::Stroke::new(
+            (stroke.width * 0.8)
+                .max(thin.width * 1.3)
+                .max(0.9),
+            color,
+        );
         for p in [da, db] {
-            painter.line_segment([p - tdir * half, p + tdir * half], stroke);
+            painter.line_segment([p - tdir * half, p + tdir * half], tick_stroke);
         }
 
         let galley = painter.layout_no_wrap(value.to_owned(), font, color);
-        let vertical = dir.y.abs() > dir.x.abs();
-        // 竖向字头朝左（-90°）；斜向沿尺寸线，且不能倒着
-        let ang = if vertical {
-            -std::f32::consts::FRAC_PI_2
-        } else {
-            let mut a = dir.y.atan2(dir.x);
-            if a > std::f32::consts::FRAC_PI_2 || a < -std::f32::consts::FRAC_PI_2 {
-                a += std::f32::consts::PI;
-            }
-            a
-        };
+        let ang = dir.y.atan2(dir.x);
         let rot = egui::emath::Rot2::from_angle(ang);
-        let half_size = galley.size() * 0.5;
-        let lift = nrm * (mm(dimstd::TEXT_GAP_MM) + galley.size().y * 0.5);
-        let fits = (db - da).length() >= galley.size().x + mm(2.0);
-        let (target, leader) = if fits {
-            (da.lerp(db, 0.5) + lift, None)
+        let w = galley.size().x;
+        let h = galley.size().y;
+        // 旋转后文字在法线方向上的半高，保证字与尺寸线间距恒为 1mm。
+        let u = rot * egui::vec2(1.0, 0.0);
+        let v = rot * egui::vec2(0.0, 1.0);
+        let perp_half = 0.5 * (w * u.dot(up).abs() + h * v.dot(up).abs());
+        let gap_text = mm(dimstd::TEXT_GAP_MM);
+        let fits = len >= w + mm(2.0);
+        let (center, leader) = if fits {
+            (
+                d0.lerp(d1, 0.5) + up * (gap_text + perp_half),
+                None,
+            )
         } else {
-            let outside = da - dir * (half_size.x + mm(1.5)) + lift;
-            (outside, Some((da, outside)))
+            let c = d0 - dir * (w * 0.5 + mm(1.5)) + up * (gap_text + perp_half);
+            let edge = c + dir * (w * 0.5);
+            (c, Some((d0 + up * gap_text, edge)))
         };
         if let Some((from, to)) = leader {
             painter.line_segment([from, to], thin);
         }
-        let pos = target - rot * half_size;
+        let pos = center - rot * (galley.size() * 0.5);
         painter.add(egui::epaint::TextShape {
             pos,
             galley,
@@ -960,7 +1024,11 @@ impl PdfApp {
             let (Some(sa), Some(sb)) = (conv(a), conv(b)) else {
                 continue;
             };
-            let dir = (sb - sa) / (sb - sa).length().max(1e-6);
+            let mut dir = (sb - sa) / (sb - sa).length().max(1e-6);
+            if dir.x < -1e-6 || (dir.x.abs() <= 1e-6 && dir.y > 0.0) {
+                dir = -dir;
+            }
+            // 水平段尺寸线在上、竖向段在左（屏幕坐标下方为 y 正，所以法线取右上方向）
             let nrm = egui::vec2(dir.y, -dir.x);
             let value = self.length_number(len_pt, style);
             self.paint_standard_dim(
@@ -1036,8 +1104,9 @@ impl PdfApp {
         );
         let text_color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 255);
         let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        // label_off 存 PDF 坐标（y 向上），屏幕 y 向下，纵向取反。
         let centroid = egui::pos2(centroid.x, centroid.y)
-            + egui::vec2(label_off.x * self.scale, label_off.y * self.scale);
+            + egui::vec2(label_off.x * self.scale, -label_off.y * self.scale);
         painter.text(
             centroid,
             egui::Align2::CENTER_CENTER,
@@ -1086,57 +1155,32 @@ impl PdfApp {
         ) else {
             return;
         };
-        // 图幅上的 mm → 屏幕 px（跟着缩放走，不跟测量比例尺走）
-        let mm = |v: f32| v * MM_TO_PT * self.scale;
-
         let stroke = egui::Stroke::new(w, color);
         let thin = egui::Stroke::new((w * 0.6).max(0.6), color);
-        let dir = (sb - sa) / (sb - sa).length().max(1e-6);
-        let nrm0 = egui::vec2(-dir.y, dir.x);
-        let sgn = if gap < 0.0 { -1.0 } else { 1.0 };
-        let nrm = nrm0 * sgn;
+        let raw = sb - sa;
+        let len = raw.length();
+        if len < 1e-4 {
+            return;
+        }
+        let rdir = raw / len;
+        // PDF 坐标 y 向上：(-dy, dx) 转到屏幕坐标（y 向下）为 (dir.y, -dir.x)
+        let pdf_n = egui::vec2(rdir.y, -rdir.x);
         let off = gap * self.scale;
-        let da = sa + nrm0 * off;
-        let db = sb + nrm0 * off;
-
-        let g0 = mm(dimstd::WITNESS_GAP_MM);
-        let over = mm(dimstd::WITNESS_OVER_MM);
-        for (base, end) in [(sa, da), (sb, db)] {
-            painter.line_segment([base + nrm * g0, end + nrm * over], thin);
-        }
-
-        painter.line_segment([da, db], stroke);
-
-        let half = mm(dimstd::TICK_MM) * 0.5;
-        let tdir = (dir + nrm).normalized();
-        for p in [da, db] {
-            painter.line_segment([p - tdir * half, p + tdir * half], stroke);
-        }
-
-        let t = self.dimension_text(a.dist(&b), style);
-        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
-        let galley = painter.layout_no_wrap(t, egui::FontId::new(px, self.text_family(style)), color);
-        let vertical = dir.y.abs() > dir.x.abs();
-        let ang = if vertical {
-            -std::f32::consts::FRAC_PI_2
+        let da = sa + pdf_n * off;
+        let db = sb + pdf_n * off;
+        let ext = if off.abs() > 1e-4 {
+            pdf_n * off.signum()
         } else {
-            0.0
+            pdf_n
         };
-        let target = da.lerp(db, 0.5) + nrm * (mm(dimstd::TEXT_GAP_MM) + galley.size().y * 0.5);
-        let rot = egui::emath::Rot2::from_angle(ang);
-        let pos = target - rot * (galley.size() * 0.5);
-        painter.add(egui::epaint::TextShape {
-            pos,
-            galley,
-            underline: egui::Stroke::NONE,
-            fallback_color: color,
-            override_text_color: Some(color),
-            opacity_factor: 1.0,
-            angle: ang,
-        });
+        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        let font = egui::FontId::new(px, self.text_family(style));
+        let value = self.dimension_text(a.dist(&b), style);
+        self.paint_dim_core(
+            painter, sa, sb, da, db, ext, &value, color, stroke, thin, font,
+        );
     }
 
-    /// 尺寸数字默认按 mm 写、整数不带单位；用户改单位时才附单位避免歧义。
     pub(crate) fn dimension_text(&self, len_pt: f32, style: &Style) -> String {
         let unit = self.annot.measure_unit;
         let mm_per_pt = self.annot.scale.mm_per_pt;
@@ -1169,7 +1213,17 @@ impl PdfApp {
         w: f32,
         color: egui::Color32,
     ) {
-        self.paint_dimension(painter, page, avail, a, b, 20.0 / self.scale.max(1e-6), style, w, color);
+        self.paint_dimension(
+            painter,
+            page,
+            avail,
+            a,
+            b,
+            dimstd::DIM_LINE_GAP_MM * MM_TO_PT,
+            style,
+            w,
+            color,
+        );
     }
 
     pub(crate) fn paint_angle(

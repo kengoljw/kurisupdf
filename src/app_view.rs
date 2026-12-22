@@ -109,6 +109,28 @@ impl PdfApp {
 
             let response = ui.allocate_rect(avail, egui::Sense::click_and_drag());
 
+            // 中键平移、手型模式拖动：先更新偏移，再做本帧的指针坐标换算与绘制，
+            // 否则标注/草稿会用上一帧的页面位置换算，拖动时看起来在漂。
+            let pan_delta = if response.dragged_by(egui::PointerButton::Middle)
+                || (response.dragged_by(egui::PointerButton::Primary)
+                    && matches!(self.annot.tool, Tool::Hand))
+            {
+                Some(response.drag_delta())
+            } else {
+                None
+            };
+            if let Some(d) = pan_delta {
+                if self.continuous_mode {
+                    self.scroll_y -= d.y;
+                    self.clamp_scroll(avail.height());
+                    self.offset.x += d.x;
+                } else {
+                    self.offset += d;
+                }
+                self.snap_hint = None;
+                ctx.request_repaint();
+            }
+
             // 右键：切换「标注 / 手型 / 选字」模式
             let menu_rect = response
                 .context_menu(|ui| self.canvas_menu_ui(ui))
@@ -190,16 +212,8 @@ impl PdfApp {
                 ctx.request_repaint();
             }
 
-            if response.dragged_by(egui::PointerButton::Middle) {
-                let d = response.drag_delta();
-                if self.continuous_mode {
-                    self.scroll_y -= d.y;
-                    self.clamp_scroll(avail.height());
-                } else {
-                    self.offset += d;
-                }
-                need_repaint = true;
-            } else if response.dragged_by(egui::PointerButton::Primary)
+            if pan_delta.is_none()
+                && response.dragged_by(egui::PointerButton::Primary)
                 && !annot_busy
                 && matches!(self.annot.tool, Tool::Select | Tool::Hand)
             {
@@ -211,6 +225,8 @@ impl PdfApp {
                     self.offset += d;
                 }
                 self.offset.x += if self.continuous_mode { d.x } else { 0.0 };
+                self.snap_hint = None;
+                ctx.request_repaint();
                 need_repaint = true;
             }
 
@@ -603,8 +619,13 @@ impl PdfApp {
         uv: (f32, f32, f32, f32),
         tex_id: egui::TextureId,
     ) {
-        let (uw, uh) = (view_rect.width(), view_rect.height());
         let rot = self.rotation;
+        // uv 是未旋转页面内的相对位置；旋转 90/270 时未旋转页面宽高与屏幕矩形互换。
+        let (uw, uh) = if rot % 180 == 90 {
+            (view_rect.height(), view_rect.width())
+        } else {
+            (view_rect.width(), view_rect.height())
+        };
         let (u0, v0, u1, v1) = uv;
         // (未旋转页面内的相对坐标, 纹理 uv)
         let corners = [

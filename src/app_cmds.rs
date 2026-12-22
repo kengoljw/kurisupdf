@@ -128,6 +128,21 @@ impl PdfApp {
         // 三种浏览模式（G / H / F 默认，可在自定义快捷键里改）
         self.apply_mode_keys(ctx);
 
+        // 选中标注时方向键微调位置（1 屏幕像素；Shift = 10 像素），不再滚动画布。
+        let (nl, nr, nu, nd, n_shift) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.modifiers.shift,
+            )
+        });
+        let step = if n_shift { 10.0 } else { 1.0 };
+        let sdx = if nr { step } else { 0.0 } - if nl { step } else { 0.0 };
+        let sdy = if nd { step } else { 0.0 } - if nu { step } else { 0.0 };
+        let nudged = (sdx != 0.0 || sdy != 0.0) && self.nudge_selection(sdx, sdy);
+
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             if matches!(self.annot.sub, SubSel::Vertex(_)) {
                 self.delete_selected_vertex();
@@ -152,6 +167,11 @@ impl PdfApp {
                 )
             });
 
+        let (left, right, up, down) = if nudged {
+            (false, false, false, false)
+        } else {
+            (left, right, up, down)
+        };
         const STEP: f32 = 60.0;
         let vh = self.last_viewport.height().max(100.0);
 

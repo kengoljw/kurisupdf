@@ -567,8 +567,8 @@ impl PdfApp {
                             if a.dist(&pt) > 1.0 {
                                 self.begin_edit();
                                 let style = self.annot.style.clone();
-                                // 尺寸线默认偏离被测点 24 屏幕像素
-                                let gap = (24.0 / self.scale.max(0.05)).max(2.0);
+                                // 尺寸线默认偏离被测点 8mm（GB/T 50001 建筑图相邻尺寸线间距）
+                                let gap = crate::dimstd::DIM_LINE_GAP_MM * crate::MM_TO_PT;
                                 let id = self.annot.add(
                                     page,
                                     Shape::Dimension { a, b: pt, gap },

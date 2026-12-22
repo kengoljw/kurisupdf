@@ -78,6 +78,43 @@ impl PdfApp {
         None
     }
 
+    /// 选中标注时用方向键按屏幕像素微调位置（`Shift` 10px，否则 1px）；返回是否移动了。
+    pub(crate) fn nudge_selection(&mut self, sdx: f32, sdy: f32) -> bool {
+        if self.annot.tool != Tool::Select || !matches!(self.annot.sub, SubSel::None) {
+            return false;
+        }
+        let ids: Vec<u64> = self
+            .annot
+            .selected_ids()
+            .into_iter()
+            .filter(|id| {
+                self.annot
+                    .get(*id)
+                    .map(|a| !a.from_pdf && !a.locked)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        // 屏幕位移经视图旋转反变换回页面坐标（PDF y 向上取反）
+        let p0 = unrot_in_page(egui::vec2(0.0, 0.0), self.rotation, egui::pos2(0.0, 0.0));
+        let p1 = unrot_in_page(egui::vec2(0.0, 0.0), self.rotation, egui::pos2(sdx, sdy));
+        let pdf_dx = (p1.x - p0.x) / self.scale.max(0.05);
+        let pdf_dy = -(p1.y - p0.y) / self.scale.max(0.05);
+        self.begin_edit();
+        for id in &ids {
+            if let Some(a) = self.annot.get_mut(*id) {
+                translate_shape(&mut a.shape, pdf_dx, pdf_dy);
+            }
+        }
+        self.status = format!(
+            "已移动 {} 个标注（方向键 1px，Shift+方向键 10px）",
+            ids.len()
+        );
+        true
+    }
+
     pub(crate) fn delete_selected_vertex(&mut self) {
         if let SubSel::Vertex(v) = self.annot.sub {
             let mut ok = false;
@@ -464,10 +501,19 @@ impl PdfApp {
         let vtx_tol = 12.0 / self.scale.max(0.05);
         let px_tol = 9.0 / self.scale.max(0.05);
 
+        // 正在拖动的手柄/顶点所属标注不参与吸附：否则会吸回它自己的旧位置，拖起来一跳一跳/发漂。
+        let editing_id = self.drag.as_ref().and_then(|d| match d.kind {
+            crate::DragKind::Vertex { id, .. }
+            | crate::DragKind::Arc { id }
+            | crate::DragKind::EdgeBulge { id, .. }
+            | crate::DragKind::Rotate { id, .. }
+            | crate::DragKind::LabelMove { id, .. } => Some(id),
+            _ => None,
+        });
         // 1) 已有顶点（更"硬"的目标，优先）
         let mut best: Option<(f32, Pt)> = None;
         for a in &self.annot.items {
-            if a.page != page || !a.visible || a.locked {
+            if a.page != page || !a.visible || a.locked || Some(a.id) == editing_id {
                 continue;
             }
             for cp in a.shape.control_points() {

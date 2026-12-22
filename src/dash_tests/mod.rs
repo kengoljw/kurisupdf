@@ -1324,6 +1324,138 @@
         assert!(off.x > 5.0 && off.y < -5.0, "偏移量应被记录：{off:?}");
     }
 
+
+    /// 选中标注后方向键微调：按屏幕像素换算（y 轴反向），Shift 可 10px。
+    #[test]
+    fn arrow_nudge_moves_selected_annotation() {
+        let mut app = test_app();
+        let id = app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(100.0, 200.0),
+                b: Pt::new(180.0, 260.0),
+            },
+            Style::default(),
+        );
+        app.annot.selected = Some(id);
+        app.annot.tool = Tool::Select;
+        assert!(app.nudge_selection(1.0, 0.0), "向右微调 1px");
+        match &app.annot.get(id).unwrap().shape {
+            Shape::Rect { a, b } => {
+                assert!((a.x - 101.0).abs() < 1e-3, "x 应 +1：{a:?}");
+                assert!((a.y - 200.0).abs() < 1e-3);
+                assert!((b.x - 181.0).abs() < 1e-3);
+            }
+            other => panic!("形状变了：{other:?}"),
+        }
+        // 屏幕向下 = PDF y 减小
+        assert!(app.nudge_selection(0.0, 10.0));
+        match &app.annot.get(id).unwrap().shape {
+            Shape::Rect { a, .. } => assert!((a.y - 190.0).abs() < 1e-3, "屏幕向下应 PDF y-10：{a:?}"),
+            other => panic!("形状变了：{other:?}"),
+        }
+        // 未选中时不吞方向键
+        app.annot.selected = None;
+        app.annot.multi.clear();
+        assert!(!app.nudge_selection(1.0, 0.0));
+    }
+
+    /// 拖手柄/顶点时不能吸附回自己原来的位置（否则一点一点发漂/跳到旧位置）。
+    #[test]
+    fn dragging_handle_does_not_snap_to_itself() {
+        let mut app = test_app();
+        let id = app.annot.add(
+            0,
+            Shape::polyline(vec![Pt::new(100.0, 500.0), Pt::new(200.0, 500.0)]),
+            Style::default(),
+        );
+        app.annot.selected = Some(id);
+        app.drag = Some(DragState {
+            kind: DragKind::Vertex { id, idx: 0 },
+        });
+        let raw = Pt::new(101.0, 500.0);
+        let (snapped, hint) = app.snap_point(0, raw, None);
+        assert!(hint.is_none() || snapped.dist(&Pt::new(100.0, 500.0)) > 0.5,
+            "不应吸回正在拖动的旧顶点：{snapped:?} hint={hint:?}");
+        // 其它标注的顶点仍可吸附
+        let other = app.annot.add(
+            0,
+            Shape::polyline(vec![Pt::new(300.0, 300.0), Pt::new(400.0, 300.0)]),
+            Style::default(),
+        );
+        let _ = other;
+        let (snapped2, hint2) = app.snap_point(0, Pt::new(301.0, 300.0), None);
+        assert!(hint2.is_some() && snapped2.dist(&Pt::new(300.0, 300.0)) < 0.01);
+    }
+
+    /// 线段也有「标记尺寸」：开启后画布上出现按图幅毫米算出的长度数字。
+    #[test]
+    fn line_show_measure_draws_dimension_value() {
+        let mut app = test_app();
+        let mut st = Style::default();
+        st.show_measure = true;
+        st.width = 0.8;
+        // 200pt * 25.4/72 = 70.56mm -> 取整 71
+        app.annot.add(
+            0,
+            Shape::Line {
+                a: Pt::new(100.0, 300.0),
+                b: Pt::new(300.0, 300.0),
+                bulge: 0.0,
+            },
+            st,
+        );
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 700.0));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_annotations(ui.painter(), avail, None);
+        });
+        let mut texts = Vec::new();
+        fn walk(shapes: &[egui::epaint::ClippedShape], texts: &mut Vec<String>) {
+            for cs in shapes {
+                if let egui::Shape::Text(t) = &cs.shape {
+                    texts.push(t.galley.text().to_owned());
+                } else if let egui::Shape::Vec(v) = &cs.shape {
+                    for s in v {
+                        if let egui::Shape::Text(t) = s {
+                            texts.push(t.galley.text().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        walk(&out.shapes, &mut texts);
+        out.textures_delta.clear();
+        assert!(texts.iter().any(|t| t == "71"), "应画出长度数字 71，实际 {texts:?}");
+    }
+
+    /// 旋转 90° 后方向键仍按屏幕方向移动。
+    #[test]
+    fn arrow_nudge_respects_view_rotation() {
+        let mut app = test_app();
+        app.rotation = 90;
+        let id = app.annot.add(
+            0,
+            Shape::Line {
+                a: Pt::new(10.0, 10.0),
+                b: Pt::new(20.0, 10.0),
+                bulge: 0.0,
+            },
+            Style::default(),
+        );
+        app.annot.selected = Some(id);
+        assert!(app.nudge_selection(1.0, 0.0));
+        match &app.annot.get(id).unwrap().shape {
+            Shape::Line { a, b, .. } => {
+                // 屏幕向右在 90° 视图里对应页面 y 向上（PDF y+）
+                assert!((a.x - 10.0).abs() < 1e-3, "屏幕右移不应改页面 x：{a:?}");
+                assert!((a.y - 11.0).abs() < 1e-3, "屏幕右移应改页面 y+：{a:?}");
+                assert!((b.y - 11.0).abs() < 1e-3);
+            }
+            other => panic!("形状变了：{other:?}"),
+        }
+    }
+
     /// 快捷键总表能被搜索面板正确渲染：分组非空、名字不重复、关键绑定齐全。
     #[test]
     fn keymap_is_complete_and_consistent() {
