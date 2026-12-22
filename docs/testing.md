@@ -38,9 +38,9 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 
 对应回归测试：`opening_defers_instead_of_blocking_the_ui_thread`、`view_reload_defers_instead_of_blocking_the_ui_thread`、`loupe_paints_from_region_texture_without_page_texture`。
 
-## 测试清单（314 个）
+## 测试清单（321 个）
 
-### lib（173 个）
+### lib（180 个）
 
 | 模块 | 覆盖 |
 |---|---|
@@ -49,7 +49,7 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算�
 | `symbols` / `softrender` / `snap`（6/4/7） | 归一化路径放置、旋转 180°/90°、文字位置字号、去重/检索/分类、内置门、`*.kurisu-symbol.json` 加载与序列化往返；CPU 光栅化填充/裁剪/文字/纹理 uv；细线中心(3px 取最暗)、亚像素 50% 交叉、白纸 None、搜索半径、45° 斜线、退化小图不 panic |
 | `pdfcrypt` / `pdfwrite` / `render` / `icons` / `theme`（6/4/1/3+1/2） | AES-128-CBC 往返、RC4 已知向量、对象密钥、无明文、**R4 已知答案（/O /U 对齐 qpdf）**、两把密码；5 种形状写回读回与 pdfium 重开注解数、旋转矩形多边形、QuadPoints；被顶掉请求批量回传取消结果保证 busy 平衡；63 图标三角化不越界、相对命令/圆弧、缺失不 panic、工具栏图标名存在；对比度、两套主色色相落在栗色区间（10°–40°） |
 
-### bin（135 个）
+### bin（141 个）
 
 > 定位：`main.rs` 的 `#[cfg(test)] mod dash_tests`（历史名，实为交互/渲染回归集）。
 

@@ -276,3 +276,29 @@
 - `Tool::Rect/Ellipse/Line/Arrow` 两点单击：首次单击留草稿，移动实时跟随（吸附/Shift 正交），第二次单击成图、选中并切回 `Tool::Select`；重复点起点 <2 屏幕像素忽略，`Esc` 清草稿。
 - 兼容拖曳：按下拖动 >4 屏幕像素再松开立即成图；≤4px 抖动松开进入等第二次点击。
 - 实现位于 `app_input.rs`：`is_two_click_shape`/`two_point_span` 等；修复 `tool if tool.is_drag()` 吞掉 `Tool::Dimension` 分支；测试 `two_click_shapes_start_then_confirm_on_second_click`，共 303 测试全过。
+
+## 60. 标注规范与交互收尾（尺寸/灰显/方向键/线段尺寸/拖动漂移）
+- 尺寸标注统一走 `paint_dim_core`：尺寸线与尺寸界线细实线、起止符 45° 中粗斜线“/”、字高 3.5mm；方向规范化（横向字头朝上/尺寸在上、竖向字头朝左/尺寸在左、斜向沿尺寸线），数字放不下才移到起端外加引出线；`Shape::Dimension` 的 `gap` 法线与屏幕换算修正（正偏移=上方/左侧）并默认 8mm；修掉 `paint_standard_dim` 界线起笔误沿被测段方向的错误。
+- 底图灰显勾选后不再只是预览：保存/另存为/写回 PDF 把底图真正写成灰度（`pdfwrite::write_annotations_opts` 先 `graypdf::gray_document`，标注保持原色；保存并退出也生效）；「文件 → 底图转灰度」复用 `write_current_copy` 带上未保存改动与标注。
+- 线段 `Shape::Line` 属性条新增「标记尺寸」（复用 `Style.show_measure`），按标准画出长度尺寸；折线/线段共用 `paint_measure_len`。
+- 选中标注时方向键按屏幕像素微调（1px，Shift 10px，按视图旋转换算并走撤销；不再滚动视图），打开文件时保留侧车用户标注（只清旧 PDF 自带标注）。
+- 拖动漂移：拖动顶点/手柄/旋转/标签时吸附排除自身旧位置；面积文字 `label_off.y` 改回 PDF y 向上取反；中键/手型平移先更新偏移再换算指针并清吸附提示/请求重绘；`paint_quad` 旋转 90/270 时用未旋转宽高修页面底图与标注错位。
+
+## 61. 拖文件进窗口改走原生 WM_DROPFILES
+- 关掉 winit 的 OLE 拖放（`with_drag_and_drop(false)`）：它在拖曳悬停期间让 egui 持续要求重绘（`raw.hovered_files` 非空），在复杂图纸/低配机上像死机。
+- 窗口过程接管 `WM_DROPFILES`：`DragQueryFileW` 只把路径放进全局队列并 `request_repaint`，立刻返回，绝不在窗口过程里打开/解析文件；`titlebar::take_dropped_files()` 由主线程更新时取走，过滤 `.pdf` 后沿用待打开队列（多文件排队、等 PDFium 锁重试）。
+- 实测拖动文件悬停/松手不再卡住，中文路径与多标签打开正常；非 Windows 仍走 egui `dropped_files`。
+
+## 62. 底图转灰度修真实 PDF：先解压缩再解析 + 递归 Form + JPEG
+- 根因 1：`lopdf::Stream::decode_content()` 只解析裸 `content`，不会先解 `/Filter`；真实 PDF 的内容流几乎都是 FlateDecode，旧代码把压缩字节当内容流解析失败后静默跳过（报告 0 处颜色）。改为 `decompressed_content()` 后再 `Content::decode()`，`count_color_ops` 同步修。
+- 根因 2：`gray_resources` 处理 Form 前先 `done.insert(id)`，随后 `gray_content_stream` 又检查 `done.insert` 直接 return，Form 内容全部没转；改为由 `gray_content_stream` 自己记账。
+- 根因 3：DCTDecode（JPEG）位图原来全部跳过；`image` 启用 `jpeg`，解码后 `to_luma8()` 重编码为单通道灰度 JPEG（保持 `/DCTDecode` + `/ColorSpace /DeviceGray`）。
+- 实测 2.1MB 真实幕墙图纸：33 处颜色算子、114 张 JPEG 转灰，渲染页面彩色像素 30%→0；新增 `compressed_form_colors_are_grayed` 回归测试。
+- 另修：改内容流后要用 `set_plain_content` 清掉旧 `/Filter` 再压，否则原 FlateDecode 流写进明文内容会读不出来；位图同样先清单 Filter 再压。
+
+## 63. 打开失败在欢迎页显示为底部黑底提示
+- 之前 `self.status` 直接画在欢迎语下方，和“点击任意位置打开 PDF”重叠成乱码感；改成在欢迎页底部画黑底 alpha 215 圆角矩形 + 白字（仅 status 非“就绪”前缀时）。
+
+## 64. 拖入打开首屏提速：先交渲染再扫标注
+- 根因：`open_pdf` 旧顺序为「扫 PDF 自带标注 → 提交首屏渲染」，两者串行。`read_annot_info` 用 lopdf 把整份 PDF 再解一遍（200 页带标注 212ms，40 页 32ms），且都在 UI 线程，拖入大图纸时首屏要等「标注扫描 + 整页渲染」。
+- 改动：先 `request_render()` 把首屏交给后台渲染线程，再 `scan_page_annots(&doc,0)`；两者并行，首屏 ≈ max(渲染, 标注扫描) 而非两者之和。实测 200 页带标注文件首屏 388ms→268ms；无标注图纸本就即时返回，不受影响。
