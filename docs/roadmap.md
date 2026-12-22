@@ -89,8 +89,8 @@
 
 ### 13.1 底图转灰度
 - 写文件：文件 →「底图转灰度（另存新文件）…」，`kurisupdf::graypdf`；改内容流颜色算子（`rg/RG/k/K/sc/scn/SC/SCN`→等亮度 `g/G`）及位图（DeviceRGB/DeviceCMYK→DeviceGray），矢量/文字/字体不动；Rec.601，CMYK 先转 RGB。
-- 保守：索引色/分离色/图案、16 位深位图、JPEG/JPEG2000、渐变不动并计数报告；不动标注外观流；加密 PDF 用已解锁密码重写；命令行 `kurisupdf.exe --gray 源.pdf 目标.pdf`；5 个单测 + pdfium 端到端（彩色采样 30.2%→0%）。
-- 预览：设置 → 显示 →「底图灰显（仅预览）」，上传时 CPU 做 `gray_in_place`（Rec.601，保 alpha），仅改屏幕纹理，`PageTex::color` 保持彩色；切开关清纹理重传（区域图重渲 0.1~0.3s）；缩略图随灰（`Sidebar::set_gray`），导出不受影响；`KURISU_GRAY=1` 启动开启。
+- 内容包括压缩内容流与嵌套 Form XObject（先解 Flate 再解析内容流，不再先标记 done 跳过）；JPEG（DCTDecode）位图解码后按 Rec.601 转灰度重编码为 DeviceGray；索引色/分离色/图案、16 位深位图、JPEG2000/渐变不动并计数报告；不动标注外观流；加密 PDF 用已解锁密码重写；命令行 `kurisupdf.exe --gray 源.pdf 目标.pdf`。
+- 预览 + 保存：设置 → 显示 →「底图灰显（保存时写为灰度）」，上传时 CPU 做 `gray_in_place`（Rec.601，保 alpha），仅改屏幕纹理，`PageTex::color` 保持彩色；勾选后保存 / 另存为 / 写回 PDF 会把底图真正转成灰度写进文件（标注保持原色），「文件 → 底图转灰度」也会连同当前标注与未保存改动一起另存并打开；切开关清纹理重传（区域图重渲 0.1~0.3s）；缩略图随灰（`Sidebar::set_gray`）；`KURISU_GRAY=1` 启动开启。
 
 ### 13.2 保留标注替换底图
 - 入口「文件 → 替换底图…」；复用 `open_pdf` 加 `keep_annotations`：不读新侧车、不清标注、不动 `page_index`/`offset`/缩放。

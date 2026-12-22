@@ -208,6 +208,27 @@ pub fn write_annotations_with_inherited(
     seq: &crate::annotations::SeqConfig,
     inherited_override: Option<(i32, Vec<u8>)>,
 ) -> Result<WriteReport, String> {
+    write_annotations_opts(
+        src, dst, items, hidden_pdf, password, encrypt_with, symbols, seq,
+        inherited_override, false,
+    )
+}
+
+/// 同 `write_annotations_with_inherited`，`gray=true` 时先把底图内容流/位图真正转成灰阶
+/// 再写标注（标注外观保持原色）。
+#[allow(clippy::too_many_arguments)]
+pub fn write_annotations_opts(
+    src: &Path,
+    dst: &Path,
+    items: &[Annotation],
+    hidden_pdf: &std::collections::BTreeSet<(usize, usize)>,
+    password: Option<&str>,
+    encrypt_with: Option<&str>,
+    symbols: &crate::symbols::SymbolLibrary,
+    seq: &crate::annotations::SeqConfig,
+    inherited_override: Option<(i32, Vec<u8>)>,
+    gray: bool,
+) -> Result<WriteReport, String> {
     // lopdf 对加密文件懒加载：必须在 load 时带密码，否则只能得到 0 对象文档
     let was_encrypted = crate::pdfedit::is_encrypted(src);
     if was_encrypted && !matches!(encrypt_with, Some(pw) if !pw.is_empty()) {
@@ -227,6 +248,9 @@ pub fn write_annotations_with_inherited(
     } else {
         Document::load(src).map_err(|e| format!("读取 PDF 失败：{e}"))?
     };
+    if gray {
+        crate::graypdf::gray_document(&mut doc)?;
+    }
     let pages = doc.get_pages();
     // 自动编号：和界面用同一套算法，屏幕上几号、导出就是几号
     let nums = crate::annotations::seq_numbers_for(items, seq);
@@ -1161,5 +1185,44 @@ mod tests {
         assert!(!err.is_empty());
         assert_eq!(std::fs::read(&dst).expect("原文件仍在"), sentinel);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 灰显开启后的保存路径：底图内容流真正转灰阶，而不是只在屏幕上过滤。
+    #[test]
+    fn write_annotations_opts_gray_converts_base_colors() {
+        let src = std::path::Path::new("assets/demo_plan.pdf");
+        let dst = std::env::temp_dir().join(format!(
+            "kurisu_gray_write_{}.pdf",
+            std::process::id()
+        ));
+        let hidden = std::collections::BTreeSet::new();
+        let syms = crate::symbols::SymbolLibrary::builtin();
+        let seq = crate::annotations::SeqConfig::default();
+        write_annotations_opts(
+            src, &dst, &[], &hidden, None, None, &syms, &seq, None, true,
+        )
+        .expect("灰度写回");
+        let doc = Document::load(&dst).expect("读回产物");
+        let mut color_ops = 0;
+        for (_, page_id) in doc.get_pages() {
+            for id in doc.get_page_contents(page_id) {
+                if let Ok(stream) = doc.get_object(id).and_then(|o| o.as_stream()) {
+                    if let Ok(data) = stream.decompressed_content() {
+                        if let Ok(content) = lopdf::content::Content::decode(&data) {
+                        for op in content.operations {
+                            if matches!(
+                                op.operator.as_str(),
+                                "rg" | "RG" | "k" | "K" | "sc" | "scn" | "SC" | "SCN"
+                            ) {
+                                color_ops += 1;
+                            }
+                        }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&dst);
+        assert_eq!(color_ops, 0, "底图颜色算子应全部改成灰阶");
     }
 }

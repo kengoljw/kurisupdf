@@ -1253,7 +1253,11 @@ impl PdfApp {
         // 缓存里的图是原图，清掉纹理就行；下次贴的时候按新的显示方式重新上传
         self.region_cache.drop_textures();
         self.sidebar.set_gray(on);
-        self.toast(if on { "底图灰显：开" } else { "底图灰显：关" });
+        self.toast(if on {
+            "底图灰显：开（保存 / 另存为时写入灰度）"
+        } else {
+            "底图灰显：关"
+        });
     }
 
 }

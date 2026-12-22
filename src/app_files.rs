@@ -119,6 +119,17 @@ impl PdfApp {
             let pw = self.password.clone();
             // 原文件带密码且密码没变：沿用 /P、/O，别把权限位和 owner 口令偷偷改掉
             let inherited = kurisupdf::pdfcrypt::read_encryption_info(&path);
+            let gray_on = self.gray_base;
+            if gray_on {
+                let gray_res = {
+                    let w = self.working.as_mut().unwrap();
+                    kurisupdf::graypdf::gray_document(&mut w.doc)
+                };
+                if let Err(e) = gray_res {
+                    self.toast(format!("转灰度失败：{e}"));
+                    return;
+                }
+            }
             let res = {
                 let w = self.working.as_mut().unwrap();
                 kurisupdf::pdfwrite::save_pdf_atomic_with(
@@ -127,9 +138,10 @@ impl PdfApp {
                     pw.as_deref(),
                     inherited,
                 )
+                .map(|_| if gray_on { "（底图已写为灰度）" } else { "" })
             };
             match res {
-                Ok(_) => {
+                Ok(gray_note) => {
                     if let Some(w) = self.working.as_mut() {
                         w.dirty = false;
                     }
@@ -141,8 +153,39 @@ impl PdfApp {
                             )
                         })
                         .unwrap_or_default();
-                    self.toast(format!("已保存 PDF{extra}"));
+                    self.toast(format!("已保存 PDF{gray_note}{extra}"));
                 }
+                Err(e) => {
+                    self.toast(format!("保存失败：{e}"));
+                    return;
+                }
+            }
+        } else if self.gray_base {
+            // 没有页面改动但开了底图灰显：Ctrl+S 也要把底图真正写成灰度 PDF
+            let pw = self.password.clone();
+            let inherited = kurisupdf::pdfcrypt::read_encryption_info(&path);
+            let conv = (|| -> Result<bool, String> {
+                let mut doc = kurisupdf::pdfedit::load_with_password(
+                    &path,
+                    pw.as_deref(),
+                )?;
+                let report = kurisupdf::graypdf::gray_document(&mut doc)?;
+                if report.color_ops == 0 && report.images == 0 {
+                    return Ok(false);
+                }
+                let bak = self.backup_once()?;
+                kurisupdf::pdfwrite::save_pdf_atomic_with(
+                    &mut doc,
+                    &path,
+                    pw.as_deref(),
+                    inherited,
+                )?;
+                let _ = bak;
+                Ok(true)
+            })();
+            match conv {
+                Ok(true) => self.toast("已保存 PDF（底图已写为灰度）"),
+                Ok(false) => {}
                 Err(e) => {
                     self.toast(format!("保存失败：{e}"));
                     return;
@@ -201,6 +244,7 @@ impl PdfApp {
             let Some(w) = self.working.take() else { return };
             let password = self.password.clone();
             let inherited = kurisupdf::pdfcrypt::read_encryption_info(&path);
+            let gray_on = self.gray_base;
             let bak = self.backup_path_for();
             let slot: SaveSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(w)));
             let thread_slot = slot.clone();
@@ -216,6 +260,9 @@ impl PdfApp {
                                 std::fs::copy(&path, bak)
                                     .map_err(|e| format!("备份失败：{e}"))?;
                             }
+                        }
+                        if gray_on {
+                            kurisupdf::graypdf::gray_document(&mut w.doc)?;
                         }
                         kurisupdf::pdfwrite::save_pdf_atomic_with(
                             &mut w.doc,
@@ -539,103 +586,6 @@ impl PdfApp {
         }
     }
 
-    /// 另存为：把当前 PDF（含我的标注）写到新文件。
-    pub(crate) fn save_as_with_annots(&mut self) {
-        let Some(src) = self.doc_path.clone() else {
-            self.toast("先打开一个 PDF");
-            return;
-        };
-        if self.forms_dirty {
-            if let Err(e) = self.flush_forms_to_working() {
-                self.toast(format!("保存表单失败：{e}"));
-                return;
-            }
-        }
-        let stem = src
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "document".into());
-        let Some(dst) = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}-copy.pdf"))
-            .add_filter("PDF", &["pdf"])
-            .save_file()
-        else {
-            return;
-        };
-        if dst == src {
-            self.toast("这就是原文件，请换个名字");
-            return;
-        }
-        // 权限位/owner 口令要从原文件读：未保存改动时 src 是明文暂存文件，读不到加密信息。
-        let inherited = self
-            .doc_path
-            .as_deref()
-            .and_then(kurisupdf::pdfcrypt::read_encryption_info);
-        // 有未保存的页面改动就先落一份临时明文，保证「另存为」带的是最新内容
-        let mut staging: Option<std::path::PathBuf> = None;
-        let src = if let Some(w) = &self.working {
-            if w.dirty {
-                let tmp = std::env::temp_dir().join(format!(
-                    "kurisupdf-saveas-{}-{}.pdf",
-                    std::process::id(),
-                    temp_stamp()
-                ));
-                let mut copy = w.doc.clone();
-                match copy.save(&tmp) {
-                    Ok(_) => {
-                        staging = Some(tmp.clone());
-                        tmp
-                    }
-                    Err(_) => src,
-                }
-            } else {
-                src
-            }
-        } else {
-            src
-        };
-
-        let mine: Vec<_> = self
-            .annot
-            .items
-            .iter()
-            .filter(|a| !a.from_pdf)
-            .cloned()
-            .collect();
-        let name = dst.file_name().unwrap_or_default().to_string_lossy().to_string();
-        // 原文件带密码时不能裸 copy：未保存改动时 src 是明文暂存文件，会丢密码。
-        let pw = self.password.as_deref();
-        let keep_encrypted = pw.is_some_and(|p| !p.is_empty());
-        if mine.is_empty() && !keep_encrypted {
-            match std::fs::copy(&src, &dst) {
-                Ok(_) => self.toast(format!("已另存为 {name}")),
-                Err(e) => self.toast(format!("另存为失败：{e}")),
-            }
-        } else {
-            match kurisupdf::pdfwrite::write_annotations_with_inherited(
-                &src,
-                &dst,
-                &self.annot.items,
-                &self.annot.hidden_pdf,
-                pw,
-                pw, // 输出沿用原密码：另存副本不能悄悄变成明文
-                &self.symbols,
-                &self.annot.seq,
-                inherited,
-            ) {
-                Ok(r) => self.toast(format!(
-                    "已另存为 {name}（含 {} 个标注{}）",
-                    r.written,
-                    if keep_encrypted { "，保留原密码与权限" } else { "" }
-                )),
-                Err(e) => self.toast(format!("另存为失败：{e}")),
-            }
-        }
-        if let Some(tmp) = staging {
-            let _ = std::fs::remove_file(tmp);
-        }
-    }
-
     /// 插入图片：读进 <pdf>.kurisu-assets，在视口中心放一张，缩放/拖动跟其它标注一样。
     pub(crate) fn insert_image(&mut self, ctx: &egui::Context) {
         let Some(pdf) = self.doc_path.clone() else {
@@ -744,11 +694,112 @@ impl PdfApp {
     }
 
     /// 底图转灰度：颜色写进新 PDF，只处理底图、不动标注（标注是分开存的外观流）。
+    /// 把当前文档（含未保存页面改动 + 我的标注）写到 `dst`；`gray` 为真时底图真正转灰阶。
+    fn write_current_copy(&mut self, dst: &std::path::Path, gray: bool) -> Result<String, String> {
+        let Some(original) = self.doc_path.clone() else {
+            return Err("先打开一个 PDF".to_string());
+        };
+        if dst == original {
+            return Err("不能覆盖正在打开的这份文件，换个名字".to_string());
+        }
+        let inherited = self
+            .doc_path
+            .as_deref()
+            .and_then(kurisupdf::pdfcrypt::read_encryption_info);
+        // 有未保存的页面改动就先落一份临时明文，保证写出的副本带最新内容
+        let mut staging: Option<std::path::PathBuf> = None;
+        let src = if let Some(w) = &self.working {
+            if w.dirty {
+                let tmp = std::env::temp_dir().join(format!(
+                    "kurisupdf-copy-{}-{}.pdf",
+                    std::process::id(),
+                    temp_stamp()
+                ));
+                let mut copy = w.doc.clone();
+                match copy.save(&tmp) {
+                    Ok(_) => {
+                        staging = Some(tmp.clone());
+                        tmp
+                    }
+                    Err(_) => original.clone(),
+                }
+            } else {
+                original.clone()
+            }
+        } else {
+            original.clone()
+        };
+        let mine: Vec<_> = self
+            .annot
+            .items
+            .iter()
+            .filter(|a| !a.from_pdf)
+            .cloned()
+            .collect();
+        let name = dst
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let pw = self.password.clone();
+        let keep_encrypted = pw.as_deref().is_some_and(|p| !p.is_empty());
+        let res = if mine.is_empty() && !keep_encrypted {
+            if gray {
+                match kurisupdf::graypdf::gray_file(&src, dst, pw.as_deref()) {
+                    Ok(report) => Ok(format!("已生成灰度图纸：{name}（{}）", report.summary())),
+                    Err(e) => Err(format!("转灰度失败：{e}")),
+                }
+            } else {
+                match std::fs::copy(&src, dst) {
+                    Ok(_) => Ok(format!("已另存为 {name}")),
+                    Err(e) => Err(format!("另存为失败：{e}")),
+                }
+            }
+        } else {
+            match kurisupdf::pdfwrite::write_annotations_opts(
+                &src,
+                dst,
+                &self.annot.items,
+                &self.annot.hidden_pdf,
+                pw.as_deref(),
+                pw.as_deref(),
+                &self.symbols,
+                &self.annot.seq,
+                inherited,
+                gray,
+            ) {
+                Ok(r) => {
+                    let mut msg = format!("已另存为 {name}（含 {} 个标注", r.written);
+                    if keep_encrypted {
+                        msg.push_str("，保留原密码与权限");
+                    }
+                    if gray {
+                        msg.push_str("，底图已转灰度");
+                    }
+                    msg.push('）');
+                    Ok(msg)
+                }
+                Err(e) => Err(format!("另存为失败：{e}")),
+            }
+        };
+        if let Some(tmp) = staging {
+            let _ = std::fs::remove_file(tmp);
+        }
+        res
+    }
+
+    /// 文件 →「底图转灰度（另存新文件）…」：当前文档连同标注一起生成为灰度图纸并打开。
     pub(crate) fn gray_base_to_file(&mut self, ctx: &egui::Context) {
         let Some(src) = self.doc_path.clone() else {
             self.toast("先打开一份 PDF");
             return;
         };
+        if self.forms_dirty {
+            if let Err(e) = self.flush_forms_to_working() {
+                self.toast(format!("保存表单失败：{e}"));
+                return;
+            }
+        }
         let stem = src
             .file_stem()
             .and_then(|s| s.to_str())
@@ -763,25 +814,46 @@ impl PdfApp {
         else {
             return;
         };
-        if dst == src {
-            self.toast("不能覆盖正在打开的这份文件，换个名字");
-            return;
-        }
-        let pwd = self.password.clone();
-        match kurisupdf::graypdf::gray_file(&src, &dst, pwd.as_deref()) {
-            Ok(report) => {
-                self.toast(format!(
-                    "已生成灰度版：{}（{}）",
-                    dst.display(),
-                    report.summary()
-                ));
+        match self.write_current_copy(&dst, true) {
+            Ok(msg) => {
+                self.toast(msg);
                 self.status = format!("灰度版 → {}", dst.display());
-                // 生成完就能看：开成新标签页。标注是另一套文件，不会被带过去
                 self.open_in_tab(&dst, ctx);
             }
-            Err(e) => {
-                self.toast(format!("转灰度失败：{e}"));
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// 另存为：把当前 PDF（含我的标注）写到新文件；开了底图灰显时底图写成灰度。
+    pub(crate) fn save_as_with_annots(&mut self) {
+        let Some(src) = self.doc_path.clone() else {
+            self.toast("先打开一个 PDF");
+            return;
+        };
+        if self.forms_dirty {
+            if let Err(e) = self.flush_forms_to_working() {
+                self.toast(format!("保存表单失败：{e}"));
+                return;
             }
+        }
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document".into());
+        let Some(dst) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}-copy.pdf"))
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        if dst == src {
+            self.toast("这就是原文件，请换个名字");
+            return;
+        }
+        match self.write_current_copy(&dst, self.gray_base) {
+            Ok(msg) => self.toast(msg),
+            Err(e) => self.toast(e),
         }
     }
 
@@ -1505,7 +1577,7 @@ impl PdfApp {
             self.toast("请不要覆盖原始 PDF，另存一个新文件名");
             return;
         }
-        match kurisupdf::pdfwrite::write_annotations(
+        match kurisupdf::pdfwrite::write_annotations_opts(
                 &src,
                 &dst,
                 &self.annot.items,
@@ -1514,16 +1586,19 @@ impl PdfApp {
                 self.password.as_deref(), // 写回产物保持加密语义
                 &self.symbols,
                 &self.annot.seq,
+                None,
+                self.gray_base,
             ) {
             Ok(r) => self.toast(format!(
-                "已写回 {} 个标注{} → {}",
+                "已写回 {} 个标注{} → {}{}",
                 r.written,
                 if r.skipped > 0 {
                     format!("（{} 个形状不支持，已跳过）", r.skipped)
                 } else {
                     String::new()
                 },
-                dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+                dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                if self.gray_base { "（底图已转灰度）" } else { "" }
             )),
             Err(e) => self.toast(format!("写回失败：{e}")),
         }

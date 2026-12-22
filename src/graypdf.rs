@@ -104,8 +104,13 @@ fn gray_content_stream(
         let Ok(stream) = object.as_stream() else {
             return Ok(());
         };
+        // 必须先解过滤器再解析内容流（lopdf 的 decode_content 只解析当前裸 content，不会解 FlateDecode）。
         // 解不开（加密/怪异编码）就跳过：宁可少转，也不把页面弄坏
-        match stream.decode_content() {
+        let data = match stream.decompressed_content() {
+            Ok(d) => d,
+            Err(_) => return Ok(()),
+        };
+        match Content::decode(&data) {
             Ok(c) => c,
             Err(_) => return Ok(()),
         }
@@ -129,7 +134,8 @@ fn gray_content_stream(
     let encoded = Content { operations: ops }.encode().map_err(|e| format!("重写内容流失败：{e}"))?;
     if let Ok(object) = doc.get_object_mut(id) {
         if let Ok(stream) = object.as_stream_mut() {
-            stream.set_content(encoded);
+            // 先清掉旧 Filter/DecodeParms，否则新写进去的明文会被当成仍用旧 Flate 流
+            stream.set_plain_content(encoded);
             // 统一压一遍，避免灰度化后文件变大
             let _ = stream.compress();
         }
@@ -226,9 +232,11 @@ fn gray_resources(
             .and_then(|s| s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()))
             .map(|n| n.to_vec());
         match kind.as_deref() {
-            // 表单：里面有自己的一份内容流，也可能有颜色
+            // 表单：里面有自己的一份内容流，也可能有颜色。
+            // 注意：已处理判断交给 gray_content_stream 自己插入 done，这里不能先 insert，
+            // 否则紧接着 gray_content_stream 会把它当成“已处理”直接跳过（整份图纸的颜色都在表单里）。
             Some(b"Form") => {
-                if !done.insert(*id) {
+                if done.contains(id) {
                     continue;
                 }
                 let sub = doc
@@ -290,11 +298,6 @@ fn gray_image(doc: &mut Document, id: ObjectId) -> bool {
     if dict.get(b"Decode").is_ok() {
         return false;
     }
-
-    let data = match stream.decompressed_content() {
-        Ok(d) => d,
-        Err(_) => return false,
-    };
     let (w, h) = (
         dict.get(b"Width").ok().and_then(|o| o.as_i64().ok()).unwrap_or(0),
         dict.get(b"Height").ok().and_then(|o| o.as_i64().ok()).unwrap_or(0),
@@ -303,6 +306,38 @@ fn gray_image(doc: &mut Document, id: ObjectId) -> bool {
         return false;
     }
     let pixels = (w as usize) * (h as usize);
+
+    // JPEG（DCTDecode）：解出像素取亮度，重编码为单通道灰度 JPEG，并保持 DCTDecode。
+    if stream_has_dct(dict) {
+        let raw = stream.content.clone();
+        let Ok(img) = image::load_from_memory(&raw) else {
+            return false;
+        };
+        let gray = img.to_luma8();
+        if gray.dimensions() != (w as u32, h as u32) {
+            return false;
+        }
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+        if enc.encode_image(&gray).is_err() {
+            return false;
+        }
+        if let Ok(object) = doc.get_object_mut(id) {
+            if let Ok(stream) = object.as_stream_mut() {
+                stream.dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+                stream.dict.set("BitsPerComponent", Object::Integer(8));
+                stream.set_plain_content(out);
+                stream.dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let data = match stream.decompressed_content() {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
     if data.len() < pixels * components {
         return false;
     }
@@ -332,14 +367,26 @@ fn gray_image(doc: &mut Document, id: ObjectId) -> bool {
             // 换颜色空间 + 单通道数据；SMask 原样保留
             stream.dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
             stream.dict.set("BitsPerComponent", Object::Integer(8));
-            stream.dict.remove(b"DecodeParms");
-            stream.dict.remove(b"Decode");
-            stream.set_content(out);
+            stream.set_plain_content(out);
             let _ = stream.compress();
             return true;
         }
     }
     false
+}
+
+/// 图片流的 /Filter 是否含 DCTDecode（JPEG）。
+fn stream_has_dct(dict: &Dictionary) -> bool {
+    let Ok(filter) = dict.get(b"Filter") else {
+        return false;
+    };
+    match filter {
+        Object::Name(n) => n == b"DCTDecode",
+        Object::Array(a) => a.iter().any(|o| {
+            o.as_name().map(|n| n == b"DCTDecode").unwrap_or(false)
+        }),
+        _ => false,
+    }
 }
 
 /// 这张位图每个像素几个分量（认不出返回 None）。
@@ -378,7 +425,10 @@ pub fn count_color_ops(doc: &Document) -> (usize, usize) {
             let Ok(stream) = doc.get_object(id).and_then(|o| o.as_stream()) else {
                 continue;
             };
-            let Ok(content) = stream.decode_content() else {
+            let Ok(data) = stream.decompressed_content() else {
+                continue;
+            };
+            let Ok(content) = Content::decode(&data) else {
                 continue;
             };
             for op in content.operations {
@@ -434,11 +484,8 @@ mod tests {
     fn ops_of(doc: &Document, page: u32) -> Vec<Operation> {
         let page_id = doc.get_pages()[&page];
         let id = doc.get_page_contents(page_id)[0];
-        doc.get_object(id)
-            .unwrap()
-            .as_stream()
-            .unwrap()
-            .decode_content()
+        let stream = doc.get_object(id).unwrap().as_stream().unwrap();
+        Content::decode(&stream.decompressed_content().unwrap())
             .unwrap()
             .operations
     }
@@ -515,6 +562,69 @@ mod tests {
         assert!(ops.iter().any(|o| o.operator == "re"));
         assert!(ops.iter().any(|o| o.operator == "m"));
         assert_eq!(count_color_ops(&doc).0, 0);
+    }
+
+    /// 真实图纸常见结构：颜色在 Flate 压缩的 Form XObject 内容流里，
+    /// 旧实现既没先解压缩、又先把 Form 记进 done 导致内容流被跳过。
+    #[test]
+    fn compressed_form_colors_are_grayed() {
+        let mut doc = Document::with_version("1.5");
+        let mut body = Vec::new();
+        for _ in 0..100 {
+            body.extend_from_slice(
+                b"0.9843137 0.1921569 0.2705882 sc 0 0 10 10 re f\n",
+            );
+        }
+        let mut form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {},
+            },
+            body,
+        );
+        form.compress().unwrap();
+        assert_eq!(form.dict.get(b"Filter").unwrap().as_name().unwrap(), b"FlateDecode");
+        let form_id = doc.add_object(form);
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q /Fm1 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+            },
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        });
+        doc.get_object_mut(page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Parent", Object::Reference(pages_id));
+        let cat = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(cat));
+
+        let report = gray_document(&mut doc).unwrap();
+        assert_eq!(report.color_ops, 100, "压缩 Form 里的彩色算子应被计数并改写");
+        let stream = doc.get_object(form_id).unwrap().as_stream().unwrap();
+        let data = stream.decompressed_content().unwrap();
+        let text = String::from_utf8_lossy(&data);
+        assert!(!text.contains(" sc"), "Form 内容流里不应再留三通道 sc：{text}");
+        assert!(
+            text.split_whitespace().any(|t| t == "g"),
+            "应改写成灰度 g：{text}"
+        );
     }
 
     #[test]
