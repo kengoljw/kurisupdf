@@ -363,10 +363,7 @@ pub fn annot_list_csv(
                 ),
                 unit.label().to_string(),
             ),
-            shape => match measure_value(shape, scale.mm_per_pt, unit, d) {
-                Some(v) => v,
-                None => (String::new(), String::new()),
-            },
+            shape => measure_value(shape, scale.mm_per_pt, unit, d).unwrap_or_default(),
         };
         let note = if a.shape.is_text() {
             seq_text(a, seq, &nums)
