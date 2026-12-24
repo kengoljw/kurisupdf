@@ -37,33 +37,6 @@ pub fn triangulate(poly: &[egui::Pos2]) -> Vec<[u32; 3]> {
     triangulate_ear_clipping(poly)
 }
 
-/// 检测多边形是否自交（边与边交叉）。
-pub fn has_self_intersection(poly: &[egui::Pos2]) -> bool {
-    let n = poly.len();
-    if n < 4 {
-        return false;
-    }
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let ni = (i + 1) % n;
-            let nj = (j + 1) % n;
-            if ni == j || nj == i {
-                continue;
-            }
-            if segments_intersect(poly[i], poly[ni], poly[j], poly[nj]) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn segments_intersect(a: egui::Pos2, b: egui::Pos2, c: egui::Pos2, d: egui::Pos2) -> bool {
-    let ccw = |p: egui::Pos2, q: egui::Pos2, r: egui::Pos2| {
-        cross2(p, q, r) > 0.0
-    };
-    ccw(a, c, d) != ccw(b, c, d) && ccw(a, b, c) != ccw(a, b, d)
-}
 
 /// 自研耳切三角化（fallback，仅适用于简单多边形）。
 pub fn triangulate_ear_clipping(poly: &[egui::Pos2]) -> Vec<[u32; 3]> {

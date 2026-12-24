@@ -114,18 +114,29 @@ pub struct AnnotStore {
     next_id: u64,
     /// 撤销栈（快照），不写入项目文件。
     #[serde(skip)]
-    pub(super) undo: Vec<AnnotStore>,
+    pub(super) undo: Vec<UndoSnap>,
     #[serde(skip)]
-    redo: Vec<AnnotStore>,
+    redo: Vec<UndoSnap>,
     /// 样式编辑去抖：最近一次推栈的 (id, 时刻)。
     #[serde(skip)]
     style_undo_key: Option<(u64, std::time::Instant)>,
 }
 
+/// 撤销快照：状态 + 推栈当时的结构哈希。
+/// 哈希随快照一起算好，比结为每次编辑重算两次省一次。
+#[derive(Clone, Debug)]
+pub(super) struct UndoSnap {
+    state: AnnotStore,
+    hash: u64,
+}
+
 impl AnnotStore {
-    /// 当前状态快照（不含撤销栈）。
-    fn snap(&self) -> AnnotStore {
-        self.state_clone()
+    /// 快照 + 已算好的结构哈希（一次算，给撤销栈顶比对用）。
+    fn snap_with_hash(&self) -> UndoSnap {
+        UndoSnap {
+            state: self.state_clone(),
+            hash: self.structural_hash(),
+        }
     }
 
     /// 只拷文档状态，不拷撤销/重做栈（derive Clone 会深拷整栈，慢且占内存），历史栈置空。
@@ -153,13 +164,14 @@ impl AnnotStore {
 
     /// 改动前压入撤销栈；与栈顶相同的快照忽略。
     pub fn push_undo(&mut self) {
-        let h = self.structural_hash();
+        // 哈希只算一次：快照里已带一份，堆顶比对直接用它
+        let snap = self.snap_with_hash();
         if let Some(top) = self.undo.last() {
-            if top.structural_hash() == h {
+            if top.hash == snap.hash {
                 return;
             }
         }
-        self.undo.push(self.snap());
+        self.undo.push(snap);
         if self.undo.len() > 60 {
             self.undo.remove(0);
         }
@@ -191,10 +203,10 @@ impl AnnotStore {
             return false;
         };
         // 当前状态进 redo；`*self = prev` 会清空两栈，先取出再放回
-        let cur = self.snap();
+        let cur = self.snap_with_hash();
         let undo = std::mem::take(&mut self.undo);
         let mut redo = std::mem::take(&mut self.redo);
-        *self = prev;
+        *self = prev.state;
         self.undo = undo;
         redo.push(cur);
         self.redo = redo;
@@ -207,10 +219,10 @@ impl AnnotStore {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        let cur = self.snap();
+        let cur = self.snap_with_hash();
         let mut undo = std::mem::take(&mut self.undo);
         let redo = std::mem::take(&mut self.redo);
-        *self = next;
+        *self = next.state;
         undo.push(cur);
         self.undo = undo;
         self.redo = redo;
@@ -736,26 +748,6 @@ impl AnnotStore {
         best.map(|(i, _)| (id, i))
     }
 
-    pub fn load_from_pdf(&mut self, doc: &PdfDocument<'_>) {
-        let page_count = doc.pages().len();
-        for page_idx in 0..page_count {
-            let Ok(page) = doc.pages().get(page_idx) else {
-                continue;
-            };
-            for annot in page.annotations().iter() {
-                let sz = (
-                    page.width().value,
-                    page.height().value,
-                );
-                if let Some(a) =
-                    convert_pdf_annotation(page_idx as usize, &annot, None, 0, sz)
-                {
-                    let id = self.alloc_id();
-                    self.items.push(Annotation { id, ..a });
-                }
-            }
-        }
-    }
 }
 
 impl Default for AnnotStore {

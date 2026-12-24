@@ -997,17 +997,17 @@ impl PdfApp {
                                     let active = i == self.active_tab && t.state.is_none();
                                     let dirty_mark = if self.tab_dirty(i) { "*" } else { "" };
                                     let label = format!("{}{}", t.title, dirty_mark);
-                                    let resp = ui
-                                        .add(
-                                            egui::Button::new(egui::RichText::new(label).size(12.0))
-                                                .min_size(egui::vec2(0.0, 20.0))
-                                                .fill(if active {
-                                                    ui.visuals().selection.bg_fill.gamma_multiply(0.22)
-                                                } else {
-                                                    ui.visuals().widgets.inactive.bg_fill
-                                                }),
-                                        )
-                                        .on_hover_text(format!(
+                                    let resp = ui.add(
+                                        egui::Button::new(egui::RichText::new(label).size(12.0))
+                                            .min_size(egui::vec2(0.0, 20.0))
+                                            .fill(if active {
+                                                ui.visuals().selection.bg_fill.gamma_multiply(0.22)
+                                            } else {
+                                                ui.visuals().widgets.inactive.bg_fill
+                                            }),
+                                    );
+                                    let resp = icons::on_hover_text_lazy(resp, || {
+                                        format!(
                                             "{}{}",
                                             t.path
                                                 .as_ref()
@@ -1018,7 +1018,8 @@ impl PdfApp {
                                             } else {
                                                 "（有未保存的页面改动）"
                                             }
-                                        ));
+                                        )
+                                    });
                                     if resp.clicked_by(egui::PointerButton::Middle) {
                                         close = Some(i);
                                     } else if resp.clicked() {

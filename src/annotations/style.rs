@@ -76,9 +76,6 @@ impl LineStyle {
         LineStyle::Cloud,
     ];
 
-    pub fn supports_cloud(_shape_is_rect_or_poly: bool) -> bool {
-        true
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

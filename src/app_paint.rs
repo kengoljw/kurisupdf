@@ -25,12 +25,144 @@ use kurisupdf::geometry;
 
 impl PdfApp {
 
+    /// 标注的保守页面坐标包围盒（不包含描边与字体外延）。
+    /// 二次曲线在控制多边形内，所以控制点包围盒必定包住真实形状；
+    /// 尺寸线的 gap 点可能在内部，所以尺寸线单独用自己的外推点。
+    fn annotation_hull(a: &annotations::Annotation) -> Option<(Pt, Pt)> {
+        let mut lo = Pt::new(f32::INFINITY, f32::INFINITY);
+        let mut hi = Pt::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut any = false;
+        let mut add = |p: Pt| {
+            any = true;
+            lo.x = lo.x.min(p.x);
+            lo.y = lo.y.min(p.y);
+            hi.x = hi.x.max(p.x);
+            hi.y = hi.y.max(p.y);
+        };
+        let closed = matches!(a.shape, Shape::Polygon { .. });
+        match &a.shape {
+            Shape::Dimension { a: p0, b: p1, gap } => {
+                add(*p0);
+                add(*p1);
+                add(annotations::dimension_line_mid(*p0, *p1, *gap));
+            }
+            // 控制点即页面坐标；二次曲线在控制多边形内，故包围盒安全
+            Shape::Polyline { points, bulges }
+            | Shape::Polygon { points, bulges }
+            | Shape::MeasureArea { points, bulges } => {
+                for p in points {
+                    add(*p);
+                }
+                // 弧边的控制点在顶点包围盒外，弧线在控制多边形内，两者都要纳入
+                let n = points.len();
+                for i in 0..n {
+                    let bulge = bulges.get(i).copied().unwrap_or(0.0);
+                    if bulge.abs() < 1e-4 {
+                        continue;
+                    }
+                    let j = if closed {
+                        (i + 1) % n
+                    } else {
+                        i + 1
+                    };
+                    if j >= n {
+                        continue;
+                    }
+                    add(Shape::arc_ctrl(points[i], points[j], bulge));
+                }
+            }
+            Shape::Freehand { points } | Shape::MeasureLen { points } => {
+                for p in points {
+                    add(*p);
+                }
+            }
+            // 弧线边：控制点在外侧，弧线在控制多边形内，两者都要纳入
+            Shape::Line { a: p0, b: p1, bulge }
+            | Shape::Arrow { a: p0, b: p1, bulge } => {
+                add(*p0);
+                add(*p1);
+                add(Shape::arc_ctrl(*p0, *p1, *bulge));
+            }
+            Shape::TextMark { rects, .. } => {
+                for (p0, p1) in rects {
+                    add(*p0);
+                    add(*p1);
+                }
+            }
+            _ => {
+                // 其余形状用自己的包围盒（矩形/圆/弧线等，已经是紧围盒）
+                let (m0, m1) = a.shape.bounds();
+                add(m0);
+                add(m1);
+            }
+        }
+        if any {
+            Some((lo, hi))
+        } else {
+            None
+        }
+    }
+
+    /// 标注是否与视口相交（保守裁剪：只有确定在视口外才跳过）。
+    /// 用控制点包围盒估算，不改几何、不改渲染；顾疑的情况一律不裁。
+    pub(crate) fn annotation_visible(
+        &self,
+        a: &annotations::Annotation,
+        avail: egui::Rect,
+    ) -> bool {
+        // 选中的标注永远要画（选择框、手柄不能消失）
+        if self.annot.selected == Some(a.id) || self.annot.multi.contains(&a.id) {
+            return true;
+        }
+        let Some(page_rect) = self.page_screen_rect(a.page, avail) else {
+            return true;
+        };
+        let Some((w_pt, h_pt)) = self.page_dims.get(a.page).copied() else {
+            return true;
+        };
+        let Some((min, max)) = Self::annotation_hull(a) else {
+            return true;
+        };
+        // 页面坐标（PDF 点）→ 屏幕坐标；视图旋转只换坐标轴，不改大小
+        let c = a.center();
+        let mut corners = [
+            Pt::new(min.x, min.y),
+            Pt::new(max.x, min.y),
+            Pt::new(max.x, max.y),
+            Pt::new(min.x, max.y),
+        ];
+        // 标注自身旋转会把坐标转出本式包围盒，这里一并转过来
+        if a.rot != 0.0 {
+            for p in corners.iter_mut() {
+                *p = annotations::rotate_pt(*p, c, a.rot);
+            }
+        }
+        let size = egui::vec2(w_pt * self.scale, h_pt * self.scale);
+        let mut lo = egui::Vec2::splat(f32::INFINITY);
+        let mut hi = egui::Vec2::splat(f32::NEG_INFINITY);
+        for p in corners {
+            let local = egui::pos2(p.x * self.scale, (h_pt - p.y) * self.scale);
+            let rotated = crate::rot_in_page(size, self.rotation, local);
+            lo = lo.min(rotated.to_vec2());
+            hi = hi.max(rotated.to_vec2());
+        }
+        let origin = page_rect.min;
+        let rect = egui::Rect::from_min_max(origin + lo, origin + hi);
+        // 裁剪区略宽，避免笔笔竖直的标注在边界上被砍掉
+        let margin = 64.0;
+        rect.expand(margin).intersects(avail)
+    }
+
     pub(crate) fn draw_annotations(&self, painter: &egui::Painter, avail: egui::Rect, mouse_pdf: Option<(usize, Pt)>) {
         for a in &self.annot.items {
             if !a.visible {
                 continue;
             }
             if a.from_pdf && !self.show_pdf_annots {
+                continue;
+            }
+            // 视口外的标注不画（放大到 1200% 时大部分在视口外，这里省下来都不画）
+            if !self.annotation_visible(a, avail) {
                 continue;
             }
             let selected = self.annot.selected == Some(a.id);
@@ -173,11 +305,13 @@ impl PdfApp {
 
                 if let SubSel::Edge(e) = self.annot.sub {
                     if let Some((p, q, bulge)) = a.shape.edge(e) {
-                        let pts: Vec<egui::Pos2> = Shape::sample_arc(p, q, bulge)
-                            .iter()
-                            .map(|pt| a.rot_pt(*pt))
-                            .filter_map(|pt| self.pdf_to_screen(a.page, pt, avail))
-                            .collect();
+                        // 不分配：直接推进屏幕点，弧线边逐点采样
+                        let mut pts: Vec<egui::Pos2> = Vec::new();
+                        Shape::for_each_arc_pt(p, q, bulge, |pt| {
+                            if let Some(sp) = self.pdf_to_screen(a.page, a.rot_pt(pt), avail) {
+                                pts.push(sp);
+                            }
+                        });
                         if pts.len() >= 2 {
                             painter.add(egui::Shape::line(
                                 pts,
@@ -1019,8 +1153,14 @@ impl PdfApp {
             let a = points[i];
             let b = points[i + 1];
             // 弧段按弧长算（改了曲率数值要跟着变），但尺寸线仍按弦（直段）画
-            let arc = Shape::sample_arc(a, b, bulges.get(i).copied().unwrap_or(0.0));
-            let len_pt: f32 = arc.windows(2).map(|w| w[0].dist(&w[1])).sum();
+            let mut len_pt: f32 = 0.0;
+            let mut prev: Option<Pt> = None;
+            Shape::for_each_arc_pt(a, b, bulges.get(i).copied().unwrap_or(0.0), |p| {
+                if let Some(q) = prev {
+                    len_pt += q.dist(&p);
+                }
+                prev = Some(p);
+            });
             let (Some(sa), Some(sb)) = (conv(a), conv(b)) else {
                 continue;
             };
@@ -1061,17 +1201,21 @@ impl PdfApp {
         for i in 0..n {
             let a = &points[i];
             let b = &points[(i + 1) % n];
-            let seg = Shape::sample_arc(*a, *b, bulges.get(i).copied().unwrap_or(0.0));
-            for (k, p) in seg.iter().enumerate() {
-                if i > 0 && k == 0 {
-                    continue;
+            // 不分配：弧线边逐点采样（第一段不重复起点）
+            let mut first = true;
+            Shape::for_each_arc_pt(*a, *b, bulges.get(i).copied().unwrap_or(0.0), |p| {
+                if first {
+                    first = false;
+                    if i > 0 {
+                        return;
+                    }
                 }
-                if let Some(sp) = conv(*p) {
+                if let Some(sp) = conv(p) {
                     if pts.last().map(|q| q.distance(sp) > 1e-3).unwrap_or(true) {
                         pts.push(sp);
                     }
                 }
-            }
+            });
         }
         if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
             if first.distance(*last) < 1e-3 {

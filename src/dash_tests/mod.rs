@@ -381,6 +381,49 @@
         }
     }
 
+    /// 视口裁剪（R4-12）：视口内的标注一律画，视口外的跳过；
+    /// 选中的标注永远画（手柄不能消失）。
+    #[test]
+    fn viewport_culling_keeps_visible_and_selected() {
+        let mut app = test_app();
+        app.scale = 1.0;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        // 页面 612x792pt，缩放 1.0 → 屏幕上页面从 (0,0) 开始
+        let inside = app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(200.0, 200.0),
+            },
+            Style::default(),
+        );
+        // 页面底部的一个矩形：PDF y 向上，屏幕 y = 792 - pt.y，落在 600px 视口下方
+        let outside = app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(100.0, 20.0),
+                b: Pt::new(200.0, 80.0),
+            },
+            Style::default(),
+        );
+        let in_a = app.annot.get(inside).unwrap().clone();
+        let out_a = app.annot.get(outside).unwrap().clone();
+        assert!(
+            app.annotation_visible(&in_a, avail),
+            "视口内的标注必须画"
+        );
+        assert!(
+            !app.annotation_visible(&out_a, avail),
+            "视口外的标注应被裁掉"
+        );
+        // 选中后不能裁（手柄不能消失）
+        app.annot.selected = Some(outside);
+        assert!(
+            app.annotation_visible(&out_a, avail),
+            "选中的标注不能被裁"
+        );
+    }
+
     /// 长度标注：毫米取整不带单位，米一位小数带 m。
     #[test]
     fn length_labels_follow_drafting_units() {

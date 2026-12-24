@@ -1201,22 +1201,23 @@ impl PdfApp {
         let Some(pdf) = self.doc_path.clone() else {
             return;
         };
-        let needed: Vec<(String, bool)> = self
+        // 每帧过一遍标注：只拿资源名返回，不复制 String（纹理表的键用 &str 查）
+        let needed: Vec<(&str, bool)> = self
             .annot
             .items
             .iter()
             .filter_map(|a| match &a.shape {
                 Shape::Image { asset, .. } => {
-                    Some((asset.clone(), a.style.blend == BlendMode::Multiply))
+                    Some((asset.as_str(), a.style.blend == BlendMode::Multiply))
                 }
                 _ => None,
             })
             .collect();
         for (asset, mult) in needed {
-            if self.img_tex.contains_key(&(asset.clone(), mult)) {
+            if self.img_tex.get(asset).is_some_and(|m| m.contains_key(&mult)) {
                 continue;
             }
-            let Some((w, h, rgba)) = kurisupdf::assets::load_rgba(&pdf, &asset) else {
+            let Some((w, h, rgba)) = kurisupdf::assets::load_rgba(&pdf, asset) else {
                 continue;
             };
             let pixels = if mult {
@@ -1230,13 +1231,18 @@ impl PdfApp {
                 img,
                 egui::TextureOptions::LINEAR,
             );
-            self.img_tex.insert((asset, mult), tex);
+            // 键是标注里的资源名（随标注存活），不自拥时间。
+            self.img_tex
+                .entry(asset.to_string())
+                .or_default()
+                .insert(mult, tex);
         }
     }
 
     pub(crate) fn image_texture(&self, asset: &str, blend: BlendMode) -> Option<&egui::TextureHandle> {
         self.img_tex
-            .get(&(String::from(asset), blend == BlendMode::Multiply))
+            .get(asset)?
+            .get(&(blend == BlendMode::Multiply))
     }
 
     /// 切底图灰显：已贴纹理要重做（整页图只重新去色+上传，区域图要重渲 0.1~0.3s，别做成跟随鼠标的开关）。

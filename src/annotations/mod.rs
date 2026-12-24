@@ -278,6 +278,31 @@ fn csv_field(s: &str) -> String {
     }
 }
 
+/// 测量值文本：面积/长度只算一次，再格式化为 CSV 文本。
+/// 不支持测量的形状返回 None。
+fn measure_value(
+    shape: &Shape,
+    mm_per_pt: f32,
+    unit: MeasureUnit,
+    d: usize,
+) -> Option<(String, String)> {
+    if matches!(
+        shape,
+        Shape::MeasureArea { .. } | Shape::Polygon { .. } | Shape::Rect { .. } | Shape::Ellipse { .. }
+    ) {
+        let area = shape_area_pt2(shape)?;
+        return Some((
+            format!("{:.*}", d, pt2_to_units(mm_per_pt, unit, area)),
+            format!("{}²", unit.label()),
+        ));
+    }
+    let len = shape_length_pt(shape)?;
+    Some((
+        format!("{:.*}", d, pt_to_units(mm_per_pt, unit, len)),
+        unit.label().to_string(),
+    ))
+}
+
 /// 导出标注清单 CSV（序号/编号/页/类型/坐标/测量值/说明）。
 /// 按图纸阅读顺序排，坐标与测量值用当前比例尺和显示单位。
 pub fn annot_list_csv(
@@ -338,27 +363,10 @@ pub fn annot_list_csv(
                 ),
                 unit.label().to_string(),
             ),
-            shape if matches!(
-                shape,
-                Shape::MeasureArea { .. }
-                    | Shape::Polygon { .. }
-                    | Shape::Rect { .. }
-                    | Shape::Ellipse { .. }
-            ) && shape_area_pt2(shape).is_some() => {
-                let area = shape_area_pt2(shape).unwrap_or(0.0);
-                (
-                    format!("{:.*}", d, pt2_to_units(scale.mm_per_pt, unit, area)),
-                    format!("{}²", unit.label()),
-                )
-            }
-            shape if shape_length_pt(shape).is_some() => {
-                let l = shape_length_pt(shape).unwrap_or(0.0);
-                (
-                    format!("{:.*}", d, pt_to_units(scale.mm_per_pt, unit, l)),
-                    unit.label().to_string(),
-                )
-            }
-            _ => (String::new(), String::new()),
+            shape => match measure_value(shape, scale.mm_per_pt, unit, d) {
+                Some(v) => v,
+                None => (String::new(), String::new()),
+            },
         };
         let note = if a.shape.is_text() {
             seq_text(a, seq, &nums)

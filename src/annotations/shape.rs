@@ -850,6 +850,17 @@ impl Shape {
         }
     }
 
+    /// 弧边的控制点（二次贝塞尔的控制点）。
+    /// 弧线不超出 {a, ctrl, b} 的凸包股，用它做保守包围盒可以不采样弧线。
+    pub fn arc_ctrl(a: Pt, b: Pt, bulge: f32) -> Pt {
+        let mid = a.lerp(&b, 0.5);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let nx = -dy / len;
+        let ny = dx / len;
+        Pt::new(mid.x + nx * bulge * 2.0, mid.y + ny * bulge * 2.0)
+    }
+
     /// 采样弧线/直线上的点；直线边只返回两端点，避免密集采样。
     pub fn sample_arc(a: Pt, b: Pt, bulge: f32) -> Vec<Pt> {
         let cap = if bulge.abs() < 1e-4 {

@@ -528,12 +528,22 @@ pub fn button_selected(
         egui::WidgetInfo::labeled(egui::Role::Button, enabled, label)
     });
     if enabled {
+        // tip 是 &str，直接用不会在每帧分配
         resp.on_hover_text(tip)
     } else if tip.is_empty() {
         resp
     } else {
-        resp.on_hover_text(format!("{tip}（暂不可用）"))
+        on_hover_text_lazy(resp, || format!("{tip}（暂不可用）"))
     }
+}
+
+/// 悬停提示：文本只在真正悬停时才生成，避免每帧预先 `format!`。
+/// 与 `Response::on_hover_text` 行为一致（悬停时显示、否则不显示）。
+pub fn on_hover_text_lazy(resp: egui::Response, text: impl FnOnce() -> String) -> egui::Response {
+    if !resp.hovered() {
+        return resp;
+    }
+    resp.on_hover_text(text())
 }
 
 pub fn menu_item(

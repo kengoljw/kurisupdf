@@ -25,9 +25,6 @@ mod demo;
 mod diag;
 mod doc_state;
 mod fonts;
-mod icons;
-mod icons_data;
-mod theme;
 mod titlebar;
 mod winbar;
 mod search;
@@ -43,6 +40,8 @@ use kurisupdf::annotations::{fmt_value, pt2_to_units, pt_to_units,
     Tool,
 };
 use kurisupdf::{layout, mem, pdfguard, pdfffi::Region, render};
+// 图标/主题只在库里编译一次，bin 复用（原来 bin 和 lib 各编一份，测试也重复跑）。
+pub(crate) use kurisupdf::{icons, theme};
 
 use eframe::egui;
 use pdfium_render::prelude::*;
@@ -1160,7 +1159,8 @@ struct PdfApp {
     /// 自动编号：每帧按当前设置算一遍（不存进标注，增删拖动自动接号）
     seq_nums: HashMap<u64, u32>,
     /// 同一张图可能同时以两种叠加方式出现，所以按模式分开存。
-    img_tex: HashMap<(String, bool), egui::TextureHandle>,
+    /// 键用 `&str` 查（每帧不再为查阅复制一份 String）：资源名 → (模式 → 纹理)。
+    img_tex: HashMap<String, HashMap<bool, egui::TextureHandle>>,
     /// 最近一次改缩放的时刻：正在缩放时不要一路重渲整页（见 request_single）
     zoom_at: Option<std::time::Instant>,
     last_viewport: egui::Rect,
