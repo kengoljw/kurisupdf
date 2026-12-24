@@ -245,10 +245,16 @@ unsafe extern "system" fn wnd_hook(
             0
         }
         imp::WM_NCCALCSIZE if wp != 0 => {
+            // 用系统本次给出的新窗口矩形（rgrc[0]）作为客户区，绝不能在消息处理中
+            // 调用 GetWindowRect：最小化恢复时该调用仍返回最小化矩形（-32000 附近），
+            // 写回去会让客户区卡在屏幕外、窗口大面积黑屏定格。
             let params = &mut *(lp as *mut imp::NcCalcSizeParams);
-            let mut wr = [0i32; 4];
-            imp::GetWindowRect(hwnd, wr.as_mut_ptr());
-            params.rgrc[0] = wr;
+            if imp::IsZoomed(hwnd) != 0 {
+                // 最大化时限制到显示器工作区，避免不可见边框把标题栏顶出屏幕。
+                if let Some(work) = work_rect(hwnd) {
+                    params.rgrc[0] = work;
+                }
+            }
             0isize
         }
         // 样式里永远不要 WS_CAPTION：winit 会为 Aero Snap 写回，DWM 会因此画黑色标题栏+8px缩放边框；在 WM_STYLECHANGING 剔掉。
