@@ -314,3 +314,24 @@
 - R4-12：`draw_annotations` 增加保守视口裁剪——`annotation_hull` 取控制点 + 弧控制点（`Shape::arc_ctrl`）包围盒，`annotation_visible` 依次套用标注旋转与视图旋转后与视口求交，外扩 64px 余量；选中/多选标注永不裁；未改几何、未改渲染。
 - 未做（记在 `docs/refactor-r4-remaining.md`）：R4-2+R4-11（页面坐标 mesh 缓存，风险高，需真机比对 AA/羽化）、R4-3（拆 `handle_annotation_input` 752 行）。
 - 另注：原清单标「已完成」的 R4-1（`user_hash` 改修订号）在本仓库代码里并不存在（`user_hash` 仍是每帧 FNV 全量计算），本轮未在范围内。
+
+## 66. R4-3：拆 `handle_annotation_input`
+
+- 原先 `src/app_input.rs` 的 `handle_annotation_input` 约 750 行，按下分支里的取色与编辑手柄链（0 测量文字 / 0.5 旋转 / 1 顶点 / 2 边中点 / 3 弧高 / 4 边线）全部内联。
+- 改为 `try_pressed_handles` 总入口 + `try_pick_color` / `try_label_drag` / `try_rotate_handle` / `try_vertex_handle` / `try_edge_midpoint_handle` / `try_arc_handle` / `try_edge_line_handle`，优先级与早退保持原顺序；其余交互逻辑未动。
+- 验证：`cargo test` 全绿（lib 175 + bin 131，9 ignored）。
+
+## 67. R4-1：`user_hash()` 改修订号缓存
+
+- `AnnotStore` 新增 `#[serde(skip)] rev: u64` 与 `#[serde(skip)] user_hash_cache: Cell<Option<(u64, u64)>>`；`user_hash()` 命中缓存时直接返回，不再每帧 FNV 全量重算（释放构建生效）。
+- `touch()` 推进修订号并清缓存；`get_mut`（含 `selected_mut`）、`add`、`delete_selected`、`clear_user`、`reorder`、`undo`/`redo` 自动调用；直接改字段的比例尺/单位/自动编号（`app_cmds`/`app_dialogs`/`app_ui`/`app_init`/`app_open`/`demo`）、`remap_annot_pages`、显隐锁定切换补显式 `touch()`。
+- 调试构建在修订号未变时仍重算一次并 `debug_assert_eq!`，若漏掉 `touch()` 立刻报错（守卫）。哈希覆算公式未改，`saved_hash` 口径不变。
+- 验证：新增 `user_hash_tracks_edits_undo_and_redo`、`user_hash_ignores_pdf_annotations_without_touch`；`cargo test` 全绿（lib 177 + bin 131，9 ignored）。
+
+## 68. R4-2 + R4-11：页面局部坐标矢量网格缓存
+
+- 新增 `src/app_mesh_cache.rs`：`AnnotStore` 标注靠 `cache_id` 进 `PdfApp::mesh_cache`（`RefCell<ShapeMeshCache>`）；在「页面局部像素坐标」（未叠视图旋转、未叠平移、已乘缩放、原点在页面左上角）里用 egui `Tessellator` 预先三角化一次（保留羽化 AA），每帧只做视图 90° 旋转 + 平移写回顶点，`painter.add(Shape::mesh)`，不再每帧 lyon 三角化或重走描边三角化。
+- 覆盖：Rect、Ellipse、Line、Arrow、Polyline、Polygon（含云线/弧边）、Freehand、TextMark、MeasureArea（质心与 pt² 面积一并缓存，文字每帧按比例尺重算）。
+- 失效：缓存项比对 page/页尺寸/缩放/像素密度/羽化参数/烘焙后形状/样式，变了才重建；删除标注在 `draw_annotations` 清理；平移与标准 90° 视图旋转不重建。
+- 取舍：文字/标签/图章/尺寸/角度/半径/坐标/符号/图片/正片叠底填充仍走原路径；缓存的三角化关闭了像素网格对齐（`round_line_segments_to_pixels=false`、`round_rects_to_pixels=false`，否则结果依赖绝对屏幕坐标、平移会跳），保留羽化；视觉差异需真机确认。
+- 验证：新增 `mesh_cache_reuses_geometry_and_tracks_view_rotation`（0/90/180/270° 顶点与 `pdf_to_screen` 对齐、只建 1 次、改缩放/样式重建）、`mesh_cache_only_covers_vector_only_shapes`、`offscreen_cached_annotation_really_paints`（CPU 离屏渲染确实画出填充、多帧只建 1 次）；`cargo test` 全绿（lib 177 + bin 134，9 ignored）。

@@ -474,6 +474,7 @@ impl PdfApp {
                 self.annot.seq.enabled = true;
                 self.annot.seq.start = 1;
                 self.annot.seq.format = kurisupdf::annotations::SeqFormat::Circled;
+                self.annot.touch();
             }
         }
         if std::env::var("KURISU_POLY_DEMO").map(|v| v == "1").unwrap_or(false)

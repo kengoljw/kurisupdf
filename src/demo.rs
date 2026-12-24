@@ -25,6 +25,7 @@ pub(crate) fn seed(app: &mut PdfApp, which: &str) {
     app.annot.scale.mm_per_pt = 35.28;
     app.annot.scale.desc = "1:100（演示图纸）".into();
     app.annot.measure_unit = kurisupdf::annotations::MeasureUnit::Meter;
+    app.annot.touch();
 
     match which {
         "legend" => legend(app, page, pw, ph),

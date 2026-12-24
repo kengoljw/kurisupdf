@@ -154,6 +154,12 @@ impl PdfApp {
     }
 
     pub(crate) fn draw_annotations(&self, painter: &egui::Painter, avail: egui::Rect, mouse_pdf: Option<(usize, Pt)>) {
+        // 清掉已删除标注的网格缓存
+        {
+            let live: std::collections::HashSet<u64> =
+                self.annot.items.iter().map(|a| a.id).collect();
+            self.mesh_cache.borrow_mut().retain(|id| live.contains(&id));
+        }
         for a in &self.annot.items {
             if !a.visible {
                 continue;
@@ -177,6 +183,7 @@ impl PdfApp {
                 None,
                 a.rot,
                 a.label_off,
+                Some(a.id),
             );
             if !a.from_pdf && !a.content.is_empty() && !matches!(a.shape, Shape::Text { .. }) {
                 let (min, max) = a.shape.bounds();
@@ -247,6 +254,7 @@ impl PdfApp {
                 None,
                 0.0,
                 Pt::default(),
+                None,
             );
         }
 
@@ -437,6 +445,7 @@ impl PdfApp {
         _zoom_hint: Option<f32>,
         rot: f32,
         label_off: Pt,
+        cache_id: Option<u64>,
     ) {
         let color = self.stroke_color(style);
         // 线宽：screen_fixed 时固定为屏幕像素，否则随缩放
@@ -465,6 +474,14 @@ impl PdfApp {
         let rot_rad = if baked.is_some() { 0.0 } else { rot };
         let conv = |p: Pt| self.pdf_to_screen(page, p, avail);
 
+        // R4-2/R4-11：矢量形状走页面局部坐标网格缓存，每帧只做视图旋转 + 平移
+        let reused = match cache_id {
+            Some(cid) if crate::app_mesh_cache::cacheable_shape(shape, style) => {
+                self.paint_cached_vector(painter, avail, page, shape, style, label_off, cid)
+            }
+            _ => false,
+        };
+
         let paint_path = |pts: Vec<egui::Pos2>, closed: bool| {
             if pts.len() < 2 {
                 return;
@@ -482,6 +499,7 @@ impl PdfApp {
             }
         };
 
+        if !reused {
         match shape {
             Shape::Rect { a, b } => {
                 if let (Some(sa), Some(sb)) = (conv(*a), conv(*b)) {
@@ -781,6 +799,7 @@ impl PdfApp {
                     }
                 }
             }
+        }
         }
 
         if selected {
@@ -1240,17 +1259,27 @@ impl PdfApp {
         }
         let centroid = csum / pts.len() as f32;
         let area_pt2 = self.measure_area_screen(&pts);
-        // 面积文字：3.5mm 字高、Arial Black（粗黑体），单位 sqm。
-        let t = annotations::area_text(
-            area_pt2,
-            self.annot.scale.mm_per_pt,
-            style.decimals,
-        );
+        let centroid = egui::pos2(centroid.x, centroid.y);
+        self.paint_measure_area_text(painter, centroid, area_pt2, label_off, style, color);
+        painter.add(egui::Shape::closed_line(pts, stroke));
+    }
+
+    /// 测面积的值文字（3.5mm 字高、Arial Black）：每帧按比例尺重算，网格缓存命中时也调用。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_measure_area_text(
+        &self,
+        painter: &egui::Painter,
+        centroid: egui::Pos2,
+        area_pt2: f32,
+        label_off: Pt,
+        style: &Style,
+        color: egui::Color32,
+    ) {
+        let t = annotations::area_text(area_pt2, self.annot.scale.mm_per_pt, style.decimals);
         let text_color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 255);
         let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
         // label_off 存 PDF 坐标（y 向上），屏幕 y 向下，纵向取反。
-        let centroid = egui::pos2(centroid.x, centroid.y)
-            + egui::vec2(label_off.x * self.scale, -label_off.y * self.scale);
+        let centroid = centroid + egui::vec2(label_off.x * self.scale, -label_off.y * self.scale);
         painter.text(
             centroid,
             egui::Align2::CENTER_CENTER,
@@ -1265,7 +1294,6 @@ impl PdfApp {
             ),
             text_color,
         );
-        painter.add(egui::Shape::closed_line(pts, stroke));
     }
 
     /// 屏幕像素面积的 PDF pt²（面积换算与缩放成反比）。

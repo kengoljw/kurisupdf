@@ -321,6 +321,7 @@ impl PdfApp {
         self.annot.items = keep;
         self.annot.selected = None;
         self.annot.multi.clear();
+        self.annot.touch();
         self.save_dirty = Some(std::time::Instant::now());
     }
 
@@ -1537,12 +1538,14 @@ impl PdfApp {
                     if let Some(a) = self.annot.items.iter_mut().find(|a| a.id == id) {
                         a.visible = v;
                     }
+                    self.annot.touch();
                     self.mark_annotations_dirty();
                 }
                 if let Some((id, l)) = set_locked {
                     if let Some(a) = self.annot.items.iter_mut().find(|a| a.id == id) {
                         a.locked = l;
                     }
+                    self.annot.touch();
                     self.mark_annotations_dirty();
                 }
                 if let Some(dir) = layer {

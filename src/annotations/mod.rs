@@ -184,7 +184,7 @@ impl Tool {
 
 /// 标注的几何形状。`bulges[i]` 是第 i 条边的弧高（0 为直线，正负表示弯曲方向），
 /// 长度等于 `points.len()`；折线最后一项无效。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Shape {
     Rect { a: Pt, b: Pt },
     Ellipse { a: Pt, b: Pt },
@@ -1634,5 +1634,71 @@ mod seq_tests {
         let item = s.get(a).unwrap();
         assert_eq!(s.display_text(item, &nums), "1. 要求");
         assert_eq!(s.display_text(item, &Default::default()), "要求");
+    }
+
+    /// R4-1：user_hash 走修订号缓存，但每种改动都要让哈希变（调试构有 touch 守卫）。
+    #[test]
+    fn user_hash_tracks_edits_undo_and_redo() {
+        let mut s = store();
+        let empty = s.user_hash();
+        let id = s.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(0.0, 0.0),
+                b: Pt::new(50.0, 50.0),
+            },
+            Style::default(),
+        );
+        let added = s.user_hash();
+        assert_ne!(added, empty, "新增标注要改变哈希");
+        assert_eq!(s.user_hash(), added, "没改动时哈希必须稳定");
+
+        s.push_undo();
+        if let Some(a) = s.get_mut(id) {
+            a.style.stroke = [1, 2, 3];
+        }
+        let edited = s.user_hash();
+        assert_ne!(edited, added, "改样式要改变哈希");
+        assert!(s.undo(), "改完应能撤销");
+        assert_eq!(s.user_hash(), added, "撤销后回原哈希");
+        assert!(s.redo(), "撤销完应能重做");
+        assert_eq!(s.user_hash(), edited, "重做后回改动后的哈希");
+
+        s.scale.mm_per_pt = 0.5;
+        s.touch();
+        let scaled = s.user_hash();
+        assert_ne!(scaled, edited, "比例尺要改变哈希");
+        s.measure_unit = MeasureUnit::Cm;
+        s.touch();
+        let united = s.user_hash();
+        assert_ne!(united, scaled, "单位要改变哈希");
+        s.seq.enabled = false;
+        s.touch();
+        let numbered = s.user_hash();
+        assert_ne!(numbered, united, "自动编号设置要改变哈希");
+    }
+
+    /// 懒加载的 PDF 自带标注不计入用户哈希，也不会让缓存误报未保存。
+    #[test]
+    fn user_hash_ignores_pdf_annotations_without_touch() {
+        let mut s = store();
+        let before = s.user_hash();
+        let a = Annotation {
+            id: 999_001,
+            page: 0,
+            shape: Shape::Rect {
+                a: Pt::new(1.0, 1.0),
+                b: Pt::new(2.0, 2.0),
+            },
+            style: Style::default(),
+            content: String::new(),
+            from_pdf: true,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::new(0.0, 0.0),
+        };
+        s.items.push(a);
+        assert_eq!(s.user_hash(), before, "PDF 自带标注不影响用户哈希");
     }
 }

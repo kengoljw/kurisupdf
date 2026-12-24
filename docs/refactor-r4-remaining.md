@@ -17,65 +17,27 @@
 | R4-9 | `app_paint` 每帧路径 3 处 `sample_arc` 改为 `for_each_arc_pt`（无分配） | `cargo test` |
 | R4-10 | CSV 导出抽 `measure_value`，面积/长度各只算一次 | `cargo test` |
 | R4-12 | `draw_annotations` 增加保守视口裁剪：`annotation_hull` 取控制点 + 弧控制点（`Shape::arc_ctrl`）包围盒，`annotation_visible` 转屏幕后判相交；选中/多选永不裁 | 新增测试 `viewport_culling_keeps_visible_and_selected` |
+| R4-3 | 拆 `handle_annotation_input`：按下时的取色/手柄链拆为 `try_pressed_handles` + `try_pick_color` / `try_label_drag` / `try_rotate_handle` / `try_vertex_handle` / `try_edge_midpoint_handle` / `try_arc_handle` / `try_edge_line_handle`，优先级顺序保持 0 → 0.5 → 1 → 2 → 3 → 4 | `cargo test` 全绿（315 项口径不变，9 ignored） |
+| R4-1 | `user_hash()` 走修订号缓存：`AnnotStore` 新增 `#[serde(skip)] rev` 与 `user_hash_cache: Cell<Option<(u64,u64)>>`；写入口（`get_mut`/`selected_mut`、`add`、`delete_selected`、`clear_user`、`reorder`、`undo`/`redo`）及比例尺/单位/自动编号等直接改字段处调用 `touch()`；调试构建在修订号未变时重算并 `debug_assert_eq!` 守卫 | 新增 `user_hash_tracks_edits_undo_and_redo`、`user_hash_ignores_pdf_annotations_without_touch`；`cargo test` 全绿（lib 177 + bin 131，9 ignored） |
 
-**未做但清单里标了「已完成」**：R4-1（`user_hash()` 改修订号）在本仓库代码里**并不存在**——`AnnotStore::user_hash` 仍是每帧 FNV 全量计算（`src/annotations/store.rs:285`），且没有 `rev` 字段。原清单引用的 `de765f1` 不在本仓库历史里。这不在本轮选定的范围内，如需要可按原清单 §1 的「约 40 个写入口 + 守卫」方案补做。
-
----
-
-## 2. 未完项 A：R4-2 + R4-11 页面坐标 mesh 缓存（合并做）
-
-### 目标
-
-每帧不再重新三角化/描边三角化，改为：**页面坐标（PDF 点）预生成一次顶点/索引 → 每帧只做「缩放 + 平移」仿射后提交**。
-
-- R4-2：填充（`geometry::fill_mesh` / `fill_mesh_uv`）改为页面坐标三角化 + 缓存。
-- R4-11：绕过 egui tessellator，把描边/矩形的顶点在页面坐标预生成一次，每帧只做仿射并 `Mesh::add_triangle` 提交。
-
-### 现状（本仓库当前代码）
-
-| 位置 | 现状 |
-|---|---|
-| `src/app_paint.rs:156` `draw_annotations` | 每帧遍历全部标注（已有保守视口裁剪），逐条 `paint_shape` |
-| `src/app_paint.rs:428` `paint_shape` | 每帧 `conv()` 做 `pdf_to_screen`，再用 `painter.add(egui::Shape::line/closed_line)` 交给 epaint 三角化 |
-| `src/app_paint.rs:953` `paint_fill` | 每帧调 `geometry::fill_mesh` / `fill_mesh_uv`，lyon 重新三角化 |
-| `src/app_paint.rs:1188` `paint_measure_area` | 同上：弧线采样 + `fill_mesh` 每帧重算 |
-| `src/geometry.rs` `fill_mesh_sampled` | lyon `FillTessellator`，无缓存 |
-
-### 建议做法
-
-1. **缓存结构**：`HashMap<u64 /* annot id */, CachedMesh>`，每个条目存：
-   - `geom_key`: 形状/旋转/样式的哈希（或直接用 `structural_hash` 局部字段），变了才失效；
-   - `verts: Vec<egui::Pos2>`（页面坐标）、`indices: Vec<u32>`、`color` 等。
-2. **失效点**：`get_mut` / `selected_mut` 的写入口（`src/annotations/store.rs:604,640`）、`apply_style_to_selected`、`undo`/`redo`、`load`/`clear`。建议按标注 id 失效：写入口调用 `invalidate(id)`；或者按 `geom_key` 惰性判等（简单且不会漏）。
-3. **每帧仿射**：页面坐标 → 屏幕坐标是「缩放 + 平移 + 页面旋转（`rot_in_page`）」，把 `pdf_to_screen` 化简为对每个顶点做一次 `pos2(x * s + ox, (h - y) * s + oy)`（旋转按 90° 倍数分支），避免逐顶点调用 `page_origin`。
-4. **羽化差异**：绕开 tessellator 后描边不再有 feathering/AA，视觉上会变硬边——**必须真机截图比对**，或先只做 R4-2（填充），R4-11 单独评估。
-
-### 风险与验收
-
-- 风险：高（失效点、旋转/缩放/平移下的坐标一致性、视觉 AA 差异）。
-- 验收：
-  - `KURISU_TIMING=1` 在密集图纸上对比改前改后帧耗时；
-  - 同一批标注在缩放 25/100/400/1200%、平移、视图旋转 90/180/270° 下与改前**位置一致**（顶点允许 ±1e-3 误差）；
-  - 几何/样式改动后立即重绘（无残留旧 mesh）；
-  - `cargo test` 全绿。
+R4-1 原先在代码里并不存在（`user_hash()` 每帧 FNV 全量计算，无 `rev` 字段），现已按「写入口 + 守卫」方案补做，见上表。
 
 ---
 
-## 3. 未完项 B：R4-3 拆 `handle_annotation_input`
+## 2. 已完成项 A：R4-2 + R4-11 页面局部坐标网格缓存
 
-### 现状
+- 已落地：新增 `src/app_mesh_cache.rs`，每标注 id 一条 `CachedMesh`，在页面局部像素坐标里用 egui `Tessellator` 预三角化一次（保留羽化 AA），每帧只做视图 90° 旋转 + 平移写回顶点，跳过每帧 lyon 填充三角化与描边三角化。
+- 覆盖：Rect、Ellipse、Line、Arrow、Polyline、Polygon（含云线/弧边）、Freehand、TextMark、MeasureArea（质心与 pt² 面积一并缓存，文字每帧按比例尺重算）。
+- 失效：比对 page/页尺寸/缩放/像素密度/羽化参数/烘焙后形状/样式，变了才重建；平移与 90° 视图旋转不重建；删除标注在 `draw_annotations` 清缓存。
+- 取舍：文字/标签/图章/尺寸/角度/半径/坐标/符号/图片/正片叠底填充仍走原路径。缓存三角化关闭像素网格对齐（否则结果依赖绝对屏幕坐标、平移会跳），羽化保留，需真机确认视觉。
+- 验证：`cargo test` 全绿（lib 177 + bin 134，9 ignored）；新增 `mesh_cache_reuses_geometry_and_tracks_view_rotation`、`mesh_cache_only_covers_vector_only_shapes`、`offscreen_cached_annotation_really_paints`。
 
-- 位置：`src/app_input.rs:31`，函数体约 **752 行**（`31`–`782` 行）。
-- 结构：按优先级编号的六段链——0 测量文字拖动 / 0.5 旋转手柄 / 1 顶点手柄 / 2 边中点 / 3 线段弧高 / 4 边线；每段先 `hit_test` 再改状态、命中即 `return true`。
+---
 
-### 建议做法
+## 3. 已完成项 B：R4-3 拆 `handle_annotation_input`
 
-照编号切成 5 个私有方法（`try_rotate_handle` / `try_vertex_handle` / `try_edge_mid` / `try_arc_handle` / `try_edge_line` 等），每个返回 `bool`；外层只保留「按顺序调用，任一返回 true 就收工」。每段都读写 `self.drag`/`self.draft`，所以只能传 `&mut self`，不换数据模型。
-
-### 风险与验收
-
-- 风险：中。命中顺序与早退必须**逐字保持**（顺序错了会出现「点顶点却拖了边」）。
-- 验收：改前改后对同一串随机鼠标事件序列跑差分（事件流可复用 `dash_tests` 里现成的输入构造）；`cargo test` 全绿。
+- 已落地：按下时的取色与六段手柄链拆成 `try_pressed_handles` 及 7 个 `try_*` 私有方法（`src/app_input.rs`），命中顺序与早退逐段保持；未改数据模型与交互行为。
+- 验证：`cargo test` 全绿（lib 175 + bin 131，9 ignored）。
 
 ---
 

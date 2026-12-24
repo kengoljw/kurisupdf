@@ -335,6 +335,7 @@ impl PdfApp {
                                 None,
                                 0.0,
                                 Pt::default(),
+                                None,
                             );
                         }
                     }
@@ -363,6 +364,7 @@ impl PdfApp {
                     None,
                     0.0,
                     Pt::default(),
+                    None,
                 );
             }
             if let (Some(id), Some((hpage, hpt))) = (self.drag_symbol.as_deref(), mouse_pdf) {

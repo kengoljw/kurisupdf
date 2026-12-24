@@ -120,6 +120,13 @@ pub struct AnnotStore {
     /// 样式编辑去抖：最近一次推栈的 (id, 时刻)。
     #[serde(skip)]
     style_undo_key: Option<(u64, std::time::Instant)>,
+
+    /// 修订号：任何用户可见改动自增一次，供 `user_hash()` 缓存命中判断（R4-1）。
+    #[serde(skip)]
+    rev: u64,
+    /// 缓存的用户哈希：(修订号, 哈希值)；不写文件、不进序列化。
+    #[serde(skip)]
+    user_hash_cache: std::cell::Cell<Option<(u64, u64)>>,
 }
 
 /// 撤销快照：状态 + 推栈当时的结构哈希。
@@ -159,7 +166,16 @@ impl AnnotStore {
             undo: Vec::new(),
             redo: Vec::new(),
             style_undo_key: self.style_undo_key,
+            rev: self.rev,
+            user_hash_cache: self.user_hash_cache.clone(),
         }
+    }
+
+    /// 标记用户可见状态已改动：推进修订号并丢弃哈希缓存。
+    /// 直接改 `items` / `scale` / `measure_unit` / `seq` 等字段后必须调用。
+    pub fn touch(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+        self.user_hash_cache.set(None);
     }
 
     /// 改动前压入撤销栈；与栈顶相同的快照忽略。
@@ -210,6 +226,7 @@ impl AnnotStore {
         self.undo = undo;
         redo.push(cur);
         self.redo = redo;
+        self.touch();
         self.clear_selection();
         self.draft = None;
         true
@@ -226,6 +243,7 @@ impl AnnotStore {
         undo.push(cur);
         self.undo = undo;
         self.redo = redo;
+        self.touch();
         self.clear_selection();
         self.draft = None;
         true
@@ -264,6 +282,8 @@ impl AnnotStore {
             undo: Vec::new(),
             redo: Vec::new(),
             style_undo_key: None,
+            rev: 0,
+            user_hash_cache: std::cell::Cell::new(None),
         }
     }
 
@@ -282,7 +302,31 @@ impl AnnotStore {
     }
 
     /// 结构哈希（待保存判定）：只算用户标注，跳过懒加载的 PDF 标注，避免翻页误报。
+    /// 走修订号缓存（R4-1）：修订号未变时不再每帧全量重算。
     pub fn user_hash(&self) -> u64 {
+        let cached = self.user_hash_cache.get();
+        #[cfg(not(debug_assertions))]
+        if let Some((rev, h)) = cached {
+            if rev == self.rev {
+                return h;
+            }
+        }
+        let computed = self.compute_user_hash();
+        #[cfg(debug_assertions)]
+        if let Some((rev, h)) = cached {
+            if rev == self.rev {
+                debug_assert_eq!(
+                    h, computed,
+                    "AnnotStore 被改动但没调用 touch()：修订号未变、用户哈希却变了"
+                );
+            }
+        }
+        self.user_hash_cache.set(Some((self.rev, computed)));
+        computed
+    }
+
+    /// 真正计算用户哈希（FNV），只在修订号变化后调用。
+    fn compute_user_hash(&self) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut mix = |v: u64| {
             h ^= v;
@@ -453,6 +497,7 @@ impl AnnotStore {
             rot: 0.0,
             label_off: Pt::default(),
         });
+        self.touch();
         id
     }
 
@@ -471,6 +516,7 @@ impl AnnotStore {
         self.items.retain(|a| !ids.contains(&a.id));
         let changed = self.items.len() != before;
         if changed {
+            self.touch();
             self.clear_selection();
         }
         changed
@@ -483,6 +529,7 @@ impl AnnotStore {
         self.selected = None;
         self.sub = SubSel::None;
         self.draft = None;
+        self.touch();
     }
 
     /// 当前所有选中的 id。
@@ -593,7 +640,11 @@ impl AnnotStore {
                 }
             }
         }
-        self.items.iter().map(|a| a.id).collect::<Vec<u64>>() != before
+        let changed = self.items.iter().map(|a| a.id).collect::<Vec<u64>>() != before;
+        if changed {
+            self.touch();
+        }
+        changed
     }
 
     pub fn get(&self, id: u64) -> Option<&Annotation> {
@@ -601,16 +652,18 @@ impl AnnotStore {
     }
 
     /// 可变访问即接管：PDF 标注转成用户标注并记入 hidden_pdf，撤销可一起复原。
+    /// 一律 `touch()`：保守多记一次修订，避免漏掉调用方的修改（多记只多算一次哈希，不会误报未保存）。
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Annotation> {
+        let idx = self.items.iter().position(|a| a.id == id)?;
         let slot = self.pdf_slots.get(&id).copied();
-        let a = self.items.iter_mut().find(|a| a.id == id)?;
-        if a.from_pdf {
-            a.from_pdf = false;
+        if self.items[idx].from_pdf {
+            self.items[idx].from_pdf = false;
             if let Some(slot) = slot {
                 self.hidden_pdf.insert(slot);
             }
         }
-        Some(a)
+        self.touch();
+        Some(&mut self.items[idx])
     }
 
     pub fn apply_style_to_selected(&mut self) {

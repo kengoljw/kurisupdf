@@ -150,6 +150,40 @@
         assert!(app.scale_ref.is_none(), "但也要退出取点，别卡住");
     }
 
+    /// R4-2/R4-11 端到端：带填充的矩形标注经缓存网格离屏光栅化后真的画出颜色，多帧只建一次网格。
+    #[test]
+    fn offscreen_cached_annotation_really_paints() {
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 400.0)];
+        app.dims_known = vec![true];
+        app.scale = 1.0;
+        let mut style = Style::default();
+        style.fill = Some([220, 30, 30]);
+        style.fill_alpha = 200;
+        app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(300.0, 300.0),
+            },
+            style,
+        );
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 400.0));
+        let img = offscreen([400.0, 400.0], |ui| {
+            let p = ui.painter().with_clip_rect(avail);
+            app.draw_annotations(&p, avail, None);
+        })
+        .image();
+        // 屏幕 y 上下翻转：PDF y 100..300 落在屏幕 y 100..300
+        let px = img.get_pixel(200, 200);
+        assert!(
+            px[0] > 150 && px[0] > px[1] + 60 && px[0] > px[2] + 60,
+            "矩形填充没画出来：{px:?}"
+        );
+        assert_eq!(app.mesh_cache.borrow().builds, 1, "多帧应只重建一次网格");
+        assert_eq!(app.mesh_cache.borrow().len(), 1);
+    }
+
     // 离屏光栅化：纯 CPU，不开窗口、不依赖显卡驱动
 
     /// 跑 3 帧后用 softrender（纯 CPU）光栅化最后一帧，字体/主题/面板位置才稳定。

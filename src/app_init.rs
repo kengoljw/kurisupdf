@@ -118,6 +118,7 @@ impl PdfApp {
             render_failed: std::collections::HashSet::new(),
             gray_base: std::env::var("KURISU_GRAY").is_ok(),
             seq_nums: HashMap::new(),
+            mesh_cache: std::cell::RefCell::new(Default::default()),
             img_tex: HashMap::new(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
@@ -515,6 +516,7 @@ impl PdfApp {
         measure_style.decimals = 1;
         self.annot.scale.mm_per_pt = 0.5;
         self.annot.scale.desc = "示例：1pt = 0.5mm".to_string();
+        self.annot.touch();
         self.annot.add(
             0,
             Shape::MeasureLen {

@@ -11,6 +11,7 @@ mod app_forms;
 mod app_init;
 mod app_geom;
 mod app_input;
+mod app_mesh_cache;
 mod app_open;
 mod app_props;
 mod app_session;
@@ -1158,6 +1159,8 @@ struct PdfApp {
     gray_base: bool,
     /// 自动编号：每帧按当前设置算一遍（不存进标注，增删拖动自动接号）
     seq_nums: HashMap<u64, u32>,
+    /// 页面局部坐标的矢量网格缓存（R4-2/R4-11）：标注 id → 预三角化网格
+    mesh_cache: std::cell::RefCell<app_mesh_cache::ShapeMeshCache>,
     /// 同一张图可能同时以两种叠加方式出现，所以按模式分开存。
     /// 键用 `&str` 查（每帧不再为查阅复制一份 String）：资源名 → (模式 → 纹理)。
     img_tex: HashMap<String, HashMap<bool, egui::TextureHandle>>,

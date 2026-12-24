@@ -257,6 +257,7 @@ impl PdfApp {
                         dist_pt,
                         fmt_value(v, 2, unit)
                     );
+                    self.annot.touch();
                     self.scale_mode = ScaleMode::Measure;
                     self.begin_edit();
                     self.toast(format!("比例已标定：1pt = {:.4} mm", self.annot.scale.mm_per_pt));
@@ -1201,6 +1202,7 @@ impl PdfApp {
                         if num_cursor(&r).changed() {
                             self.annot.scale.mm_per_pt = mm;
                             self.annot.scale.desc = "手动设置 mm/pt".to_string();
+                            self.annot.touch();
                             self.scale_mode = ScaleMode::Pick;
                         }
                     });
@@ -1221,6 +1223,7 @@ impl PdfApp {
                         });
                     if unit != self.annot.measure_unit {
                         self.annot.measure_unit = unit;
+                        self.annot.touch();
                     }
                     ui.label("小数");
                     let mut dec = self.annot.style.decimals as i32;
@@ -1274,6 +1277,7 @@ impl PdfApp {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(egui::RichText::new("自动编号").small().weak());
+                let seq_before = self.annot.seq;
                 ui.checkbox(&mut self.annot.seq.enabled, "给文字/标签加序号")
                     .on_hover_text("编号不存进标注：增删、拖动之后自动重排，不用手动改号");
                 if self.annot.seq.enabled {
@@ -1322,6 +1326,9 @@ impl PdfApp {
                             .small()
                             .weak(),
                     );
+                }
+                if self.annot.seq != seq_before {
+                    self.annot.touch();
                 }
 
                 ui.add_space(4.0);

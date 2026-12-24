@@ -433,6 +433,7 @@ impl PdfApp {
         let mm_per_pt = 25.4 / 72.0 * n;
         self.annot.scale.mm_per_pt = mm_per_pt;
         self.annot.scale.desc = format!("1:{} 手动设置", trim_num(n));
+        self.annot.touch();
         self.scale_ratio = n;
         self.scale_mode = ScaleMode::Pick;
         self.toast(format!(

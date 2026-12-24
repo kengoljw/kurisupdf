@@ -316,6 +316,7 @@ impl PdfApp {
                             }
                         } else {
                             self.annot.scale = annotations::ScaleCal::default();
+                            self.annot.touch();
                         }
                         self.save_path = Some(proj);
                     }

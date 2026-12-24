@@ -281,6 +281,7 @@
             render_failed: std::collections::HashSet::new(),
             gray_base: std::env::var("KURISU_GRAY").is_ok(),
             seq_nums: HashMap::new(),
+            mesh_cache: std::cell::RefCell::new(Default::default()),
             img_tex: HashMap::new(),
             zoom_at: None,
             last_viewport: egui::Rect::NOTHING,
@@ -1699,7 +1700,14 @@
         assert!(!app.any_unsaved(), "保存过就不该再问");
 
         // 再改一次用户自己的标注 → 又要问
-        if let Some(a) = app.annot.items.iter_mut().find(|a| !a.from_pdf) {
+        let uid = app
+            .annot
+            .items
+            .iter()
+            .find(|a| !a.from_pdf)
+            .map(|a| a.id)
+            .expect("应有一条用户标注");
+        if let Some(a) = app.annot.get_mut(uid) {
             a.style.stroke = [1, 2, 3];
         }
         assert!(app.any_unsaved(), "改了之后又要问");
@@ -1899,6 +1907,120 @@
         let h = app.props_rect.expect("面板应该显示出来了").height();
         let est = props_panel_height(false, true, false, false);
         assert!(h <= est + 2.0, "实际 {h} 超过估算 {est}（会画到框外）");
+    }
+
+    /// R4-2/R4-11：页面局部网格跨视图旋转命中；旋转+平移后顶点与 `pdf_to_screen` 对齐。
+    #[test]
+    fn mesh_cache_reuses_geometry_and_tracks_view_rotation() {
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 600.0)];
+        app.dims_known = vec![true];
+        app.scale = 1.5;
+        app.offset = egui::vec2(13.0, 27.0);
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        let shape = Shape::Rect {
+            a: Pt::new(50.0, 80.0),
+            b: Pt::new(250.0, 400.0),
+        };
+        let mut style = Style::default();
+        style.fill = Some([10, 200, 30]);
+
+        for rot in [0u16, 90, 180, 270] {
+            app.rotation = rot;
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter().with_clip_rect(avail);
+                assert!(
+                    app.paint_cached_vector(&p, avail, 0, &shape, &style, Pt::default(), 77),
+                    "旋转 {rot}° 应能画出缓存矢量"
+                );
+            });
+            let mut pts: Vec<egui::Pos2> = Vec::new();
+            for c in &out.shapes {
+                if let egui::Shape::Mesh(m) = &c.shape {
+                    for v in &m.vertices {
+                        pts.push(v.pos);
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            assert!(!pts.is_empty(), "旋转 {rot}° 应产出网格");
+            let sa = app.pdf_to_screen(0, Pt::new(50.0, 80.0), avail).unwrap();
+            let sb = app.pdf_to_screen(0, Pt::new(250.0, 400.0), avail).unwrap();
+            let expect = egui::Rect::from_two_pos(sa, sb);
+            let mut lo = egui::Vec2::splat(f32::INFINITY);
+            let mut hi = egui::Vec2::splat(f32::NEG_INFINITY);
+            for p in &pts {
+                lo = lo.min(p.to_vec2());
+                hi = hi.max(p.to_vec2());
+            }
+            let bb = egui::Rect::from_min_max(egui::pos2(lo.x, lo.y), egui::pos2(hi.x, hi.y));
+            assert!(
+                (bb.center().x - expect.center().x).abs() < 1.5
+                    && (bb.center().y - expect.center().y).abs() < 1.5,
+                "旋转 {rot}° 网格中心 {bb:?} 应跟屏幕矩形 {expect:?} 重合"
+            );
+            // 描边半宽 + 羽化允许外扩几像素
+            assert!(
+                bb.width() >= expect.width() - 1.0
+                    && bb.width() <= expect.width() + 8.0
+                    && bb.height() >= expect.height() - 1.0
+                    && bb.height() <= expect.height() + 8.0,
+                "旋转 {rot}° 网格尺寸 {bb:?} 与屏幕矩形 {expect:?} 差太多"
+            );
+        }
+        assert_eq!(
+            app.mesh_cache.borrow().builds,
+            1,
+            "四种视图旋转应命中同一份页面局部网格"
+        );
+        assert_eq!(app.mesh_cache.borrow().len(), 1);
+
+        // 改缩放要重建
+        app.scale = 2.0;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter().with_clip_rect(avail);
+            assert!(app.paint_cached_vector(&p, avail, 0, &shape, &style, Pt::default(), 77));
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.mesh_cache.borrow().builds, 2, "缩放变了应重建");
+
+        // 改样式也要重建
+        style.stroke = [1, 2, 3];
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter().with_clip_rect(avail);
+            assert!(app.paint_cached_vector(&p, avail, 0, &shape, &style, Pt::default(), 77));
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.mesh_cache.borrow().builds, 3, "样式变了应重建");
+    }
+
+    /// 带文字/图片/正片叠底/测量标签的形状不走矢量缓存（仍走原绘制路径）。
+    #[test]
+    fn mesh_cache_only_covers_vector_only_shapes() {
+        let mut style = Style::default();
+        let rect = Shape::Rect {
+            a: Pt::new(0.0, 0.0),
+            b: Pt::new(10.0, 10.0),
+        };
+        assert!(crate::app_mesh_cache::cacheable_shape(&rect, &style));
+        let text = Shape::Text {
+            pos: Pt::new(0.0, 0.0),
+            text: "x".into(),
+        };
+        assert!(!crate::app_mesh_cache::cacheable_shape(&text, &style));
+        let poly = Shape::Polygon {
+            points: vec![Pt::new(0.0, 0.0), Pt::new(10.0, 0.0), Pt::new(0.0, 10.0)],
+            bulges: vec![0.0, 0.0, 0.0],
+        };
+        style.show_measure = true;
+        assert!(!crate::app_mesh_cache::cacheable_shape(&poly, &style));
+        style.show_measure = false;
+        style.fill = Some([1, 2, 3]);
+        style.fill_blend = kurisupdf::annotations::BlendMode::Multiply;
+        assert!(!crate::app_mesh_cache::cacheable_shape(&poly, &style));
     }
 
     mod more_a;

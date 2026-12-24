@@ -153,134 +153,8 @@ impl PdfApp {
         self.snap_hint = snap_hit.map(|p| (page, p));
 
         // 手柄编辑：**任何工具下**都优先于绘制与加点。
-        if pressed {
-            // 新的一下：收掉上一次的候选列表（点列表本身不会走到这里）
-            self.pick_list = None;
-            self.pick_press = None;
-            if let Some(target) = self.pick_color {
-                let sampled = self
-                    .pdf_to_screen(page, pt, avail)
-                    .and_then(|sp| self.pick_color_at(page, sp, avail));
-                if let Some(c) = sampled {
-                    match target {
-                        PickTarget::Stroke => self.annot.style.stroke = [c.r(), c.g(), c.b()],
-                        PickTarget::Fill => {
-                            self.annot.style.fill = Some([c.r(), c.g(), c.b()]);
-                        }
-                    }
-                    self.annot.apply_style_to_selected();
-                    self.pick_color = None;
-                    self.toast(format!("已取色 #{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()));
-                    return true;
-                }
-            }
-            // 画图形时手柄不抢点击：否则吸附到顶点松手会变成拖顶点，端点落不下去。
-            let drawing_geom = self.annot.tool.is_drag()
-                || self.annot.tool.is_multi_point()
-                || matches!(
-                    self.annot.tool,
-                    Tool::MeasureAngle | Tool::MeasureRadius | Tool::MeasureCoord
-                );
-            let label_hit = self.annot.selected.and_then(|id| {
-                let a = self.annot.get(id)?;
-                if a.page != page {
-                    return None;
-                }
-                let (c, px) = self.measure_label_box(a, avail)?;
-                let box_r =
-                    egui::Rect::from_center_size(c, egui::vec2((px * 8.0).max(40.0), px * 1.4));
-                let sp = self.pdf_to_screen(page, pt, avail)?;
-                box_r.contains(sp).then_some((id, a.label_off))
-            });
-            let drawing_geom_handles = !drawing_geom;
-            if let Some((id, start_off)) = label_hit.filter(|_| drawing_geom_handles) {
-                self.begin_edit();
-                self.drag = Some(DragState {
-                    kind: DragKind::LabelMove {
-                        id,
-                        start_off,
-                        start_pt: pt,
-                    },
-                });
-                return true;
-            }
-            // 0.5) 旋转手柄（最外层，优先级最高）
-            let up = 26.0 / self.scale.max(1e-6);
-            if let Some((id, hp)) = self.annot.rotation_handle(page, up).filter(|_| drawing_geom_handles) {
-                if hp.dist(&pt) <= tol * 1.6 {
-                    self.begin_edit();
-                    let (base_ang, base_rot) = match self.annot.get(id) {
-                        Some(a) => {
-                            let c = a.center();
-                            ((pt.y - c.y).atan2(pt.x - c.x), a.rot)
-                        }
-                        None => (0.0, 0.0),
-                    };
-                    self.drag = Some(DragState {
-                        kind: DragKind::Rotate {
-                            id,
-                            base_ang,
-                            base_rot,
-                        },
-                    });
-                    return true;
-                }
-            }
-            if let Some((id, idx)) = self
-                .annot
-                .hit_control_point(page, pt, tol)
-                .filter(|_| drawing_geom_handles)
-            {
-                self.begin_edit();
-                self.annot.sub = SubSel::Vertex(idx);
-                self.drag = Some(DragState {
-                    kind: DragKind::Vertex { id, idx },
-                });
-                return true;
-            }
-            // 边中点手柄：直线边单击插点，弧线边拖动调曲率。
-            if let Some((id, edge, curved)) = self
-                .annot
-                .hit_edge_midpoint(page, pt, tol)
-                .filter(|_| drawing_geom_handles)
-            {
-                self.annot.selected = Some(id);
-                self.annot.sub = SubSel::Edge(edge);
-                if curved {
-                    self.begin_edit();
-                    self.drag = Some(DragState {
-                        kind: DragKind::EdgeBulge { id, edge },
-                    });
-                } else {
-                    self.begin_edit();
-                    if let Some(a) = self.annot.get_mut(id) {
-                        if let Some(new_idx) = a.shape.insert_vertex_on_edge(edge) {
-                            self.annot.sub = SubSel::Vertex(new_idx);
-                        }
-                    }
-                }
-                return true;
-            }
-            if let Some(id) = self
-                .annot
-                .hit_arc_handle(page, pt, tol)
-                .filter(|_| drawing_geom_handles)
-            {
-                self.begin_edit();
-                self.drag = Some(DragState {
-                    kind: DragKind::Arc { id },
-                });
-                return true;
-            }
-            if let Some((id, edge)) = self
-                .annot
-                .hit_edge_line(page, pt, tol)
-                .filter(|_| drawing_geom_handles)
-            {
-                self.annot.selected = Some(id);
-                self.annot.sub = SubSel::Edge(edge);
-                return true;
-            }
+        if pressed && self.try_pressed_handles(page, pt, avail, tol) {
+            return true;
         }
         if down {
             if let Some(drag) = &self.drag {
@@ -779,6 +653,191 @@ impl PdfApp {
             self.drag = None;
         }
         false
+    }
+
+    /// 按下时按优先级处理取色与编辑手柄；命中返回 true（调用方直接吸收本次左键）。
+    fn try_pressed_handles(
+        &mut self,
+        page: usize,
+        pt: Pt,
+        avail: egui::Rect,
+        tol: f32,
+    ) -> bool {
+        // 新的一下：收掉上一次的候选列表（点列表本身不会走到这里）
+        self.pick_list = None;
+        self.pick_press = None;
+        if self.try_pick_color(page, pt, avail) {
+            return true;
+        }
+        // 画图形时手柄不抢点击：否则吸附到顶点松手会变成拖顶点，端点落不下去。
+        let drawing_geom = self.annot.tool.is_drag()
+            || self.annot.tool.is_multi_point()
+            || matches!(
+                self.annot.tool,
+                Tool::MeasureAngle | Tool::MeasureRadius | Tool::MeasureCoord
+            );
+        if drawing_geom {
+            return false;
+        }
+        // 0) 测量文字拖动
+        if self.try_label_drag(page, pt, avail) {
+            return true;
+        }
+        // 0.5) 旋转手柄（最外层，优先级最高）
+        let up = 26.0 / self.scale.max(1e-6);
+        if self.try_rotate_handle(page, pt, tol, up) {
+            return true;
+        }
+        // 1) 顶点手柄
+        if self.try_vertex_handle(page, pt, tol) {
+            return true;
+        }
+        // 2) 边中点
+        if self.try_edge_midpoint_handle(page, pt, tol) {
+            return true;
+        }
+        // 3) 线段弧高
+        if self.try_arc_handle(page, pt, tol) {
+            return true;
+        }
+        // 4) 边线
+        if self.try_edge_line_handle(page, pt, tol) {
+            return true;
+        }
+        false
+    }
+
+    fn try_pick_color(&mut self, page: usize, pt: Pt, avail: egui::Rect) -> bool {
+        let Some(target) = self.pick_color else {
+            return false;
+        };
+        let sampled = self
+            .pdf_to_screen(page, pt, avail)
+            .and_then(|sp| self.pick_color_at(page, sp, avail));
+        let Some(c) = sampled else {
+            return false;
+        };
+        match target {
+            PickTarget::Stroke => self.annot.style.stroke = [c.r(), c.g(), c.b()],
+            PickTarget::Fill => {
+                self.annot.style.fill = Some([c.r(), c.g(), c.b()]);
+            }
+        }
+        self.annot.apply_style_to_selected();
+        self.pick_color = None;
+        self.toast(format!("已取色 #{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()));
+        true
+    }
+
+    /// 0) 测量文字拖动。
+    fn try_label_drag(&mut self, page: usize, pt: Pt, avail: egui::Rect) -> bool {
+        let label_hit = self.annot.selected.and_then(|id| {
+            let a = self.annot.get(id)?;
+            if a.page != page {
+                return None;
+            }
+            let (c, px) = self.measure_label_box(a, avail)?;
+            let box_r =
+                egui::Rect::from_center_size(c, egui::vec2((px * 8.0).max(40.0), px * 1.4));
+            let sp = self.pdf_to_screen(page, pt, avail)?;
+            box_r.contains(sp).then_some((id, a.label_off))
+        });
+        let Some((id, start_off)) = label_hit else {
+            return false;
+        };
+        self.begin_edit();
+        self.drag = Some(DragState {
+            kind: DragKind::LabelMove {
+                id,
+                start_off,
+                start_pt: pt,
+            },
+        });
+        true
+    }
+
+    /// 0.5) 旋转手柄（最外层，优先级最高）。
+    fn try_rotate_handle(&mut self, page: usize, pt: Pt, tol: f32, up: f32) -> bool {
+        let Some((id, hp)) = self.annot.rotation_handle(page, up) else {
+            return false;
+        };
+        if hp.dist(&pt) > tol * 1.6 {
+            return false;
+        }
+        self.begin_edit();
+        let (base_ang, base_rot) = match self.annot.get(id) {
+            Some(a) => {
+                let c = a.center();
+                ((pt.y - c.y).atan2(pt.x - c.x), a.rot)
+            }
+            None => (0.0, 0.0),
+        };
+        self.drag = Some(DragState {
+            kind: DragKind::Rotate {
+                id,
+                base_ang,
+                base_rot,
+            },
+        });
+        true
+    }
+
+    /// 1) 顶点手柄。
+    fn try_vertex_handle(&mut self, page: usize, pt: Pt, tol: f32) -> bool {
+        let Some((id, idx)) = self.annot.hit_control_point(page, pt, tol) else {
+            return false;
+        };
+        self.begin_edit();
+        self.annot.sub = SubSel::Vertex(idx);
+        self.drag = Some(DragState {
+            kind: DragKind::Vertex { id, idx },
+        });
+        true
+    }
+
+    /// 2) 边中点手柄：直线边单击插点，弧线边拖动调曲率。
+    fn try_edge_midpoint_handle(&mut self, page: usize, pt: Pt, tol: f32) -> bool {
+        let Some((id, edge, curved)) = self.annot.hit_edge_midpoint(page, pt, tol) else {
+            return false;
+        };
+        self.annot.selected = Some(id);
+        self.annot.sub = SubSel::Edge(edge);
+        if curved {
+            self.begin_edit();
+            self.drag = Some(DragState {
+                kind: DragKind::EdgeBulge { id, edge },
+            });
+        } else {
+            self.begin_edit();
+            if let Some(a) = self.annot.get_mut(id) {
+                if let Some(new_idx) = a.shape.insert_vertex_on_edge(edge) {
+                    self.annot.sub = SubSel::Vertex(new_idx);
+                }
+            }
+        }
+        true
+    }
+
+    /// 3) 线段弧高。
+    fn try_arc_handle(&mut self, page: usize, pt: Pt, tol: f32) -> bool {
+        let Some(id) = self.annot.hit_arc_handle(page, pt, tol) else {
+            return false;
+        };
+        self.begin_edit();
+        self.drag = Some(DragState {
+            kind: DragKind::Arc { id },
+        });
+        true
+    }
+
+    /// 4) 边线。
+    fn try_edge_line_handle(&mut self, page: usize, pt: Pt, tol: f32) -> bool {
+        let Some((id, edge)) = self.annot.hit_edge_line(page, pt, tol) else {
+            return false;
+        };
+        self.annot.selected = Some(id);
+        self.annot.sub = SubSel::Edge(edge);
+        true
     }
 
     /// 角度/半径三点选完后落成标注：角度第1下顶点、第2/3下两边；半径三点定圆。
