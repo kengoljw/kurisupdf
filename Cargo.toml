@@ -26,7 +26,7 @@ rfd = "0.18"
 # 图像处理（阶段5像素吸附用；阶段0仅依赖）
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # 写回 PDF 的底层对象库（阶段4/5用；阶段0先声明）
-lopdf = "0.47"
+lopdf = "0.48"
 lyon_tessellation = "1.0.23"
 lyon_path = "1.0.19"
 serde = { version = "1.0.229", features = ["derive"] }
