@@ -12,7 +12,7 @@
 |---|---|---|
 | R4-4 | `push_undo` 快照旁存结构哈希（`UndoSnap { state, hash }`），栈顶比对不再重算 | `cargo test` 全绿 |
 | R4-5 | 删除 3 处死代码：`geometry::has_self_intersection`、`AnnotStore::load_from_pdf`、`LineStyle::supports_cloud`（原清单第 4 处 `autosave_tick_legacy` 上游已移除） | 编译零警告 |
-| R4-6 | bin 不再重复声明 `icons`/`icons_data`/`theme`，改为 `pub(crate) use kurisupdf::…`；测试数 321 → 306（去掉重复跑的 15 个） | `cargo test` |
+| R4-6 | bin 不再重复声明 `icons`/`icons_data`/`theme`，改为 `pub(crate) use kurisupdf::…`；测试数 321 → 315（R4-6 去掉 bin 内重复编译的 7 个测试，另新增 1 个视口裁剪测试） | `cargo test` |
 | R4-7 | `img_tex` 改为 `HashMap<String, HashMap<bool, TextureHandle>>`，按 `&str` 查；新增 `icons::on_hover_text_lazy`，sidebar / 标签页 hover 文本延迟到真正悬停再生成 | `cargo test` |
 | R4-9 | `app_paint` 每帧路径 3 处 `sample_arc` 改为 `for_each_arc_pt`（无分配） | `cargo test` |
 | R4-10 | CSV 导出抽 `measure_value`，面积/长度各只算一次 | `cargo test` |

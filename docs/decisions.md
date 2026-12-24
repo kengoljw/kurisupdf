@@ -302,3 +302,15 @@
 ## 64. 拖入打开首屏提速：先交渲染再扫标注
 - 根因：`open_pdf` 旧顺序为「扫 PDF 自带标注 → 提交首屏渲染」，两者串行。`read_annot_info` 用 lopdf 把整份 PDF 再解一遍（200 页带标注 212ms，40 页 32ms），且都在 UI 线程，拖入大图纸时首屏要等「标注扫描 + 整页渲染」。
 - 改动：先 `request_render()` 把首屏交给后台渲染线程，再 `scan_page_annots(&doc,0)`；两者并行，首屏 ≈ max(渲染, 标注扫描) 而非两者之和。实测 200 页带标注文件首屏 388ms→268ms；无标注图纸本就即时返回，不受影响。
+
+## 65. R-4 重构：低风险单点项 + 视口裁剪
+
+- R4-4：`push_undo` 的快照连同结构哈希一起存（`UndoSnap { state, hash }`），与栈顶比对时不再重算一次 `structural_hash`。
+- R4-5：删掉 3 处各只出现一次的过期实现：`geometry::has_self_intersection`、`AnnotStore::load_from_pdf`、`LineStyle::supports_cloud`（原清单里的 `autosave_tick_legacy` 上游已不存在）。
+- R4-6：bin 不再重复 `mod icons/icons_data/theme`，改 `pub(crate) use kurisupdf::{icons, theme}`，去掉重复编译与重复跑的 7 个测试（测试数 321→315）。
+- R4-7：`img_tex` 改为 `HashMap<String, HashMap<bool, TextureHandle>>`，按 `&str` 查、不再每帧 clone；新增 `icons::on_hover_text_lazy`，侧栏/标签页 hover 文案延迟到实际悬停时才 `format!`。
+- R4-9：`app_paint` 每帧路径的 3 处 `sample_arc` 改为 `for_each_arc_pt`（无分配）。
+- R4-10：CSV 导出抽出 `measure_value`，面积/长度各只算一次。
+- R4-12：`draw_annotations` 增加保守视口裁剪——`annotation_hull` 取控制点 + 弧控制点（`Shape::arc_ctrl`）包围盒，`annotation_visible` 依次套用标注旋转与视图旋转后与视口求交，外扩 64px 余量；选中/多选标注永不裁；未改几何、未改渲染。
+- 未做（记在 `docs/refactor-r4-remaining.md`）：R4-2+R4-11（页面坐标 mesh 缓存，风险高，需真机比对 AA/羽化）、R4-3（拆 `handle_annotation_input` 752 行）。
+- 另注：原清单标「已完成」的 R4-1（`user_hash` 改修订号）在本仓库代码里并不存在（`user_hash` 仍是每帧 FNV 全量计算），本轮未在范围内。
