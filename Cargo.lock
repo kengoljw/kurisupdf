@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "kurisupdf"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "aes",
  "cbc",
