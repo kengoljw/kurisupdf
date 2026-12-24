@@ -38,7 +38,7 @@ tar xzf /tmp/pdfium-win-x64.tgz -C lib/
 ```bash
 cargo build             # debug：命令行子系统（日志/输出可见）
 cargo build --release   # 发布：GUI 子系统（双击不弹黑框）
-cargo test              # 315 个测试（含 9 个 #[ignore]，无 pdfium.dll 时默认不跑）
+cargo test              # 320 个测试（含 9 个 #[ignore]，无 pdfium.dll 时默认不跑）
 ```
 
 子系统区别只有一个属性（`src/main.rs` 顶部）：
