@@ -419,6 +419,9 @@ pub struct Style {
     /// 文字下划线（FreeText 无此属性，写回时需生成外观流）。
     #[serde(default)]
     pub text_underline: bool,
+    /// 直排文字（竖排）：文字从上到下、列从右到左。
+    #[serde(default)]
+    pub text_vertical: bool,
     /// 行距倍数（1.0 = 单倍）。
     #[serde(default = "default_line_spacing")]
     pub line_spacing: f32,
@@ -462,6 +465,7 @@ impl Default for Style {
             seq: true,
             text_underline: false,
             line_spacing: default_line_spacing(),
+            text_vertical: false,
             text_frame: false,
             text_font: TextFont::Sans,
             len_meters: false,

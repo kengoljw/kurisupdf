@@ -183,6 +183,7 @@ impl PdfApp {
                 None,
                 a.rot,
                 a.label_off,
+                &a.symbol_texts,
                 Some(a.id),
             );
             if !a.from_pdf && !a.content.is_empty() && !matches!(a.shape, Shape::Text { .. }) {
@@ -240,22 +241,48 @@ impl PdfApp {
                     }
                 }
             }
-            let mut preview = draft.style.clone();
-            preview.opacity = 150;
-            preview.line_style = LineStyle::Dashed;
-            self.paint_shape(
-                painter,
-                avail,
-                draft.page,
-                &draft.shape,
-                &preview,
-                None,
-                false,
-                None,
-                0.0,
-                Pt::default(),
-                None,
-            );
+            let waiting_label = match &draft.shape {
+                Shape::Label { anchor, elbow: None, .. } => Some(*anchor),
+                _ => None,
+            };
+            if let Some(anchor) = waiting_label {
+                // 标签第一次点击：只画出引线起点（及到鼠标的橡皮筋），不提前显示文字框。
+                let sa = self.pdf_to_screen(draft.page, anchor, avail);
+                if let Some(sa) = sa {
+                    let orange = egui::Color32::from_rgba_unmultiplied(255, 140, 0, 230);
+                    painter.circle_filled(sa, 4.0, orange);
+                    painter.circle_stroke(
+                        sa,
+                        7.0,
+                        egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(255, 140, 0, 150)),
+                    );
+                    if let Some((mpage, mpt)) = mouse_pdf {
+                        if mpage == draft.page {
+                            if let Some(sm) = self.pdf_to_screen(draft.page, mpt, avail) {
+                                paint_dashed(painter, vec![sa, sm], 1.5, orange, (5.0, 4.0));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut preview = draft.style.clone();
+                preview.opacity = 150;
+                preview.line_style = LineStyle::Dashed;
+                self.paint_shape(
+                    painter,
+                    avail,
+                    draft.page,
+                    &draft.shape,
+                    &preview,
+                    None,
+                    false,
+                    None,
+                    0.0,
+                    Pt::default(),
+                    &[],
+                    None,
+                );
+            }
         }
 
         if let Some(id) = self.annot.selected {
@@ -445,6 +472,7 @@ impl PdfApp {
         _zoom_hint: Option<f32>,
         rot: f32,
         label_off: Pt,
+        symbol_texts: &[String],
         cache_id: Option<u64>,
     ) {
         let color = self.stroke_color(style);
@@ -547,7 +575,12 @@ impl PdfApp {
                             paint_path(screen, false);
                         }
                     }
-                    for (pos, text, size) in def.place_texts(*a, *b, rot) {
+                    for (i, (pos, text, size)) in def.place_texts(*a, *b, rot).into_iter().enumerate() {
+                        let text = symbol_texts
+                            .get(i)
+                            .filter(|t| !t.is_empty())
+                            .cloned()
+                            .unwrap_or(text);
                         if let Some(sp) = conv(pos) {
                             painter.text(
                                 sp,
@@ -643,16 +676,29 @@ impl PdfApp {
                     }
                 }
             }
-            Shape::Label { pos, anchor, text } => {
+            Shape::Label { pos, anchor, text, elbow } => {
                 if let (Some(sp), Some(sa)) = (conv(*pos), conv(*anchor)) {
                     let shown = seq.map(|n| format!("{}{}", self.annot.seq.format.render(n), text));
                     let galley = self
                         .layout_text(painter, shown.as_deref().unwrap_or(text), style, color);
                     let pad = egui::vec2(6.0, 3.0);
                     let box_rect = egui::Rect::from_min_size(sp, galley.size() + pad * 2.0);
-                    // 引线从文字框边沿横/竖直肩段再斜指落点，避免斜插进字里。
+                    // 两次点击的标签：从文字框边沿水平连到第二次点击的 elbow，再斜指 anchor。
                     let shoulder = (self.font_px(style) * 1.2).clamp(10.0, 30.0);
-                    let leader = label_leader(box_rect, sa, shoulder);
+                    let leader = if let Some(el) = elbow {
+                        if let Some(se) = conv(*el) {
+                            let right = anchor.x <= el.x;
+                            let pin = egui::pos2(
+                                if right { box_rect.left() } else { box_rect.right() },
+                                se.y,
+                            );
+                            vec![pin, se, sa]
+                        } else {
+                            label_leader(box_rect, sa, shoulder)
+                        }
+                    } else {
+                        label_leader(box_rect, sa, shoulder)
+                    };
                     let elbow = leader[leader.len() - 2];
                     paint_path(leader, false);
                     match style.label_anchor {
@@ -938,6 +984,29 @@ impl PdfApp {
         style: &Style,
         color: egui::Color32,
     ) {
+        // 直排文字（竖排）：每个字符按 90° 顺时针旋转，从上向下堆叠，列从右到左。
+        if style.text_vertical {
+            let px = self.font_px(style);
+            let mut cy = pos.y;
+            let mut cx = pos.x;
+            for ch in text.chars() {
+                let s = ch.to_string();
+                let galley = self.layout_text(painter, &s, style, color);
+                let w = galley.size().x;
+                let h = galley.size().y;
+                let dx = match style.text_align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => -w * 0.5,
+                    TextAlign::Right => -w,
+                };
+                let p = egui::pos2(cx + dx, cy);
+                painter.galley(p, galley.clone(), color);
+                cy += h.max(px);
+                cx += 2.0; // 列间距
+            }
+            return;
+        }
+
         let galley = self.layout_text(painter, text, style, color);
         let w = galley.size().x;
         let dx = match style.text_align {

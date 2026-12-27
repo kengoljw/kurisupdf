@@ -61,7 +61,9 @@ impl PdfApp {
                     self.close_save_rx = None;
                     self.close_save_slot = None;
                     if let Some(w) = w {
-                        let _ = std::fs::remove_file(&w.temp);
+                        if let Some(t) = &w.temp {
+                                let _ = std::fs::remove_file(t);
+                            }
                     }
                     self.saved_hash = self.annot.user_hash();
                     self.save_dirty = None;
@@ -161,13 +163,22 @@ impl PdfApp {
             ctx.request_repaint();
         }
         // 等锁重试：打开文件 / 页面编辑后的视图重载；绝不在 UI 线程等 PDFium 锁。
-        if let Some((path, pwd)) = self.pending_view_reload.take() {
-            self.load_view_from(&path, pwd.as_deref(), &ctx);
+        if let Some(reload) = self.pending_view_reload.take() {
+            match reload {
+                crate::ViewReload::File(path, pwd) => {
+                    self.load_view_from(&path, pwd.as_deref(), &ctx);
+                }
+                crate::ViewReload::Memory(bytes) => {
+                    self.load_view_from_bytes(bytes, &ctx);
+                }
+            }
         }
         if let Some(path) = self.pending_replace_base.take() {
             self.replace_base(&path, &ctx);
         }
-        if let Some(path) = self.pending_open.take() {
+        if let Some((bytes, title)) = self.pending_open_mem.take() {
+            self.open_pdf_bytes(bytes, title, &ctx);
+        } else if let Some(path) = self.pending_open.take() {
             self.open_pdf(&path, &ctx);
         } else if let Some(path) = self.pending_open_queue.pop_front() {
             self.open_in_tab(&path, &ctx);
@@ -528,6 +539,7 @@ impl PdfApp {
         self.text_editor_window(&ctx);
         self.calib_window(&ctx);
         self.symbols_window(&ctx);
+        self.search_results_window(&ctx);
         self.stamps_window(&ctx);
         self.forms_window(&ctx);
         self.compare_window(&ctx);
@@ -982,22 +994,28 @@ impl PdfApp {
         }
         let (enter, shift) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
         if enter {
-            let target = if let Some(hit) = self.search.next_hit(!shift) {
-                Some((hit.page, hit.rect))
-            } else {
-                None
-            };
-            if let Some((page, rect)) = target {
-                self.page_index = page;
-                if self.continuous_mode {
-                    let tops = self.page_tops();
-                    let page_top = tops.get(page).copied().unwrap_or(0.0);
-                    let hit_y = (self.page_dims[page].1 - rect.max.y) * self.scale;
-                    self.scroll_y = (page_top + hit_y - self.last_viewport.height() * 0.4).max(0.0);
-                }
-                ctx.request_repaint();
+            if self.search.next_hit(!shift).is_some() {
+                let idx = self.search.current_hit;
+                self.jump_to_search_hit(idx, ctx);
             }
         }
+    }
+
+    /// 跳到第 idx 个搜索结果（设置当前页 + 连续模式滚动到命中处）。
+    pub(crate) fn jump_to_search_hit(&mut self, idx: usize, ctx: &egui::Context) {
+        let Some(hit) = self.search.hits.get(idx) else {
+            return;
+        };
+        let (page, rect) = (hit.page, hit.rect);
+        self.search.current_hit = idx;
+        self.page_index = page;
+        if self.continuous_mode {
+            let tops = self.page_tops();
+            let page_top = tops.get(page).copied().unwrap_or(0.0);
+            let hit_y = (self.page_dims[page].1 - rect.max.y) * self.scale;
+            self.scroll_y = (page_top + hit_y - self.last_viewport.height() * 0.4).max(0.0);
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -1005,15 +1023,23 @@ impl Drop for PdfApp {
     fn drop(&mut self) {
         // 退出时清掉临时镜像（工作副本的显示副本，不是用户文件）
         if let Some(w) = self.working.take() {
-            let _ = std::fs::remove_file(&w.temp);
+            if let Some(t) = &w.temp {
+                                let _ = std::fs::remove_file(t);
+                            }
         }
         for t in self.tabs.drain(..) {
+            if let Some(p) = t.path {
+                crate::app_files::remove_untitled_temp(&p);
+            }
             if let Some(st) = t.state {
                 if let Some(w) = st.working {
-                    let _ = std::fs::remove_file(&w.temp);
+                    if let Some(t) = &w.temp {
+                                let _ = std::fs::remove_file(t);
+                            }
                 }
             }
         }
+        crate::app_files::cleanup_newpdf_temps_for_pid(std::process::id());
     }
 }
 

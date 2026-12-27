@@ -13,7 +13,7 @@ use kurisupdf::textlayer::{FoldedText, PageText};
 pub struct SearchHit {
     pub page: usize,
     pub rect: egui::Rect, // PDF 坐标系（点）
-    pub _context: String,
+    pub context: String,
 }
 
 /// 搜索状态。
@@ -268,12 +268,12 @@ impl PageLayer {
         }
     }
 
-    /// 搜这一页；不区分大小写时第一次顺手折好整页，之后同页再搜直接用。
-    fn search(&mut self, query: &str, ci: bool) -> Vec<[f32; 4]> {
+    /// 搜这一页，附带命中处上下文摘要；不区分大小写时第一次顺手折好整页。
+    fn search_with_context(&mut self, query: &str, ci: bool) -> Vec<([f32; 4], String)> {
         if ci && self.folded.is_none() && !self.text.is_empty() {
             self.folded = Some(self.text.fold());
         }
-        self.text.search_in(query, ci, self.folded.as_ref())
+        self.text.search_with_context(query, ci, self.folded.as_ref())
     }
 }
 
@@ -312,7 +312,7 @@ fn search_layers(layers: &mut [Option<PageLayer>], query: &str, ci: bool) -> Vec
     let mut hits = Vec::new();
     for (page, layer) in layers.iter_mut().enumerate() {
         if let Some(pl) = layer {
-            for b in pl.search(query, ci) {
+            for (b, context) in pl.search_with_context(query, ci) {
                 // `b` 是 [left, top, right, bottom]，PDF y 向上；
                 // egui::Rect 要求 min≤max，故 min.y 取 bottom、max.y 取 top。
                 hits.push(SearchHit {
@@ -321,7 +321,7 @@ fn search_layers(layers: &mut [Option<PageLayer>], query: &str, ci: bool) -> Vec
                         egui::pos2(b[0], b[3]),
                         egui::pos2(b[2], b[1]),
                     ),
-                    _context: String::new(),
+                    context,
                 });
             }
         }

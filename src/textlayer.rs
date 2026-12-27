@@ -23,9 +23,9 @@ fn fold_chars(s: &str) -> String {
         .collect()
 }
 
-/// 在 `hay` 里按非重叠顺序找 `needle`，返回每处合并后的盒子。
+/// 在 `hay` 里按非重叠顺序找 `needle`，返回每处合并后的盒子与命中起始字符下标。
 /// 用 `str::find` 按字节定位；UTF-8 自同步，命中处必在字符边界，再换成字符下标。
-fn scan(hay: &str, needle: &str, boxes: &[[f32; 4]]) -> Vec<[f32; 4]> {
+fn scan_positions(hay: &str, needle: &str, boxes: &[[f32; 4]]) -> Vec<([f32; 4], usize)> {
     let mut out = Vec::new();
     if needle.is_empty() {
         return out;
@@ -53,13 +53,44 @@ fn scan(hay: &str, needle: &str, boxes: &[[f32; 4]]) -> Vec<[f32; 4]> {
         }
         // 有实际盒子的才算命中
         if l.is_finite() && l < r && b < t {
-            out.push([l, t, r, b]);
+            out.push(([l, t, r, b], ci));
         }
         // 非重叠：下一轮从命中之后继续
         from = start + needle.len();
         chars_before = ci + n;
     }
     out
+}
+
+/// 命中处前后各取若干字符拼成摘要，空白折叠成单个空格。
+pub fn context_snippet(chars: &str, start: usize, len: usize, radius: usize) -> String {
+    let all: Vec<char> = chars.chars().collect();
+    if all.is_empty() {
+        return String::new();
+    }
+    let end = start.saturating_add(len).min(all.len());
+    let from = start.saturating_sub(radius);
+    let to = end.saturating_add(radius).min(all.len());
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    let mut prev_ws = false;
+    for &c in &all[from..to] {
+        if c.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+            }
+            prev_ws = true;
+        } else {
+            out.push(c);
+            prev_ws = false;
+        }
+    }
+    if to < all.len() {
+        out.push('…');
+    }
+    out.trim().to_string()
 }
 
 impl PageText {
@@ -86,12 +117,24 @@ impl PageText {
         case_insensitive: bool,
         folded: Option<&FoldedText>,
     ) -> Vec<[f32; 4]> {
+        self.search_positions(q, case_insensitive, folded)
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect()
+    }
+
+    fn search_positions(
+        &self,
+        q: &str,
+        case_insensitive: bool,
+        folded: Option<&FoldedText>,
+    ) -> Vec<([f32; 4], usize)> {
         let q = q.trim();
         if q.is_empty() || self.chars.is_empty() {
             return Vec::new();
         }
         if !case_insensitive {
-            return scan(self.chars.as_str(), q, &self.boxes);
+            return scan_positions(self.chars.as_str(), q, &self.boxes);
         }
         let needle = fold_chars(q);
         let own;
@@ -102,7 +145,21 @@ impl PageText {
                 own.as_str()
             }
         };
-        scan(hay, &needle, &self.boxes)
+        scan_positions(hay, &needle, &self.boxes)
+    }
+
+    /// 搜索并返回每处命中带上下文的摘要（跨页结果面板用）。
+    pub fn search_with_context(
+        &self,
+        q: &str,
+        case_insensitive: bool,
+        folded: Option<&FoldedText>,
+    ) -> Vec<([f32; 4], String)> {
+        let n = q.trim().chars().count();
+        self.search_positions(q, case_insensitive, folded)
+            .into_iter()
+            .map(|(b, ci)| (b, context_snippet(&self.chars, ci, n, 14)))
+            .collect()
     }
 }
 

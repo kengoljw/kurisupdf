@@ -1698,11 +1698,12 @@ dependencies = [
 
 [[package]]
 name = "kurisupdf"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "aes",
  "cbc",
  "eframe",
+ "flate2",
  "image",
  "lopdf",
  "lyon_path",

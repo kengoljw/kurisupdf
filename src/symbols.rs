@@ -82,6 +82,19 @@ fn default_text_ratio() -> f32 {
     0.12
 }
 
+fn rect_pts(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<(f32, f32)> {
+    vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+}
+
+fn circle_pts(cx: f32, cy: f32, r: f32, n: usize) -> Vec<(f32, f32)> {
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / n as f32 * std::f32::consts::TAU;
+            (cx + r * t.cos(), cy + r * t.sin())
+        })
+        .collect()
+}
+
 /// 校验并规范化符号 id：仅允许字母/数字/-/_，长度 1–64。
 pub fn sanitize_id(id: &str) -> Result<&str, String> {
     let id = id.trim();
@@ -119,6 +132,35 @@ impl SymbolDef {
                 | SymbolCategory::Sanitary
                 | SymbolCategory::Furniture
         )
+    }
+
+    /// GB/T 50001 按图幅选字高（纸面毫米）：A4/A3 用 3.5，A2/A1 用 5，A0 用 7；
+    /// 超 A0 的大幅面按短边相对 A0 等比放大。
+    pub fn gb_text_mm_for_page(page_w_pt: f32, page_h_pt: f32) -> f32 {
+        let short_mm = page_w_pt.min(page_h_pt) * 25.4 / 72.0;
+        if short_mm <= 297.5 {
+            3.5
+        } else if short_mm <= 594.5 {
+            5.0
+        } else if short_mm <= 841.5 {
+            7.0
+        } else {
+            (7.0 * short_mm / 841.0).min(40.0)
+        }
+    }
+
+    /// 按当前图幅自动给出符号的默认放置框 (宽, 高)，单位 PDF 点；无国标规则的符号返回 None。
+    pub fn auto_size_box(&self, page_w_pt: f32, page_h_pt: f32) -> Option<(f32, f32)> {
+        let natural_aspect = match self.id.as_str() {
+            // 源泉图例.dwg 标高块：总宽 14mm、总高 7.25mm（文字 3.5mm）
+            "yq-elevation" => 14.0 / 7.25,
+            _ => return None,
+        };
+        let text_ratio = self.texts.first()?.size_ratio.max(0.05);
+        let text_mm = Self::gb_text_mm_for_page(page_w_pt, page_h_pt);
+        let text_pt = text_mm * 72.0 / 25.4;
+        let box_h = text_pt / text_ratio;
+        Some((box_h * natural_aspect, box_h))
     }
 
     /// 把选中的标注抽成符号定义，归一化到 0..1（y 向上），同一符号可在任意尺寸使用。
@@ -291,6 +333,8 @@ impl SymbolDef {
 #[derive(Clone, Debug, Default)]
 pub struct SymbolLibrary {
     defs: Vec<SymbolDef>,
+    /// 用户符号来自哪个文件（用于导出/删除）；内置符号没有。
+    files: std::collections::HashMap<String, std::path::PathBuf>,
 }
 
 impl SymbolLibrary {
@@ -312,6 +356,54 @@ impl SymbolLibrary {
         }
         self.defs.push(def);
         true
+    }
+
+    /// 记下符号来自哪个文件（删除/导出时用）。
+    pub fn record_source(&mut self, id: &str, path: std::path::PathBuf) {
+        self.files.insert(id.to_owned(), path);
+    }
+
+    /// 用户符号的源文件；内置符号返回 None。
+    pub fn source_file(&self, id: &str) -> Option<&std::path::Path> {
+        self.files.get(id).map(|p| p.as_path())
+    }
+
+    /// 删除用户符号：从库中移除，并同步改/删 `symbols/` 里的源文件。
+    /// 内置符号拒绝删除（返回 Err）。
+    pub fn remove_symbol(&mut self, id: &str) -> Result<(), String> {
+        sanitize_id(id)?;
+        if self.get(id).is_none() {
+            return Err("符号不存在".into());
+        }
+        let Some(path) = self.files.remove(id) else {
+            return Err("内置符号不能删除".into());
+        };
+        self.defs.retain(|d| d.id != id);
+        if path.exists() {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(list) = serde_json::from_str::<Vec<SymbolDef>>(&text) {
+                let keep: Vec<SymbolDef> = list.into_iter().filter(|d| d.id != id).collect();
+                if keep.is_empty() {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    let out = serde_json::to_string_pretty(&keep)
+                        .map_err(|e| e.to_string())?;
+                    std::fs::write(&path, out).map_err(|e| format!("写符号文件失败：{e}"))?;
+                }
+            } else if let Ok(def) = serde_json::from_str::<SymbolDef>(&text) {
+                if def.id == id {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 把单个符号导出成 `.kurisu-symbol.json` 到指定路径。
+    pub fn export_to(&self, id: &str, path: &std::path::Path) -> Result<(), String> {
+        let def = self.get(id).ok_or_else(|| "符号不存在".to_string())?;
+        let text = serde_json::to_string_pretty(def).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| format!("导出失败：{e}"))
     }
 
     pub fn get(&self, id: &str) -> Option<&SymbolDef> {
@@ -373,12 +465,16 @@ impl SymbolLibrary {
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{path:?}: {e}"))?;
             if let Ok(list) = serde_json::from_str::<Vec<SymbolDef>>(&text) {
                 for d in list {
+                    let id = d.id.clone();
                     if self.add(d) {
+                        self.files.insert(id, path.clone());
                         n += 1;
                     }
                 }
             } else if let Ok(def) = serde_json::from_str::<SymbolDef>(&text) {
+                let id = def.id.clone();
                 if self.add(def) {
+                    self.files.insert(id, path.clone());
                     n += 1;
                 }
             } else {
@@ -400,12 +496,16 @@ impl SymbolLibrary {
         let mut n = 0;
         if let Ok(list) = serde_json::from_str::<Vec<SymbolDef>>(&text) {
             for d in list {
+                let id = d.id.clone();
                 if self.add(d) {
+                    self.files.insert(id, path.to_path_buf());
                     n += 1;
                 }
             }
         } else if let Ok(def) = serde_json::from_str::<SymbolDef>(&text) {
+            let id = def.id.clone();
             if self.add(def) {
+                self.files.insert(id, path.to_path_buf());
                 n += 1;
             }
         } else {
@@ -414,9 +514,19 @@ impl SymbolLibrary {
         Ok(n)
     }
 
-    /// 内置图例：门、窗。
+    /// 内置图例：门、窗、楼梯、洁具、家具、结构、索引符号、电气。
     pub fn builtin() -> Self {
         let mut lib = Self::new();
+        let arc = |cx: f32, cy: f32, r: f32, n: usize| -> Vec<(f32, f32)> {
+            (0..=n)
+                .map(|i| {
+                    let t = i as f32 / n as f32 * std::f32::consts::FRAC_PI_2;
+                    (cx + r * t.cos(), cy + r * t.sin())
+                })
+                .collect()
+        };
+
+        // ---- 门 ----
         lib.add(SymbolDef {
             id: "door-single".into(),
             name: "单开门".into(),
@@ -439,20 +549,502 @@ impl SymbolLibrary {
             texts: vec![],
         });
         lib.add(SymbolDef {
+            id: "door-double".into(),
+            name: "双开门".into(),
+            category: SymbolCategory::Door,
+            tags: vec!["门".into(), "双开".into(), "平开".into()],
+            paths: vec![
+                SymbolPath::line(vec![(0.0, 0.0), (0.0, 0.5)]),
+                SymbolPath::line(vec![(1.0, 0.0), (1.0, 0.5)]),
+                SymbolPath {
+                    points: arc(0.0, 0.0, 0.5, 12),
+                    closed: false,
+                    filled: false,
+                },
+                SymbolPath {
+                    points: arc(1.0, 0.0, 0.5, 12)
+                        .into_iter()
+                        .map(|(x, y)| (2.0 - x, y))
+                        .collect(),
+                    closed: false,
+                    filled: false,
+                },
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "door-sliding".into(),
+            name: "推拉门".into(),
+            category: SymbolCategory::Door,
+            tags: vec!["门".into(), "推拉".into(), "移门".into()],
+            paths: vec![
+                SymbolPath::line(vec![(0.0, 0.0), (1.0, 0.0)]),
+                SymbolPath::outline(rect_pts(0.0, 0.08, 0.56, 0.24), false),
+                SymbolPath::outline(rect_pts(0.44, 0.24, 1.0, 0.40), false),
+                SymbolPath::line(vec![(0.15, 0.62), (0.85, 0.62)]),
+                SymbolPath::line(vec![(0.85, 0.62), (0.72, 0.52)]),
+                SymbolPath::line(vec![(0.85, 0.62), (0.72, 0.72)]),
+            ],
+            texts: vec![],
+        });
+
+        // ---- 窗 ----
+        lib.add(SymbolDef {
             id: "window-double".into(),
             name: "双线窗".into(),
             category: SymbolCategory::Window,
             tags: vec!["窗".into()],
             paths: vec![
-                SymbolPath::outline(
-                    vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
-                    false,
-                ),
+                SymbolPath::outline(rect_pts(0.0, 0.0, 1.0, 1.0), false),
                 SymbolPath::line(vec![(0.0, 0.34), (1.0, 0.34)]),
                 SymbolPath::line(vec![(0.0, 0.66), (1.0, 0.66)]),
             ],
             texts: vec![],
         });
+        lib.add(SymbolDef {
+            id: "window-triple".into(),
+            name: "三线窗".into(),
+            category: SymbolCategory::Window,
+            tags: vec!["窗".into(), "多线窗".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.0, 0.0, 1.0, 1.0), false),
+                SymbolPath::line(vec![(0.0, 0.25), (1.0, 0.25)]),
+                SymbolPath::line(vec![(0.0, 0.50), (1.0, 0.50)]),
+                SymbolPath::line(vec![(0.0, 0.75), (1.0, 0.75)]),
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "window-sliding".into(),
+            name: "推拉窗".into(),
+            category: SymbolCategory::Window,
+            tags: vec!["窗".into(), "推拉".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.0, 0.0, 1.0, 1.0), false),
+                SymbolPath::outline(rect_pts(0.0, 0.12, 0.55, 0.88), false),
+                SymbolPath::outline(rect_pts(0.45, 0.12, 1.0, 0.88), false),
+            ],
+            texts: vec![],
+        });
+
+        // ---- 楼梯 ----
+        lib.add(SymbolDef {
+            id: "stair-straight".into(),
+            name: "直跑楼梯".into(),
+            category: SymbolCategory::Stair,
+            tags: vec!["楼梯".into(), "踏步".into()],
+            paths: {
+                let mut v = vec![
+                    SymbolPath::outline(rect_pts(0.0, 0.0, 1.0, 1.0), false),
+                    SymbolPath::line(vec![(0.5, 0.1), (0.5, 0.88)]),
+                    SymbolPath::line(vec![(0.5, 0.88), (0.4, 0.74)]),
+                    SymbolPath::line(vec![(0.5, 0.88), (0.6, 0.74)]),
+                ];
+                for i in 1..8 {
+                    let y = i as f32 / 8.0;
+                    v.push(SymbolPath::line(vec![(0.0, y), (1.0, y)]));
+                }
+                v
+            },
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "stair-l".into(),
+            name: "转角楼梯".into(),
+            category: SymbolCategory::Stair,
+            tags: vec!["楼梯".into(), "转角".into(), "L形".into()],
+            paths: {
+                let mut v = vec![
+                    SymbolPath::outline(rect_pts(0.0, 0.0, 1.0, 1.0), false),
+                    SymbolPath::line(vec![(0.5, 0.15), (0.5, 0.85)]),
+                    SymbolPath::line(vec![(0.5, 0.85), (0.38, 0.7)]),
+                    SymbolPath::line(vec![(0.5, 0.85), (0.62, 0.7)]),
+                ];
+                for i in 1..4 {
+                    let p = i as f32 / 4.0;
+                    v.push(SymbolPath::line(vec![(p, 0.0), (p, 0.5)]));
+                    v.push(SymbolPath::line(vec![(0.5, p), (1.0, p)]));
+                }
+                v
+            },
+            texts: vec![],
+        });
+
+        // ---- 洁具 ----
+        lib.add(SymbolDef {
+            id: "toilet".into(),
+            name: "坐便器".into(),
+            category: SymbolCategory::Sanitary,
+            tags: vec!["马桶".into(), "洁具".into(), "卫生间".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.18, 0.56, 0.82, 0.95), false),
+                SymbolPath::outline(circle_pts(0.5, 0.30, 0.28, 16), false),
+                SymbolPath::outline(circle_pts(0.5, 0.30, 0.17, 16), false),
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "sink".into(),
+            name: "洗手盆".into(),
+            category: SymbolCategory::Sanitary,
+            tags: vec!["面盆".into(), "洁具".into(), "卫生间".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.05, 0.05, 0.95, 0.76), false),
+                SymbolPath::outline(circle_pts(0.5, 0.38, 0.30, 16), false),
+                SymbolPath::outline(circle_pts(0.5, 0.38, 0.05, 8), true),
+                SymbolPath::line(vec![(0.5, 0.76), (0.5, 0.92)]),
+                SymbolPath::line(vec![(0.40, 0.92), (0.60, 0.92)]),
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "bathtub".into(),
+            name: "浴缸".into(),
+            category: SymbolCategory::Sanitary,
+            tags: vec!["浴盆".into(), "洁具".into(), "卫生间".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.0, 0.0, 1.0, 1.0), false),
+                SymbolPath::outline(rect_pts(0.08, 0.12, 0.92, 0.86), false),
+                SymbolPath::outline(circle_pts(0.84, 0.5, 0.04, 8), true),
+                SymbolPath::line(vec![(0.15, 0.92), (0.15, 1.0)]),
+                SymbolPath::line(vec![(0.15, 1.0), (0.35, 1.0)]),
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "shower".into(),
+            name: "淋浴".into(),
+            category: SymbolCategory::Sanitary,
+            tags: vec!["花洒".into(), "淋浴间".into(), "卫生间".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.0, 0.0, 1.0, 1.0), false),
+                SymbolPath::outline(rect_pts(0.1, 0.1, 0.9, 0.9), false),
+                SymbolPath::outline(circle_pts(0.5, 0.5, 0.12, 10), false),
+                SymbolPath::line(vec![(0.1, 0.1), (0.9, 0.9)]),
+                SymbolPath::line(vec![(0.1, 0.9), (0.9, 0.1)]),
+            ],
+            texts: vec![],
+        });
+
+        // ---- 家具 ----
+        lib.add(SymbolDef {
+            id: "desk".into(),
+            name: "书桌".into(),
+            category: SymbolCategory::Furniture,
+            tags: vec!["桌".into(), "家具".into(), "办公".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.0, 0.22, 1.0, 0.8), false),
+                SymbolPath::line(vec![(0.0, 0.22), (0.0, 0.0)]),
+                SymbolPath::line(vec![(1.0, 0.22), (1.0, 0.0)]),
+                SymbolPath::outline(rect_pts(0.6, 0.34, 0.9, 0.6), false),
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "chair".into(),
+            name: "椅子".into(),
+            category: SymbolCategory::Furniture,
+            tags: vec!["椅".into(), "家具".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.15, 0.1, 0.85, 0.55), false),
+                SymbolPath::outline(rect_pts(0.15, 0.6, 0.85, 0.9), false),
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "bed".into(),
+            name: "床".into(),
+            category: SymbolCategory::Furniture,
+            tags: vec!["床".into(), "家具".into(), "卧室".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.0, 0.0, 1.0, 1.0), false),
+                SymbolPath::outline(rect_pts(0.06, 0.68, 0.3, 0.92), false),
+                SymbolPath::line(vec![(0.36, 0.04), (0.36, 0.96)]),
+                SymbolPath::line(vec![(0.36, 0.5), (0.96, 0.5)]),
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "sofa".into(),
+            name: "沙发".into(),
+            category: SymbolCategory::Furniture,
+            tags: vec!["沙发".into(), "家具".into(), "客厅".into()],
+            paths: vec![
+                SymbolPath::outline(rect_pts(0.0, 0.1, 1.0, 0.78), false),
+                SymbolPath::outline(rect_pts(0.0, 0.1, 0.12, 0.78), false),
+                SymbolPath::outline(rect_pts(0.88, 0.1, 1.0, 0.78), false),
+                SymbolPath::line(vec![(0.12, 0.62), (0.88, 0.62)]),
+                SymbolPath::line(vec![(0.5, 0.1), (0.5, 0.62)]),
+            ],
+            texts: vec![],
+        });
+
+        // ---- 结构 ----
+        lib.add(SymbolDef {
+            id: "column".into(),
+            name: "柱".into(),
+            category: SymbolCategory::Structure,
+            tags: vec!["柱".into(), "结构".into(), "承重".into()],
+            paths: vec![SymbolPath::outline(rect_pts(0.15, 0.15, 0.85, 0.85), true)],
+            texts: vec![],
+        });
+
+        // ---- 符号/索引 ----;;;
+
+        // ---- 电气/其它 ----
+        lib.add(SymbolDef {
+            id: "socket".into(),
+            name: "插座".into(),
+            category: SymbolCategory::Other,
+            tags: vec!["插座".into(), "电气".into()],
+            paths: vec![
+                SymbolPath {
+                    points: (0..=12)
+                        .map(|i| {
+                            let t = i as f32 / 12.0 * std::f32::consts::PI;
+                            (0.5 + 0.4 * t.cos(), 0.35 + 0.4 * t.sin())
+                        })
+                        .collect(),
+                    closed: false,
+                    filled: false,
+                },
+                SymbolPath::line(vec![(0.1, 0.35), (0.9, 0.35)]),
+                SymbolPath::line(vec![(0.35, 0.35), (0.35, 0.62)]),
+                SymbolPath::line(vec![(0.65, 0.35), (0.65, 0.62)]),
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "switch".into(),
+            name: "开关".into(),
+            category: SymbolCategory::Other,
+            tags: vec!["开关".into(), "电气".into()],
+            paths: vec![
+                SymbolPath::outline(circle_pts(0.5, 0.5, 0.22, 14), false),
+                SymbolPath::line(vec![(0.5, 0.5), (0.72, 0.78)]),
+                SymbolPath::line(vec![(0.62, 0.84), (0.8, 0.68)]),
+            ],
+            texts: vec![],
+        });
+        lib.add(SymbolDef {
+            id: "light".into(),
+            name: "灯具".into(),
+            category: SymbolCategory::Other,
+            tags: vec!["灯".into(), "灯具".into(), "电气".into()],
+            paths: vec![
+                SymbolPath::outline(circle_pts(0.5, 0.5, 0.35, 16), false),
+                SymbolPath::line(vec![(0.25, 0.25), (0.75, 0.75)]),
+                SymbolPath::line(vec![(0.25, 0.75), (0.75, 0.25)]),
+            ],
+            texts: vec![],
+        });
+        // ---- 门（补充） ----
+        lib.add(SymbolDef { id: "door-arch".into(), name: "拱形门".into(), category: SymbolCategory::Door,
+            tags: vec!["门".into(),"拱门".into()], paths: vec![
+                SymbolPath::line(vec![(0.0,0.0),(0.0,0.7)]),
+                SymbolPath::line(vec![(1.0,0.0),(1.0,0.7)]),
+                SymbolPath { points: (0..=12).map(|i|{let t=i as f32/12.0*std::f32::consts::PI; (0.5+0.5*t.cos(), 0.5+0.5*t.sin())}).collect(), closed:false, filled:false },
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "door-folding".into(), name: "折叠门".into(), category: SymbolCategory::Door,
+            tags: vec!["门".into(),"折叠".into()], paths: vec![
+                SymbolPath::line(vec![(0.0,0.0),(0.0,0.6)]),
+                SymbolPath::line(vec![(1.0,0.0),(1.0,0.6)]),
+                SymbolPath::line(vec![(0.0,0.6),(0.33,0.6)]),
+                SymbolPath::line(vec![(0.33,0.6),(0.33,0.0)]),
+                SymbolPath::line(vec![(0.33,0.0),(0.66,0.0)]),
+                SymbolPath::line(vec![(0.66,0.0),(0.66,0.6)]),
+                SymbolPath::line(vec![(0.66,0.6),(1.0,0.6)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "door-revolving".into(), name: "旋转门".into(), category: SymbolCategory::Door,
+            tags: vec!["门".into(),"旋转".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.48,20),false),
+                SymbolPath::line(vec![(0.5,0.5),(0.5,0.02)]),
+                SymbolPath::line(vec![(0.5,0.5),(0.98,0.5)]),
+                SymbolPath::line(vec![(0.5,0.5),(0.5,0.98)]),
+                SymbolPath::line(vec![(0.5,0.5),(0.02,0.5)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "window-casement".into(), name: "平开窗".into(), category: SymbolCategory::Window,
+            tags: vec!["窗".into(),"平开".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.0,0.0,1.0,1.0),false),
+                SymbolPath::line(vec![(0.0,0.5),(0.5,0.0)]),
+                SymbolPath::line(vec![(0.5,0.0),(1.0,0.5)]),
+                SymbolPath::line(vec![(0.0,0.5),(0.5,1.0)]),
+                SymbolPath::line(vec![(0.5,1.0),(1.0,0.5)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "window-fixed".into(), name: "固定窗".into(), category: SymbolCategory::Window,
+            tags: vec!["窗".into(),"固定".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.0,0.0,1.0,1.0),false),
+                SymbolPath::outline(rect_pts(0.12,0.12,0.88,0.88),false),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "window-bay".into(), name: "凸窗".into(), category: SymbolCategory::Window,
+            tags: vec!["窗".into(),"凸窗".into(),"飘窗".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.15,0.0,0.85,0.55),false),
+                SymbolPath::line(vec![(0.15,0.55),(0.0,0.85)]),
+                SymbolPath::line(vec![(0.85,0.55),(1.0,0.85)]),
+                SymbolPath::line(vec![(0.0,0.85),(1.0,0.85)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "stair-spiral".into(), name: "螺旋楼梯".into(), category: SymbolCategory::Stair,
+            tags: vec!["楼梯".into(),"螺旋".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.48,24),false),
+                SymbolPath::outline(circle_pts(0.5,0.5,0.12,12),true),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "stair-escalator".into(), name: "自动扶梯".into(), category: SymbolCategory::Stair,
+            tags: vec!["楼梯".into(),"扶梯".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.0,0.0,1.0,0.3),false),
+                SymbolPath::line(vec![(0.0,0.15),(1.0,0.15)]),
+                SymbolPath::line(vec![(0.1,0.0),(0.3,0.3)]),
+                SymbolPath::line(vec![(0.3,0.0),(0.5,0.3)]),
+                SymbolPath::line(vec![(0.5,0.0),(0.7,0.3)]),
+                SymbolPath::line(vec![(0.7,0.0),(0.9,0.3)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "urinal".into(), name: "小便器".into(), category: SymbolCategory::Sanitary,
+            tags: vec!["洁具".into(),"小便池".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.15,0.1,0.85,0.9),false),
+                SymbolPath::outline(circle_pts(0.5,0.55,0.22,14),false),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "washer".into(), name: "洗衣机".into(), category: SymbolCategory::Sanitary,
+            tags: vec!["洁具".into(),"洗衣机".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.0,0.0,1.0,1.0),false),
+                SymbolPath::outline(circle_pts(0.5,0.55,0.32,16),false),
+                SymbolPath::outline(circle_pts(0.5,0.55,0.22,12),false),
+                SymbolPath::line(vec![(0.25,0.12),(0.75,0.12)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "kitchen-sink".into(), name: "厨房水槽".into(), category: SymbolCategory::Sanitary,
+            tags: vec!["洁具".into(),"水槽".into(),"厨房".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.0,0.0,1.0,0.7),false),
+                SymbolPath::outline(rect_pts(0.08,0.1,0.45,0.6),false),
+                SymbolPath::outline(rect_pts(0.55,0.1,0.92,0.6),false),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "wardrobe".into(), name: "衣柜".into(), category: SymbolCategory::Furniture,
+            tags: vec!["家具".into(),"衣柜".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.0,0.0,1.0,1.0),false),
+                SymbolPath::line(vec![(0.5,0.0),(0.5,1.0)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "table-round".into(), name: "圆桌".into(), category: SymbolCategory::Furniture,
+            tags: vec!["家具".into(),"桌子".into(),"圆桌".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.45,24),false),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "column-round".into(), name: "圆柱".into(), category: SymbolCategory::Structure,
+            tags: vec!["结构".into(),"柱".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.4,20),false),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "foundation-strip".into(), name: "条形基础".into(), category: SymbolCategory::Structure,
+            tags: vec!["结构".into(),"基础".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.0,0.2,1.0,0.8),false),
+                SymbolPath::line(vec![(0.0,0.5),(1.0,0.5)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "lamp-ceiling".into(), name: "吸顶灯".into(), category: SymbolCategory::Other,
+            tags: vec!["灯".into(),"吸顶灯".into(),"电气".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.35,16),false),
+                SymbolPath::outline(circle_pts(0.5,0.5,0.12,8),true),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "switch-3way".into(), name: "三控开关".into(), category: SymbolCategory::Other,
+            tags: vec!["开关".into(),"三控".into(),"电气".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.25,14),false),
+                SymbolPath::line(vec![(0.5,0.5),(0.75,0.75)]),
+                SymbolPath::line(vec![(0.5,0.5),(0.25,0.25)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "ac-indoor".into(), name: "空调室内机".into(), category: SymbolCategory::Other,
+            tags: vec!["空调".into(),"暖通".into(),"室内机".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.0,0.0,1.0,0.32),false),
+                SymbolPath::line(vec![(0.1,0.1),(0.9,0.1)]),
+                SymbolPath::line(vec![(0.1,0.2),(0.9,0.2)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "fan".into(), name: "风机".into(), category: SymbolCategory::Other,
+            tags: vec!["风机".into(),"暖通".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.45,16),false),
+                SymbolPath::line(vec![(0.5,0.5),(0.5,0.05)]),
+                SymbolPath::line(vec![(0.5,0.5),(0.95,0.5)]),
+                SymbolPath::line(vec![(0.5,0.5),(0.5,0.95)]),
+                SymbolPath::line(vec![(0.5,0.5),(0.05,0.5)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "fire-hydrant".into(), name: "消火栓".into(), category: SymbolCategory::Other,
+            tags: vec!["消防".into(),"消火栓".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.4,16),false),
+                SymbolPath::outline(circle_pts(0.5,0.5,0.12,8),true),
+                SymbolPath::line(vec![(0.5,0.1),(0.5,0.0)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "sprinkler".into(), name: "喷淋头".into(), category: SymbolCategory::Other,
+            tags: vec!["消防".into(),"喷淋".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.3,12),false),
+                SymbolPath::line(vec![(0.5,0.5),(0.5,0.9)]),
+                SymbolPath::line(vec![(0.2,0.9),(0.8,0.9)]),
+            ], texts: vec![] });
+        lib.add(SymbolDef { id: "outlet-ground".into(), name: "接地插座".into(), category: SymbolCategory::Other,
+            tags: vec!["插座".into(),"接地".into(),"电气".into()], paths: vec![
+                SymbolPath { points: (0..=12).map(|i|{let t=i as f32/12.0*std::f32::consts::PI; (0.5+0.4*t.cos(),0.35+0.4*t.sin())}).collect(), closed:false, filled:false },
+                SymbolPath::line(vec![(0.1,0.35),(0.9,0.35)]),
+                SymbolPath::line(vec![(0.5,0.35),(0.5,0.7)]),
+                SymbolPath::line(vec![(0.35,0.7),(0.65,0.7)]),
+            ], texts: vec![] });
+
+        // ---- 建筑施工符号（标高/坡度/剖切线/截断线） ----
+        // 剖切线：两端各一短段弯钩，表示剖切方向;
+        // 截断线（断开线）：波浪形表示部件截断;
+        // 标高符号：水平基线 + 上下引出箭头（三角形竖向开口）;
+        // 坡度符号：水平基线 + 倾斜箭头，表示坡向;
+        // 剖面符号：圆形 + 引出线 + 方向箭头;
+        // 柱网轴线标记：圆 + 线
+        lib.add(SymbolDef { id: "grid-axis".into(), name: "柱网轴线".into(), category: SymbolCategory::Structure,
+            tags: vec!["柱网".into(),"轴线".into(),"轴网".into()], paths: vec![
+                SymbolPath::line(vec![(0.0,0.5),(1.0,0.5)]),
+                SymbolPath::outline(circle_pts(0.5,0.5,0.12,12),true),
+            ], texts: vec![] });
+
+        // 轴号标记：圆柱网标号（A / 1 / α），用于柱网轴线两端标号
+        lib.add(SymbolDef { id: "axis-tag".into(), name: "轴号标记".into(), category: SymbolCategory::Structure,
+            tags: vec!["轴号".into(),"柱网号".into(),"标记".into(),"轴号标记".into()], paths: vec![
+                SymbolPath::outline(circle_pts(0.5,0.5,0.38,14),false),
+            ], texts: vec![SymbolText { at: (0.5,0.5), text: "A".into(), size_ratio: 0.4 }] });
+
+        // 详图索引：圆圈内索引号，指向详图;
+
+        // 定位轴线：虚线轴线，表示构件定位轴线
+        lib.add(SymbolDef { id: "axis-dashed".into(), name: "定位轴线".into(), category: SymbolCategory::Structure,
+            tags: vec!["轴线".into(),"虚线".into(),"定位轴线".into()], paths: vec![
+                SymbolPath::line(vec![(0.0,0.5),(0.1,0.5)]),
+                SymbolPath::line(vec![(0.2,0.5),(0.3,0.5)]),
+                SymbolPath::line(vec![(0.4,0.5),(0.5,0.5)]),
+                SymbolPath::line(vec![(0.6,0.5),(0.7,0.5)]),
+                SymbolPath::line(vec![(0.8,0.5),(0.9,0.5)]),
+            ], texts: vec![] });
+
+        // 折断线（折线式断开）：长物体截断;
+
+        // 标高索引：三角形索引，指向标高/剖面;
+
+        // 柱号标记：方框内柱号
+        lib.add(SymbolDef { id: "column-tag".into(), name: "柱号标记".into(), category: SymbolCategory::Structure,
+            tags: vec!["柱号".into(),"柱标记".into(),"结构标记".into()], paths: vec![
+                SymbolPath::outline(rect_pts(0.2,0.2,0.8,0.8),false),
+            ], texts: vec![SymbolText { at: (0.5,0.5), text: "C1".into(), size_ratio: 0.5 }] });
+
+        // ---- 尺寸标注 / 引线 / 箭头 / 基准 ----
+        // 尺寸标注：尺寸界线 + 尺寸线 + 两端箭头 + 中间数值;
+
+        // 半径标注：R + 引线指向圆弧;
+
+        // 直径标注：φ + 双向引线穿过圆;
+
+        // 角度标注：角弧 + 引线 + 角度值;
+
+        // 比例标注：比例尺斜线 + 数值（1:100）;
+
+        // 引线：斜线 + 水平底线 + 起点圆点（指向构件）;
+
+        // 中心线：点划线（长划-短划）
+        lib.add(SymbolDef { id: "center-line".into(), name: "中心线".into(), category: SymbolCategory::Structure,
+            tags: vec!["中心线".into(),"点划线".into(),"轴线".into()], paths: vec![
+                SymbolPath::line(vec![(0.0,0.5),(0.18,0.5)]),
+                SymbolPath::line(vec![(0.26,0.5),(0.34,0.5)]),
+                SymbolPath::line(vec![(0.42,0.5),(0.60,0.5)]),
+                SymbolPath::line(vec![(0.68,0.5),(0.76,0.5)]),
+                SymbolPath::line(vec![(0.84,0.5),(1.0,0.5)]),
+            ], texts: vec![] });
+
+        // 源泉建筑符号（从 yqarch.slb 矢量预览解码）
+        crate::symbols_yq::add(&mut lib);
+
         lib
     }
 }
@@ -531,7 +1123,19 @@ mod tests {
     #[test]
     fn builtin_symbols_are_placeable() {
         let lib = SymbolLibrary::builtin();
-        assert!(lib.len() >= 2);
+        assert!(lib.len() >= 20, "内置符号太少：{}", lib.len());
+        assert_eq!(lib.categories().len(), SymbolCategory::ALL.len(), "每个分类都要有内置符号");
+        for def in lib.all() {
+            for path in &def.paths {
+                for (u, v) in &path.points {
+                    assert!(
+                        (-1e-4..=1.0001).contains(u) && (-1e-4..=1.0001).contains(v),
+                        "{} 点越界：{u},{v}",
+                        def.id
+                    );
+                }
+            }
+        }
         let door = lib.get("door-single").unwrap();
         assert!(door.is_scale_sensitive());
         let placed = door.place(Pt::new(0.0, 0.0), Pt::new(100.0, 100.0), 0.0);
@@ -540,6 +1144,29 @@ mod tests {
         for p in &placed[2].0 {
             assert!(p.x >= -0.01 && p.x <= 100.01 && p.y >= -0.01 && p.y <= 100.01);
         }
+    }
+
+    #[test]
+    fn user_symbol_export_and_remove() {
+        let dir = std::env::temp_dir().join(format!("kurisu_sym_mgr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lib = SymbolLibrary::builtin();
+        let def = box_def();
+        let saved = def.save_to_dir(&dir).unwrap();
+        lib.add(def);
+        lib.record_source("t-box", saved.clone());
+        assert!(lib.source_file("t-box").is_some());
+        assert!(lib.source_file("door-single").is_none());
+        let exported = dir.join("exported.kurisu-symbol.json");
+        lib.export_to("t-box", &exported).unwrap();
+        let back: SymbolDef = serde_json::from_str(&std::fs::read_to_string(&exported).unwrap()).unwrap();
+        assert_eq!(back.id, "t-box");
+        assert!(lib.remove_symbol("door-single").is_err(), "内置符号不可删");
+        lib.remove_symbol("t-box").unwrap();
+        assert!(lib.get("t-box").is_none());
+        assert!(!saved.exists(), "单符号文件随删除移除");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -591,6 +1218,8 @@ mod capture_tests {
             locked: false,
             rot: 0.0,
             label_off: Pt::default(),
+            symbol_texts: Vec::new(),
+        symbol_size_locked: false,
         }
     }
 
@@ -704,6 +1333,25 @@ mod capture_tests {
         assert!(def.save_to_dir(&dir).is_ok());
         assert!(lib.add(def));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elevation_auto_size_follows_gb_sheet_format() {
+        let lib = SymbolLibrary::builtin();
+        let def = lib.get("yq-elevation").expect("内置应有源泉标高符号");
+        assert_eq!(def.texts.len(), 1);
+        assert_eq!(def.texts[0].text, "±0.000");
+        // A3 图幅（842×595pt 约 297×210mm）：3.5mm 字高 → 符号高约 7.25mm
+        let (w3, h3) = def.auto_size_box(842.0, 595.0).unwrap();
+        assert!((h3 - 7.25 * 72.0 / 25.4).abs() < 0.2, "A3 高 {h3}");
+        assert!((w3 / h3 - 14.0 / 7.25).abs() < 0.02);
+        // A1 图幅（约 841×594mm → 2384×1684pt）：5mm 字高
+        let (_, h1) = def.auto_size_box(2384.0, 1684.0).unwrap();
+        assert!((h1 - 7.25 * 5.0 / 3.5 * 72.0 / 25.4).abs() < 0.3, "A1 高 {h1}");
+        // 门符号等没有国标自动规则
+        if let Some(door) = lib.all().iter().find(|d| d.category == SymbolCategory::Door) {
+            assert!(door.auto_size_box(842.0, 595.0).is_none());
+        }
     }
 
 }

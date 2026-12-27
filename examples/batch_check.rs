@@ -32,7 +32,7 @@ fn main() {
     println!("文档: {path}  共 {page_count} 页");
 
     let renderer = Renderer::new();
-    renderer.set_doc(doc.clone());
+    renderer.set_doc(doc.clone(), 1);
     // 等待渲染线程接收文档
     std::thread::sleep(Duration::from_millis(50));
 

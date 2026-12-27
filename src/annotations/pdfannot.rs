@@ -11,6 +11,19 @@ pub fn rotate_pt(p: Pt, c: Pt, ang: f32) -> Pt {
     Pt::new(c.x + dx * co - dy * s, c.y + dx * s + dy * co)
 }
 
+/// 把 KurisuPDF 自定义标签几何按页面旋转映射回页面坐标。
+fn map_label(l: &[f32; 7], map: impl Fn(f32, f32) -> (f32, f32)) -> (Pt, Pt, Option<Pt>) {
+    let (px, py) = map(l[0], l[1]);
+    let (ax, ay) = map(l[2], l[3]);
+    let elbow = if l[6] != 0.0 {
+        let (ex, ey) = map(l[4], l[5]);
+        Some(Pt::new(ex, ey))
+    } else {
+        None
+    };
+    (Pt::new(px, py), Pt::new(ax, ay), elbow)
+}
+
 /// 自动编号：按当前设置计算每条文字/标签的序号（不存进标注，增删后自动接上）。
 pub fn seq_numbers_for(
     items: &[Annotation],
@@ -221,6 +234,64 @@ pub struct PdfAnnotInfo {
     pub ap_alpha: Option<f32>,
     /// /L 直线端点 [x1,y1,x2,y2]（Line 标注）
     pub line: Option<[f32; 4]>,
+    /// /Contents 解码后的文字（直接读字典，兼容旧版 UTF-8 乱码与标准 UTF-16BE）
+    pub content: Option<String>,
+    /// /DA 里的文字颜色（FreeText/Text）
+    pub da_color: Option<[u8; 3]>,
+    /// KurisuPDF 导出的标签几何：[pos.x,pos.y, anchor.x,anchor.y, elbow.x,elbow.y, has_elbow]
+    pub label: Option<[f32; 7]>,
+    /// FreeText 带 /BS 边框（文本框）
+    pub text_frame: bool,
+}
+
+/// 解 PDF 文本串：UTF-16BE/LE 带 BOM 按 Unicode；否则先试 UTF-8（兼容旧版导出），最后按 Latin-1。
+fn decode_pdf_text(o: &lopdf::Object) -> Option<String> {
+    let bytes = match o {
+        lopdf::Object::String(b, _) => b.as_slice(),
+        _ => return None,
+    };
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&u));
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&u));
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if s.chars().any(|c| (c as u32) > 0x7F) {
+            return Some(s.to_string());
+        }
+    }
+    Some(bytes.iter().map(|&b| b as char).collect())
+}
+
+/// 从 `/DA` 外观串里取 `r g b rg` 文字颜色。
+fn parse_da_color(o: &lopdf::Object) -> Option<[u8; 3]> {
+    let da = match o {
+        lopdf::Object::String(b, _) => String::from_utf8_lossy(b).into_owned(),
+        _ => return None,
+    };
+    let toks: Vec<&str> = da.split_whitespace().collect();
+    for i in 0..toks.len() {
+        if toks[i] == "rg" && i >= 3 {
+            let r: f32 = toks[i - 3].parse().ok()?;
+            let g: f32 = toks[i - 2].parse().ok()?;
+            let b: f32 = toks[i - 1].parse().ok()?;
+            return Some([
+                (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]);
+        }
+    }
+    None
 }
 
 fn num(o: &lopdf::Object) -> Option<f32> {
@@ -357,6 +428,20 @@ pub fn read_annot_info(path: &std::path::Path) -> Option<Vec<PageAnnots>> {
                             .and_then(num)
                             .or_else(|| d.get(b"Border").ok().and_then(|o| o.as_array().ok()).and_then(|a| a.get(2)).and_then(num));
                         info.opacity = d.get(b"CA").ok().and_then(num);
+                        info.content = d.get(b"Contents").ok().and_then(decode_pdf_text);
+                        info.da_color = d.get(b"DA").ok().and_then(parse_da_color);
+                        info.text_frame = d.get(b"BS").is_ok();
+                        info.label = d.get(b"KurisuLabel").ok().and_then(|o| {
+                            let a = o.as_array().ok()?;
+                            if a.len() < 7 {
+                                return None;
+                            }
+                            let mut v = [0.0f32; 7];
+                            for (i, item) in a.iter().take(7).enumerate() {
+                                v[i] = num(item)?;
+                            }
+                            Some(v)
+                        });
                         info.rect = d.get(b"Rect").ok().and_then(|o| {
                             let a = o.as_array().ok()?;
                             if a.len() < 4 {
@@ -476,7 +561,9 @@ pub(super) fn convert_pdf_annotation(
         })
         .unwrap_or_default();
 
-    let content = annot.contents().unwrap_or_default();
+    let content = info
+        .and_then(|i| i.content.clone())
+        .unwrap_or_else(|| annot.contents().unwrap_or_default());
 
     let mut style = Style::default();
     style.stroke = color;
@@ -522,19 +609,25 @@ pub(super) fn convert_pdf_annotation(
             rect_shape
         }
         PdfPageAnnotationType::Text | PdfPageAnnotationType::FreeText => {
-            // FreeText 的 /C 是底色而非文字颜色，文字按黑色绘制。
-            if let Some(c) = info.and_then(|i| i.stroke) {
-                style.fill = Some(c);
-                style.fill_alpha = 255;
-            }
-            style.stroke = [0, 0, 0];
-            Shape::Text {
-                pos: Pt::new(left, top),
-                text: if content.is_empty() {
-                    "（文本标注）".to_string()
-                } else {
-                    content.clone()
-                },
+            // 文字颜色优先取 /DA 的 rg；旧文件没有 /DA 时退回 /C；不把 /C 当底色填充。
+            style.fill = info.and_then(|i| i.fill);
+            style.stroke = info
+                .and_then(|i| i.da_color.or(i.stroke))
+                .unwrap_or([0, 0, 0]);
+            style.text_frame = info.is_some_and(|i| i.text_frame);
+            let text = if content.is_empty() {
+                "（文本标注）".to_string()
+            } else {
+                content.clone()
+            };
+            if let Some(l) = info.and_then(|i| i.label) {
+                let (pos, anchor, elbow) = map_label(&l, map);
+                Shape::Label { pos, anchor, text, elbow }
+            } else {
+                Shape::Text {
+                    pos: Pt::new(left, top),
+                    text,
+                }
             }
         }
         _ => rect_shape,
@@ -569,5 +662,7 @@ pub(super) fn convert_pdf_annotation(
         locked: false,
         rot: 0.0,
         label_off: Pt::default(),
+        symbol_texts: Vec::new(),
+    symbol_size_locked: false,
     })
 }

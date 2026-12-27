@@ -31,10 +31,11 @@ pub(crate) enum Action {
     ModeSelect,
     ModeHand,
     ModeText,
+    Print,
 }
 
 impl Action {
-    pub const ALL: [Action; 25] = [
+    pub const ALL: [Action; 26] = [
         Action::Copy,
         Action::Paste,
         Action::SelectAll,
@@ -60,6 +61,7 @@ impl Action {
         Action::ModeSelect,
         Action::ModeHand,
         Action::ModeText,
+        Action::Print,
     ];
 
     pub fn id(self) -> &'static str {
@@ -89,6 +91,7 @@ impl Action {
             Action::ModeSelect => "mode_select",
             Action::ModeHand => "mode_hand",
             Action::ModeText => "mode_text",
+            Action::Print => "print",
         }
     }
 
@@ -119,6 +122,7 @@ impl Action {
             Action::ModeSelect => "标注模式",
             Action::ModeHand => "手型模式",
             Action::ModeText => "文字模式",
+            Action::Print => "打印文档",
         }
     }
 
@@ -150,6 +154,7 @@ impl Action {
             Action::ModeSelect => "G",
             Action::ModeHand => "H",
             Action::ModeText => "F",
+            Action::Print => "Ctrl+P",
         }
     }
 

@@ -194,9 +194,12 @@ impl Shape {
                     acc.add(*p);
                 }
             }
-            Shape::Label { pos, anchor, .. } => {
+            Shape::Label { pos, anchor, elbow, .. } => {
                 acc.add(*pos);
                 acc.add(*anchor);
+                if let Some(e) = elbow {
+                    acc.add(*e);
+                }
             }
             Shape::Text { pos, .. } => acc.add(*pos),
         }
@@ -254,10 +257,11 @@ impl Shape {
                 pos: r(*pos),
                 text: text.clone(),
             },
-            Shape::Label { pos, anchor, text } => Shape::Label {
+            Shape::Label { pos, anchor, text, elbow } => Shape::Label {
                 pos: r(*pos),
                 anchor: r(*anchor),
                 text: text.clone(),
+                elbow: elbow.map(r),
             },
             Shape::MeasureLen { points } => Shape::MeasureLen {
                 points: rp(points),
@@ -384,7 +388,13 @@ impl Shape {
             Shape::Polyline { points, .. }
             | Shape::Polygon { points, .. }
             | Shape::Freehand { points } => points.clone(),
-            Shape::Label { pos, anchor, .. } => vec![*pos, *anchor],
+            Shape::Label { pos, anchor, elbow, .. } => {
+                let mut v = vec![*pos, *anchor];
+                if let Some(e) = elbow {
+                    v.push(*e);
+                }
+                v
+            }
             Shape::Text { pos, .. } => vec![*pos],
             Shape::MeasureLen { points } => points.clone(),
             Shape::MeasureArea { points, .. } => points.clone(),
@@ -479,13 +489,17 @@ impl Shape {
                     false
                 }
             }
-            Shape::Label { pos, anchor, .. } => match idx {
+            Shape::Label { pos, anchor, elbow, .. } => match idx {
                 0 => {
                     *pos = p;
                     true
                 }
                 1 => {
                     *anchor = p;
+                    true
+                }
+                2 if elbow.is_some() => {
+                    *elbow = Some(p);
                     true
                 }
                 _ => false,

@@ -14,13 +14,38 @@ use crate::PdfApp;
 
 /// 两点式图形工具：矩形/椭圆/线段/箭头（单击定起点，第二次单击确定终点）。
 fn is_two_click_shape(tool: Tool) -> bool {
-    matches!(tool, Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow)
+    matches!(tool, Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow | Tool::Label)
+}
+
+/// 标签文字框位置：第二次点击的 elbow 是水平横线起点；
+/// 文字框放在横线延伸方向，框竖向中心对准横线，文字框左/右边缘作为横线终点。
+pub(crate) fn label_auto_shape(anchor: Pt, elbow: Pt, text: String, fs: f32) -> Shape {
+    let fs = fs.max(4.0);
+    let tw = text
+        .chars()
+        .map(|c| if c.is_ascii() { fs * 0.58 } else { fs })
+        .sum::<f32>()
+        + 12.0;
+    let th = fs * 1.25 + 6.0;
+    let gap = fs * 1.2;
+    let right = anchor.x <= elbow.x;
+    let pos = Pt::new(
+        if right { elbow.x + gap } else { elbow.x - gap - tw },
+        elbow.y + th * 0.5,
+    );
+    Shape::Label {
+        pos,
+        anchor,
+        text,
+        elbow: Some(elbow),
+    }
 }
 
 fn two_point_span(shape: &Shape) -> f32 {
     match shape {
-        Shape::Rect { a, b } | Shape::Ellipse { a, b } => a.dist(b),
+        Shape::Rect { a, b } | Shape::Ellipse { a, b } | Shape::Symbol { a, b, .. } => a.dist(b),
         Shape::Line { a, b, .. } | Shape::Arrow { a, b, .. } => a.dist(b),
+        Shape::Label { anchor, elbow: Some(e), .. } => anchor.dist(e),
         _ => 0.0,
     }
 }
@@ -89,7 +114,24 @@ impl PdfApp {
         if pressed {
             if let Some(id) = self.pending_symbol.clone() {
                 if self.symbols.get(&id).is_some() {
-                    self.place_symbol(&id, page, pt);
+                    // 按下即起稿：拖拽确定放置框大小；松手时若没拖动则按默认 48pt 落位。
+                    self.annot.selected = None;
+                    self.annot.sub = SubSel::None;
+                    self.annot.draft = Some(annotations::Draft {
+                        page,
+                        shape: Shape::Symbol {
+                            id: id.clone(),
+                            a: pt,
+                            b: pt,
+                        },
+                        style: self.annot.style.clone(),
+                    });
+                    self.drag = Some(DragState {
+                        kind: DragKind::Drawing,
+                    });
+                    self.status = "拖拽确定符号大小（单击按默认尺寸放置）".into();
+                } else {
+                    self.pending_symbol = None;
                 }
                 return true;
             }
@@ -345,19 +387,53 @@ impl PdfApp {
                     });
                     return true;
                 }
-                Tool::Text | Tool::Label => {
-                    let shape = if self.annot.tool == Tool::Label {
-                        // 点击位置是引线要指的图纸位置，文字框放在右上方一点
-                        Shape::Label {
-                            pos: Pt::new(pt.x + 18.0, pt.y + 12.0),
+                Tool::Label => {
+                    // 两次点击：第一次定引线起点(anchor)，第二次定水平横线起点(elbow)。
+                    let same_draft = matches!(
+                        &self.annot.draft,
+                        Some(d) if d.page == page && matches!(d.shape, Shape::Label { .. })
+                    );
+                    if same_draft {
+                        let draft = self.annot.draft.take().unwrap();
+                        if let Shape::Label { anchor, text, .. } = draft.shape {
+                            let shape = label_auto_shape(
+                                anchor,
+                                pt,
+                                text,
+                                self.annot.style.font_size,
+                            );
+                            self.begin_edit();
+                            let id = self.annot.add(page, shape, draft.style);
+                            self.annot.selected = Some(id);
+                            self.annot.sub = SubSel::None;
+                            self.annot.tool = Tool::Select;
+                            if let Some(t) = self.annot.get(id).and_then(|a| a.shape.text().cloned()) {
+                                self.text_editor = Some(TextEditor { id, text: t });
+                            }
+                            self.status = "标签已插入：输入文字后确定".to_string();
+                        }
+                        return true;
+                    }
+                    self.annot.selected = None;
+                    self.annot.sub = SubSel::None;
+                    self.annot.draft = Some(annotations::Draft {
+                        page,
+                        shape: Shape::Label {
+                            pos: pt,
                             anchor: pt,
                             text: "标签".to_string(),
-                        }
-                    } else {
-                        Shape::Text {
-                            pos: pt,
-                            text: "文字".to_string(),
-                        }
+                            elbow: None,
+                        },
+                        style: self.annot.style.clone(),
+                    });
+                    self.drag = None;
+                    self.status = "标签：单击引线起点，再单击水平横线起点（Esc 取消）".to_string();
+                    return true;
+                }
+                Tool::Text => {
+                    let shape = Shape::Text {
+                        pos: pt,
+                        text: "文字".to_string(),
                     };
                     let id = self.annot.add(page, shape, self.annot.style.clone());
                     self.annot.selected = Some(id);
@@ -540,6 +616,24 @@ impl PdfApp {
                         | Shape::Ellipse { b, .. }
                         | Shape::Line { b, .. }
                         | Shape::Arrow { b, .. } => *b = pt,
+                        Shape::Label { anchor, pos, text, elbow } => {
+                            // 第一次点击后只固定引线起点；鼠标移开一点才显示标签预览。
+                            if anchor.dist(&pt) > 1.5 / self.scale.max(0.05) {
+                                if let Shape::Label {
+                                    pos: np,
+                                    elbow: ne,
+                                    ..
+                                } = label_auto_shape(
+                                    *anchor,
+                                    pt,
+                                    text.clone(),
+                                    draft.style.font_size,
+                                ) {
+                                    *pos = np;
+                                    *elbow = ne;
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -555,6 +649,7 @@ impl PdfApp {
                             | Shape::Ellipse { b, .. }
                             | Shape::Line { b, .. }
                             | Shape::Arrow { b, .. }
+                            | Shape::Symbol { b, .. }
                             => *b = pt,
                             Shape::Freehand { points } => {
                                 let min_step = 1.0 / self.scale.max(0.05);
@@ -615,6 +710,56 @@ impl PdfApp {
                     }
                 }
             }
+            // 图库符号落位：拖出的框就是放置框；单击（没拖动）用默认 48pt 方框，随后退出放置模式便于编辑。
+            if matches!(
+                self.drag.as_ref().map(|d| &d.kind),
+                Some(DragKind::Drawing)
+            ) && matches!(
+                self.annot.draft.as_ref().map(|d| &d.shape),
+                Some(Shape::Symbol { .. })
+            ) {
+                let span_px = self
+                    .annot
+                    .draft
+                    .as_ref()
+                    .map(|d| two_point_span(&d.shape) * self.scale)
+                    .unwrap_or(0.0);
+                if span_px <= 4.0 {
+                    // 单击放置：优先用用户设为默认的尺寸；否则按当前图幅（国标 GB/T 50001）
+                    // 自动选尺寸；没有国标规则的符号退回 48pt 方框。
+                    let page_wh = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
+                    let (bw, bh) = match &self.annot.draft.as_ref().map(|d| d.shape.clone()) {
+                        Some(Shape::Symbol { id, .. }) => {
+                            if let Some(&(w, h)) = self.symbol_defaults.get(id) {
+                                (w, h)
+                            } else if let Some((w, h)) = self
+                                .symbols
+                                .get(id)
+                                .and_then(|d| d.auto_size_box(page_wh.0, page_wh.1))
+                            {
+                                (w, h)
+                            } else {
+                                (48.0, 48.0)
+                            }
+                        }
+                        _ => (48.0, 48.0),
+                    };
+                    if let Some(d) = &mut self.annot.draft {
+                        if let Shape::Symbol { a, b, .. } = &mut d.shape {
+                            let c = *a;
+                            *a = Pt::new(c.x - bw * 0.5, c.y - bh * 0.5);
+                            *b = Pt::new(c.x + bw * 0.5, c.y + bh * 0.5);
+                        }
+                    }
+                }
+                self.finish_draft();
+                self.drag = None;
+                self.pending_symbol = None;
+                self.drag_symbol = None;
+                self.annot.tool = Tool::Select;
+                self.status = "已放置符号（已退出放置模式，可拖手柄调整或改属性）".into();
+                return true;
+            }
             // 两点图形：拖动 >4px 直接成图；单击则保留草稿，移动预览、第二次单击定终点。
             if matches!(
                 self.drag.as_ref().map(|d| &d.kind),
@@ -674,7 +819,10 @@ impl PdfApp {
             || self.annot.tool.is_multi_point()
             || matches!(
                 self.annot.tool,
-                Tool::MeasureAngle | Tool::MeasureRadius | Tool::MeasureCoord
+                Tool::MeasureAngle
+                    | Tool::MeasureRadius
+                    | Tool::MeasureCoord
+                    | Tool::Label
             );
         if drawing_geom {
             return false;
@@ -787,6 +935,12 @@ impl PdfApp {
         let Some((id, idx)) = self.annot.hit_control_point(page, pt, tol) else {
             return false;
         };
+        if let Some(a) = self.annot.get(id) {
+            if matches!(a.shape, Shape::Symbol { .. }) && a.symbol_size_locked {
+                self.status = "符号尺寸已锁定（取消“锁定尺寸”后可拖手柄）".into();
+                return true;
+            }
+        }
         self.begin_edit();
         self.annot.sub = SubSel::Vertex(idx);
         self.drag = Some(DragState {

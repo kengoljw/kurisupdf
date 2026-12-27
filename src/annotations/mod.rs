@@ -193,7 +193,14 @@ pub enum Shape {
     Polyline { points: Vec<Pt>, bulges: Vec<f32> },
     Polygon { points: Vec<Pt>, bulges: Vec<f32> },
     /// 标签：`pos` 是文字框左上角，`anchor` 是引线指的图纸位置。
-    Label { pos: Pt, anchor: Pt, text: String },
+    /// `elbow` 存在时表示两次点击创建的标签：引线从 `anchor` 斜到 `elbow`，再水平连到文字框。
+    Label {
+        pos: Pt,
+        anchor: Pt,
+        text: String,
+        #[serde(default)]
+        elbow: Option<Pt>,
+    },
     Freehand { points: Vec<Pt> },
     Text { pos: Pt, text: String },
     /// 显示值随比例尺实时重算。
@@ -440,6 +447,8 @@ mod symbol_tests {
             locked: false,
             rot: 0.0,
             label_off: Pt::new(0.0, 0.0),
+            symbol_texts: Vec::new(),
+        symbol_size_locked: false,
         }
     }
 
@@ -642,6 +651,8 @@ mod rotation_tests {
             locked: false,
             rot: 0.0,
             label_off: Pt::default(),
+            symbol_texts: Vec::new(),
+        symbol_size_locked: false,
         };
         a.rot = rot;
         a
@@ -1022,6 +1033,7 @@ mod tests {
             pos: Pt::new(100.0, 400.0),
             anchor: Pt::new(60.0, 340.0),
             text: "标签".to_string(),
+            elbow: None,
         };
         let id2 = st2.add(0, label, Style::default());
         assert_eq!(st2.hit_test(0, Pt::new(112.0, 393.0), 1.0), Some(id2));
@@ -1445,6 +1457,7 @@ mod tests {
             pos: Pt::new(10.0, 20.0),
             anchor: Pt::new(100.0, 120.0),
             text: "旧".to_string(),
+            elbow: None,
         };
         assert_eq!(s.control_points().len(), 2);
         assert!(s.set_control_point(1, Pt::new(150.0, 160.0)));
@@ -1519,6 +1532,7 @@ mod seq_tests {
                 pos: Pt::new(x, y),
                 anchor: Pt::new(x, y),
                 text: String::from("要求"),
+                elbow: None,
             },
             style: Style::default(),
             content: String::new(),
@@ -1527,6 +1541,8 @@ mod seq_tests {
             locked: false,
             rot: 0.0,
             label_off: Pt::new(0.0, 0.0),
+            symbol_texts: Vec::new(),
+        symbol_size_locked: false,
         }
     }
 
@@ -1694,6 +1710,8 @@ mod seq_tests {
             locked: false,
             rot: 0.0,
             label_off: Pt::new(0.0, 0.0),
+            symbol_texts: Vec::new(),
+        symbol_size_locked: false,
         };
         s.items.push(a);
         assert_eq!(s.user_hash(), before, "PDF 自带标注不影响用户哈希");

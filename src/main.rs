@@ -14,6 +14,7 @@ mod app_input;
 mod app_mesh_cache;
 mod app_open;
 mod app_props;
+mod app_props_kind;
 mod app_session;
 mod app_render;
 mod app_view;
@@ -327,7 +328,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let run_result = eframe::run_native(
         "KURISUpdf",
         options,
         Box::new(|cc| {
@@ -348,7 +349,10 @@ fn main() -> eframe::Result {
             start_inbox_watcher(cc.egui_ctx.clone());
             Ok(Box::new(app))
         }),
-    )
+    );
+    // 窗口/文档都已销毁，清理本进程的图片新建临时目录（退出后不留垃圾）
+    crate::app_files::cleanup_newpdf_temps_for_pid(std::process::id());
+    run_result
 }
 
 
@@ -414,6 +418,11 @@ pub(crate) fn defaults_path() -> Option<PathBuf> {
 pub(crate) fn shortcuts_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.join("kurisupdf_keys.conf"))
+}
+
+pub(crate) fn prefs_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("kurisupdf.conf"))
 }
 
 pub(crate) fn demo_stamp_png() -> Result<Vec<u8>, String> {
@@ -650,6 +659,7 @@ pub static KEYMAP: &[(&str, &[(&str, &str)])] = &[
             ("合并多个 PDF", "—"),
             ("批量导出图片 / 批量写回标注 / 批量加密", "—"),
             ("两版图纸对比（A/B 叠加 / 分屏 / 差异）", "—"),
+            ("打印当前文档（发到系统打印机）", "Ctrl+P"),
         ],
     ),
     (
@@ -947,6 +957,8 @@ pub(crate) enum Cmd {
     ExtractPages,
     SplitPages,
     InsertBlankPage,
+    NewPdfFromImage,
+    InsertImagePage,
     InsertPagesFrom,
     DeletePage,
     RotatePage,
@@ -963,6 +975,7 @@ pub(crate) enum Cmd {
     SelectAll,
     CopyAnnots,
     PasteAnnots,
+    Print,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1108,9 +1121,29 @@ pub(crate) struct PwdDialog {
 
 pub(crate) use doc_state::{DocState, LoupeTex, PageTex, RegionTex, Tab, WorkingDoc};
 
+/// 后台视图重载请求（等 PDFium 锁时暂存）：文件镜像或纯内存字节。
+pub(crate) enum ViewReload {
+    File(PathBuf, Option<String>),
+    Memory(Vec<u8>),
+}
+
+/// 标注剪贴板条目：复制完整标注属性，粘贴后不只是几何，符号文字/旋转/内容也都保留。
+#[derive(Clone)]
+pub(crate) struct AnnotClip {
+    pub(crate) shape: Shape,
+    pub(crate) style: Style,
+    pub(crate) rot: f32,
+    pub(crate) content: String,
+    pub(crate) label_off: Pt,
+    pub(crate) symbol_texts: Vec<String>,
+    pub(crate) symbol_size_locked: bool,
+}
+
 struct PdfApp {
     pdfium: Option<&'static Pdfium>,
     doc: Option<Arc<PdfDocument<'static>>>,
+    /// 纯内存文档的 PDF 字节（不写临时文件）；普通文件打开时为 None。
+    doc_bytes: Option<Vec<u8>>,
     page_index: usize,
     page_count: usize,
     /// 每页尺寸（PDF 点）：(宽, 高)
@@ -1205,6 +1238,11 @@ struct PdfApp {
     pdfium_help_dismissed: bool,
     rotation: u16,
     show_settings: bool,
+    show_search_results: bool,
+    zoom_presets: Vec<f32>,
+    zoom_presets_text: String,
+    /// 符号默认放置尺寸（pt）：用户点“设为默认”后写入 kurisupdf.conf。
+    symbol_defaults: std::collections::HashMap<String, (f32, f32)>,
     show_symbols: bool,
     show_stamps: bool,
     stamp_text: String,
@@ -1232,15 +1270,16 @@ struct PdfApp {
     page_tops_cache: std::cell::RefCell<Option<((u64, u64, u16, u32), std::rc::Rc<Vec<f32>>)>>,
     tabs: Vec<Tab>,
     active_tab: usize,
-    annot_clip: Vec<(Shape, Style, usize)>,
+    annot_clip: Vec<AnnotClip>,
     password: Option<String>,
     working: Option<WorkingDoc>,
     pending_close: Option<usize>,
     close_confirm: bool,
     close_allowed: bool,
     pending_open: Option<PathBuf>,
+    pending_open_mem: Option<(Vec<u8>, String)>,
     pending_open_queue: std::collections::VecDeque<PathBuf>,
-    pending_view_reload: Option<(PathBuf, Option<String>)>,
+    pending_view_reload: Option<ViewReload>,
     pending_replace_base: Option<PathBuf>,
     close_save_rx: Option<
         std::sync::mpsc::Receiver<(Result<(), String>, Option<WorkingDoc>)>,

@@ -80,7 +80,7 @@ impl PdfApp {
 
     /// 选中标注时用方向键按屏幕像素微调位置（`Shift` 10px，否则 1px）；返回是否移动了。
     pub(crate) fn nudge_selection(&mut self, sdx: f32, sdy: f32) -> bool {
-        if self.annot.tool != Tool::Select || !matches!(self.annot.sub, SubSel::None) {
+        if self.annot.draft.is_some() || self.drag.is_some() {
             return false;
         }
         let ids: Vec<u64> = self
@@ -90,7 +90,7 @@ impl PdfApp {
             .filter(|id| {
                 self.annot
                     .get(*id)
-                    .map(|a| !a.from_pdf && !a.locked)
+                    .map(|a| !a.locked)
                     .unwrap_or(false)
             })
             .collect();
@@ -226,14 +226,16 @@ impl PdfApp {
         let mut clip = Vec::new();
         for id in ids {
             if let Some(a) = self.annot.get(id) {
-                if !a.from_pdf {
-                    clip.push((a.shape.clone(), a.style.clone(), a.page));
-                }
+                clip.push(crate::AnnotClip {
+                    shape: a.shape.clone(),
+                    style: a.style.clone(),
+                    rot: a.rot,
+                    content: a.content.clone(),
+                    label_off: a.label_off,
+                    symbol_texts: a.symbol_texts.clone(),
+                    symbol_size_locked: a.symbol_size_locked,
+                });
             }
-        }
-        if clip.is_empty() {
-            self.toast("选中的是 PDF 自带标注，不能复制");
-            return;
         }
         let n = clip.len();
         self.annot_clip = clip;
@@ -242,6 +244,7 @@ impl PdfApp {
 
     pub(crate) fn paste_annots(&mut self) {
         if self.annot_clip.is_empty() {
+            self.toast("没有可粘贴的标注：先选中标注按 Ctrl+C");
             return;
         }
         let page = self.page_index;
@@ -250,27 +253,53 @@ impl PdfApp {
         self.begin_edit();
         self.annot.multi.clear();
         let mut first = None;
-        for (mut shape, style, _src_page) in clip {
+        for item in clip {
+            // 跨页/跨文档粘贴：落在当前活跃文档的当前页，保持形状相对位置，下移一点让粘贴痕迹可见
+            let mut shape = item.shape;
             translate_shape(&mut shape, offset, -offset);
-            let id = self.annot.add(page, shape, style);
+            let id = self.annot.add(page, shape, item.style);
+            if let Some(a) = self.annot.items.iter_mut().find(|a| a.id == id) {
+                a.rot = item.rot;
+                a.content = item.content;
+                a.label_off = item.label_off;
+                a.symbol_texts = item.symbol_texts;
+                a.symbol_size_locked = item.symbol_size_locked;
+            }
             first.get_or_insert(id);
         }
         self.annot.selected = first;
         let n = self.annot_clip.len();
-        self.toast(format!("已粘贴 {n} 个标注"));
+        self.toast(format!("已粘贴 {n} 个标注到第 {} 页（Ctrl+V 再粘贴）", page + 1));
     }
 
     /// 原地复制一份选中标注（偏移一点，方便看出复制成功）。
     pub(crate) fn duplicate_selected(&mut self) {
         let Some(id) = self.annot.selected else { return };
-        let (mut shape, style, page) = match self.annot.get(id) {
-            Some(a) if !a.from_pdf => (a.shape.clone(), a.style.clone(), a.page),
-            _ => return,
-        };
+        let (mut shape, style, page, rot, content, label_off, symbol_texts, symbol_size_locked) =
+            match self.annot.get(id) {
+                Some(a) if !a.locked => (
+                    a.shape.clone(),
+                    a.style.clone(),
+                    a.page,
+                    a.rot,
+                    a.content.clone(),
+                    a.label_off,
+                    a.symbol_texts.clone(),
+                    a.symbol_size_locked,
+                ),
+                _ => return,
+            };
         let d = 8.0 / self.scale.max(0.05);
         translate_shape(&mut shape, d, -d);
         self.begin_edit();
         let nid = self.annot.add(page, shape, style);
+        if let Some(a) = self.annot.items.iter_mut().find(|a| a.id == nid) {
+            a.rot = rot;
+            a.content = content;
+            a.label_off = label_off;
+            a.symbol_texts = symbol_texts;
+            a.symbol_size_locked = symbol_size_locked;
+        }
         self.annot.selected = Some(nid);
         self.toast("已复制一份 (Ctrl+D)");
     }

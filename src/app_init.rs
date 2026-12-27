@@ -1,9 +1,9 @@
 //! `PdfApp::new` 启动装配、收件箱轮询与压测种子。
 
 use crate::{
-    defaults_path, diag, fonts, locate_pdfium, render, search, shortcuts, shortcuts_path, sidebar,
-    textsel, BenchState, HandCursors, PageDialog, PageDialogMode, PdfApp, PwdDialog, PwdMode,
-    ScaleMode, TextEditor,
+    defaults_path, diag, fonts, locate_pdfium, prefs_path, render, search, shortcuts,
+    shortcuts_path, sidebar, textsel, BenchState, HandCursors, PageDialog, PageDialogMode, PdfApp,
+    PwdDialog, PwdMode, ScaleMode, TextEditor,
 };
 use eframe::egui;
 use kurisupdf::annotations::{
@@ -59,6 +59,15 @@ impl PdfApp {
             }
         };
 
+        let zoom_presets = prefs_path()
+            .map(|p| kurisupdf::prefs::load_zoom_presets(&p))
+            .unwrap_or_else(|| kurisupdf::prefs::DEFAULT_ZOOM_PRESETS.to_vec());
+        let zoom_presets_text = kurisupdf::prefs::format_zoom_presets(&zoom_presets);
+        let symbol_defaults = prefs_path()
+            .map(|p| kurisupdf::prefs::load_symbol_defaults(&p))
+            .unwrap_or_default();
+        crate::app_files::cleanup_stale_newpdf_temps();
+
         Self {
             status: match pdfium {
                 Some(_) => "就绪：点击「打开」选择 PDF".to_owned(),
@@ -66,6 +75,7 @@ impl PdfApp {
             },
             pdfium,
             doc: None,
+            doc_bytes: None,
             page_index: 0,
             page_count: 0,
             page_dims: Vec::new(),
@@ -154,6 +164,10 @@ impl PdfApp {
             rotation: 0,
             // 截图核对用：KURISU_SHOW_SETTINGS=1 启动就打开设置面板
             show_settings: std::env::var("KURISU_SHOW_SETTINGS").is_ok(),
+            show_search_results: false,
+            zoom_presets,
+            zoom_presets_text,
+            symbol_defaults,
             show_symbols: std::env::var("KURISU_SYMBOLS").is_ok(),
             show_stamps: std::env::var("KURISU_STAMPS").is_ok(),
             stamp_text: "已审".to_string(),
@@ -212,6 +226,7 @@ impl PdfApp {
             textsel: textsel::TextSel::default(),
             chars_cache: HashMap::new(),
             pending_open: None,
+            pending_open_mem: None,
             pending_open_queue: std::collections::VecDeque::new(),
             pending_view_reload: None,
             pending_replace_base: None,
@@ -466,6 +481,7 @@ impl PdfApp {
                 pos: Pt::new(310.0, 660.0),
                 anchor: Pt::new(470.0, 560.0),
                 text: "标签引线".to_string(),
+                elbow: None,
             },
             cloud_style.clone(),
         );

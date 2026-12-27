@@ -218,6 +218,7 @@ fn legend(app: &mut PdfApp, page: usize, pw: f32, ph: f32) {
                         pos: p(x0, top + 6.0),
                         anchor: p(x1 - 34.0, bot + 2.0),
                         text: "引线标签".into(),
+                        elbow: None,
                     },
                     st,
                 )
@@ -337,6 +338,7 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
             pos: p(700.0, 1130.0),
             anchor: p(980.0, 900.0),
             text: "入口补无障碍坡道".into(),
+            elbow: None,
         },
         label,
     );

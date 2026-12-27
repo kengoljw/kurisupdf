@@ -2,7 +2,7 @@
 
 use crate::shortcuts;
 use crate::{
-    num_cursor, shape_kind_label, trim_num, PageDialogMode, PwdMode, ScaleMode,
+    num_cursor, prefs_path, shape_kind_label, trim_num, PageDialogMode, PwdMode, ScaleMode,
     KEYMAP, STANDARD_SCALES,
 };
 use eframe::egui;
@@ -128,7 +128,7 @@ impl PdfApp {
             self.annot.select_only(id);
             self.annot.sub = SubSel::None;
             let (kind, style, from_pdf) = match self.annot.get(id) {
-                Some(a) => (shape_kind_label(&a.shape), a.style.clone(), a.from_pdf),
+                Some(a) => (shape_kind_label(&a.shape), a.style.clone(), false),
                 None => ("", self.annot.style.clone(), true),
             };
             if !from_pdf {
@@ -929,6 +929,15 @@ impl PdfApp {
         );
         let mut cat = self.symbol_category;
         let mut drag_started: Option<String> = None;
+        let mut delete_id: Option<String> = None;
+        let mut export_id: Option<String> = None;
+        let user_ids: std::collections::HashSet<String> = self
+            .symbols
+            .all()
+            .iter()
+            .filter(|d| self.symbols.source_file(&d.id).is_some())
+            .map(|d| d.id.clone())
+            .collect();
         egui::Window::new("建筑图库")
             .open(&mut open)
             .resizable(true)
@@ -1023,6 +1032,20 @@ impl PdfApp {
                                         p.add(egui::Shape::line(pts, stroke));
                                     }
                                 }
+                                for t in &def.texts {
+                                    let pos = egui::pos2(
+                                        inner.left() + t.at.0 * inner.width(),
+                                        inner.bottom() - t.at.1 * inner.height(),
+                                    );
+                                    let fs = (t.size_ratio * inner.height()).clamp(4.0, 9.0);
+                                    p.text(
+                                        pos,
+                                        egui::Align2::CENTER_CENTER,
+                                        &t.text,
+                                        egui::FontId::proportional(fs),
+                                        if selected { ui.visuals().selection.bg_fill } else { ui.visuals().text_color() },
+                                    );
+                                }
                                 ui.vertical(|ui| {
                                     ui.label(egui::RichText::new(&def.name).strong());
                                     ui.label(
@@ -1055,6 +1078,18 @@ impl PdfApp {
                                     egui::CursorIcon::PointingHand
                                 });
                             }
+                            resp.context_menu(|ui| {
+                                if ui.button("导出为 .kurisu-symbol.json…").clicked() {
+                                    export_id = Some(def.id.clone());
+                                    ui.close();
+                                }
+                                if user_ids.contains(&def.id)
+                                    && ui.button("从图库删除").clicked()
+                                {
+                                    delete_id = Some(def.id.clone());
+                                    ui.close();
+                                }
+                            });
                             ui.separator();
                         }
                     });
@@ -1088,11 +1123,96 @@ impl PdfApp {
             self.drag_symbol = Some(id.clone());
             self.pending_symbol = Some(id);
         }
+        if let Some(id) = export_id {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("导出符号")
+                .set_file_name(format!("{id}.kurisu-symbol.json"))
+                .add_filter("图库符号", &["json"])
+                .save_file()
+            {
+                match self.symbols.export_to(&id, &path) {
+                    Ok(()) => self.toast(format!("已导出：{}", path.display())),
+                    Err(e) => self.toast(e),
+                }
+            }
+        }
+        if let Some(id) = delete_id {
+            match self.symbols.remove_symbol(&id) {
+                Ok(()) => {
+                    if self.pending_symbol.as_deref() == Some(id.as_str()) {
+                        self.pending_symbol = None;
+                    }
+                    self.toast(format!("已从图库删除：{id}"));
+                }
+                Err(e) => self.toast(e),
+            }
+        }
+    }
+
+    /// 搜索结果面板：跨页列出每处命中（页码 + 上下文摘要），点击跳转。
+    pub(crate) fn search_results_window(&mut self, ctx: &egui::Context) {
+        if !self.show_search_results || self.search.hits.is_empty() {
+            return;
+        }
+        let mut open = true;
+        let mut jump: Option<usize> = None;
+        let hits: Vec<(usize, String)> = self
+            .search
+            .hits
+            .iter()
+            .map(|h| (h.page, h.context.clone()))
+            .collect();
+        let cur = self.search.current_hit;
+        let query = self.search.issued_query.clone();
+        let scr = ctx.content_rect();
+        let pos = egui::pos2(
+            (scr.right() - 330.0).max(scr.left() + 16.0),
+            (scr.top() + 110.0).max(scr.top() + 40.0),
+        );
+        egui::Window::new("搜索结果")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_pos(pos)
+            .default_width(300.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("「{}」共 {} 处", query, hits.len()));
+                    if ui.button("清除").clicked() {
+                        self.search.clear();
+                        self.show_search_results = false;
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (i, (page, snippet)) in hits.iter().enumerate() {
+                            let text = if snippet.is_empty() {
+                                format!("第 {} 页", page + 1)
+                            } else {
+                                format!("第 {} 页  {}", page + 1, snippet)
+                            };
+                            if ui.selectable_label(i == cur, text).clicked() {
+                                jump = Some(i);
+                            }
+                        }
+                    });
+            });
+        self.show_search_results = open && !self.search.hits.is_empty();
+        if let Some(i) = jump {
+            self.jump_to_search_hit(i, ctx);
+        }
     }
 
     pub(crate) fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
+        }
+        if self.zoom_presets_text.is_empty() {
+            self.zoom_presets_text =
+                kurisupdf::prefs::format_zoom_presets(&self.zoom_presets);
         }
         let mut open = true;
         // 不要贴在左上角：默认放在窗口水平居中、工具栏下方一点
@@ -1330,6 +1450,49 @@ impl PdfApp {
                 if self.annot.seq != seq_before {
                     self.annot.touch();
                 }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(egui::RichText::new("缩放预设").small().weak());
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.zoom_presets_text)
+                            .hint_text("50,75,100,150,200")
+                            .desired_width(176.0),
+                    );
+                    let apply = ui
+                        .button("应用")
+                        .on_hover_text("百分比用逗号分隔；应用后写入 exe 同目录 kurisupdf.conf")
+                        .clicked()
+                        || resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if apply {
+                        let v = kurisupdf::prefs::parse_zoom_presets(&self.zoom_presets_text);
+                        self.zoom_presets = v;
+                        self.zoom_presets_text =
+                            kurisupdf::prefs::format_zoom_presets(&self.zoom_presets);
+                        if let Some(p) = prefs_path() {
+                            if let Err(e) =
+                                kurisupdf::prefs::save_zoom_presets(&p, &self.zoom_presets)
+                            {
+                                self.toast(e);
+                            } else {
+                                self.toast("缩放预设已保存");
+                            }
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.small_button("恢复默认").clicked() {
+                        self.zoom_presets =
+                            kurisupdf::prefs::DEFAULT_ZOOM_PRESETS.to_vec();
+                        self.zoom_presets_text =
+                            kurisupdf::prefs::format_zoom_presets(&self.zoom_presets);
+                        if let Some(p) = prefs_path() {
+                            let _ = kurisupdf::prefs::save_zoom_presets(&p, &self.zoom_presets);
+                        }
+                    }
+                    ui.weak("工具栏缩放菜单的快捷档位");
+                });
 
                 ui.add_space(4.0);
                 ui.separator();

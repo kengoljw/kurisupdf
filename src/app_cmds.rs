@@ -17,11 +17,19 @@ impl PdfApp {
         if self.key_capture.is_some() {
             return;
         }
-        // 复制：有文字选中就复制文字，否则复制选中的标注
+        // 复制：选了标注就复制标注本身；否则有文字选中就复制文字，再否则提示先选标注。
         if self.shortcuts.matches(ctx, Action::Copy) {
-            if !self.copy_text_selection() {
+            let has_annot_sel = self.annot.selected.is_some() || !self.annot.multi.is_empty();
+            if self.annot.tool == Tool::TextSelect && self.copy_text_selection() {
+                // 选字模式优先复制文字
+            } else if has_annot_sel {
+                self.copy_annots();
+            } else if !self.copy_text_selection() {
                 self.copy_annots();
             }
+        }
+        if self.shortcuts.matches(ctx, Action::Print) {
+            self.run_cmd(Cmd::Print, &ctx);
         }
         if self.shortcuts.matches(ctx, Action::Paste) {
             self.paste_annots();
@@ -32,7 +40,7 @@ impl PdfApp {
                 .annot
                 .items
                 .iter()
-                .filter(|a| !a.from_pdf && a.visible)
+                .filter(|a| a.visible && !a.locked)
                 .map(|a| a.id)
                 .collect();
             let n = self.annot.multi.len();
@@ -304,6 +312,21 @@ impl PdfApp {
     /// 画布右键菜单内容（抽出便于预览/测试，避免项与动作脱节）。
     pub(crate) fn canvas_menu_ui(&mut self, ui: &mut egui::Ui) {
                 ui.set_min_width(190.0);
+                let has_annot_sel = self.annot.selected.is_some() || !self.annot.multi.is_empty();
+                ui.label(egui::RichText::new("标注").small().weak());
+                if icons::menu_item(ui, "copy", "复制标注  Ctrl+C", false, has_annot_sel).clicked() {
+                    self.copy_annots();
+                    ui.close();
+                }
+                if icons::menu_item(ui, "paste", "粘贴标注  Ctrl+V", false, !self.annot_clip.is_empty()).clicked() {
+                    self.paste_annots();
+                    ui.close();
+                }
+                if icons::menu_item(ui, "copy", "原地再制一份  Ctrl+D", false, has_annot_sel).clicked() {
+                    self.duplicate_selected();
+                    ui.close();
+                }
+                ui.separator();
                 ui.label(egui::RichText::new("模式").small().weak());
                 let mode = if self.annot.tool == Tool::Hand {
                     Tool::Hand
@@ -595,21 +618,19 @@ impl PdfApp {
                     tip.push_str("\n深度放大：只渲染视口这一块，1200% 也清晰");
                 }
                 ui.add_enabled_ui(has_doc, |ui| {
+                    let presets = self.zoom_presets.clone();
                     let _ = ui
                         .menu_button(
                         egui::RichText::new(format!("{:.0}%", self.scale * 100.0)).monospace(),
                         |ui| {
                             ui.set_min_width(120.0);
-                            for (label, s) in [
-                                ("50%", 0.5f32),
-                                ("75%", 0.75),
-                                ("100%", 1.0),
-                                ("150%", 1.5),
-                                ("200%", 2.0),
-                                ("400%", 4.0),
-                                ("800%", 8.0),
-                                ("1200%", 12.0),
-                            ] {
+                            for s in presets {
+                                let p = s * 100.0;
+                                let label = if (p - p.round()).abs() < 0.05 {
+                                    format!("{:.0}%", p)
+                                } else {
+                                    format!("{:.1}%", p)
+                                };
                                 if ui.button(label).clicked() {
                                     self.set_scale(s);
                                     ui.close();
@@ -690,6 +711,13 @@ impl PdfApp {
                 item(ui, "open", "打开…  Ctrl+O", Cmd::Open, true);
                 item(
                     ui,
+                    "photo",
+                    "从图片新建 PDF…（PNG/JPG）",
+                    Cmd::NewPdfFromImage,
+                    true,
+                );
+                item(
+                    ui,
                     "save_as",
                     "另存为…（含标注）  Ctrl+Shift+S",
                     Cmd::SaveAs,
@@ -761,6 +789,13 @@ impl PdfApp {
                     Cmd::CloseTab,
                     !self.tabs.is_empty(),
                 );
+                item(
+                    ui,
+                    "print",
+                    "打印…  Ctrl+P",
+                    Cmd::Print,
+                    has_doc,
+                );
             }
             MenuKind::Edit => {
                 item(ui, "undo", "撤销  Ctrl+Z", Cmd::Undo, self.annot.can_undo());
@@ -825,6 +860,13 @@ impl PdfApp {
                     "page_new",
                     "在当前页后插入空白页",
                     Cmd::InsertBlankPage,
+                    has_doc,
+                );
+                item(
+                    ui,
+                    "photo",
+                    "用图片新建页面…（可多选，插在当前页后）",
+                    Cmd::InsertImagePage,
                     has_doc,
                 );
                 item(
@@ -1046,6 +1088,8 @@ impl PdfApp {
             Cmd::ReplaceBase => self.replace_base_dialog(ctx),
             Cmd::InsertImage => self.insert_image(ctx),
             Cmd::InsertBlankPage => self.insert_blank_page(ctx),
+            Cmd::NewPdfFromImage => self.new_pdf_from_images(ctx),
+            Cmd::InsertImagePage => self.insert_image_pages(ctx),
             Cmd::InsertPagesFrom => self.insert_pages_from_pdf(ctx),
             Cmd::DeletePage => self.delete_current_page(ctx),
             Cmd::RotatePage => self.rotate_current_page(ctx),
@@ -1075,6 +1119,7 @@ impl PdfApp {
             }
             Cmd::CopyAnnots => self.copy_annots(),
             Cmd::PasteAnnots => self.paste_annots(),
+            Cmd::Print => self.print_current(),
         }
     }
 

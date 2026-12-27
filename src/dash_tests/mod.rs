@@ -232,8 +232,13 @@
         PdfApp {
             pdfium: None,
             doc: None,
+            doc_bytes: None,
             rotation: 0,
             show_settings: false,
+            show_search_results: false,
+            zoom_presets: kurisupdf::prefs::DEFAULT_ZOOM_PRESETS.to_vec(),
+            zoom_presets_text: String::new(),
+            symbol_defaults: std::collections::HashMap::new(),
             show_symbols: false,
             show_stamps: false,
             stamp_text: String::new(),
@@ -366,6 +371,7 @@
             textsel: textsel::TextSel::default(),
             chars_cache: HashMap::new(),
             pending_open: None,
+            pending_open_mem: None,
             pending_open_queue: std::collections::VecDeque::new(),
             pending_view_reload: None,
             pending_replace_base: None,
@@ -764,7 +770,7 @@
         );
     }
 
-    /// 图库选符号后点画布生成 Shape::Symbol 标注（可连续放）。
+    /// 图库选符号后：按下起稿、松手落位；单击用默认尺寸，落位后自动退出放置模式便于编辑。
     #[test]
     fn placing_a_symbol_creates_symbol_annotation() {
         let mut app = test_app();
@@ -775,6 +781,7 @@
         app.pending_symbol = Some(def.id.clone());
         app.annot.tool = Tool::Select;
 
+        // 按下开始起草
         assert!(app.handle_annotation_input(
             avail,
             Some(egui::pos2(400.0, 300.0)),
@@ -783,20 +790,112 @@
             true,
             false
         ));
-        assert_eq!(app.annot.items.len(), 1, "点一下就放一个符号");
+        assert!(app.annot.draft.is_some(), "按下后应有符号草稿");
+        // 松手落位（没拖动 → 默认 48pt）
+        app.handle_annotation_input(
+            avail,
+            Some(egui::pos2(400.0, 300.0)),
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(app.annot.items.len(), 1, "松手后应落下一个符号");
         match &app.annot.items[0].shape {
             Shape::Symbol { id, a, b } => {
                 assert_eq!(id, &def.id);
-                assert!((b.x - a.x).abs() > 10.0, "放置框不该退化");
+                assert!((b.x - a.x - 48.0).abs() < 1.0, "单击默认 48pt 方框");
+                assert!((b.y - a.y - 48.0).abs() < 1.0);
             }
             other => panic!("放出来的不是符号：{other:?}"),
         }
-        app.handle_annotation_input(avail, Some(egui::pos2(500.0, 340.0)), true, false, true, false);
-        assert_eq!(app.annot.items.len(), 2, "保持选中时可以连续放");
-        // 清除后不再落位（Esc 由快捷键处理）
-        app.pending_symbol = None;
-        app.handle_annotation_input(avail, Some(egui::pos2(560.0, 380.0)), true, false, true, false);
-        assert_eq!(app.annot.items.len(), 2, "取消后不该再落位");
+        assert!(app.pending_symbol.is_none(), "落位后应退出放置模式");
+        assert_eq!(app.annot.tool, Tool::Select, "落位后回到选择工具");
+        // 拖拽可自定义放置框大小
+        app.pending_symbol = Some(def.id.clone());
+        app.handle_annotation_input(
+            avail,
+            Some(egui::pos2(500.0, 320.0)),
+            true,
+            false,
+            true,
+            false,
+        );
+        app.handle_annotation_input(
+            avail,
+            Some(egui::pos2(620.0, 400.0)),
+            false,
+            false,
+            true,
+            false,
+        );
+        app.handle_annotation_input(
+            avail,
+            Some(egui::pos2(620.0, 400.0)),
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(app.annot.items.len(), 2, "拖拽松手应落第二个符号");
+        match &app.annot.items[1].shape {
+            Shape::Symbol { a, b, .. } => {
+                assert!((b.x - a.x).abs() > 48.0, "拖拽框应大于默认尺寸");
+            }
+            other => panic!("拖拽落位不是符号：{other:?}"),
+        }
+    }
+
+    /// 分解图库符号：变成可逐个编辑的标注（折线/多边形/文字）。
+    #[test]
+    fn elevation_symbol_uses_gb_auto_size_and_default_text() {
+        let mut app = test_app();
+        let avail = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        assert!(app.symbols.get("yq-elevation").is_some());
+        app.pending_symbol = Some("yq-elevation".into());
+        app.annot.tool = Tool::Select;
+        app.handle_annotation_input(avail, Some(egui::pos2(400.0, 300.0)), true, false, true, false);
+        app.handle_annotation_input(avail, Some(egui::pos2(400.0, 300.0)), false, false, false, true);
+        assert_eq!(app.annot.items.len(), 1);
+        let a = &app.annot.items[0];
+        match &a.shape {
+            Shape::Symbol { id, a, b } => {
+                assert_eq!(id, "yq-elevation");
+                // 612×792pt 约 A4：3.5mm 字高 → 总高 7.25mm ≈ 20.55pt，宽约为高的 1.93 倍
+                let (w, h) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+                assert!((h - 20.55).abs() < 0.8, "高度 {h}");
+                assert!((w - h * 14.0 / 7.25).abs() < 1.0, "宽度 {w}");
+            }
+            other => panic!("不是标高符号：{other:?}"),
+        }
+        assert!(a.symbol_texts.is_empty(), "默认文字来自符号定义 ±0.000");
+        let def = app.symbols.get("yq-elevation").unwrap();
+        assert_eq!(def.texts[0].text, "±0.000");
+    }
+
+    #[test]
+    fn exploding_symbol_yields_editable_annotations() {
+        let mut app = test_app();
+        let def = app.symbols.all()[0].clone();
+        let id = app.annot.add(
+            0,
+            Shape::Symbol {
+                id: def.id.clone(),
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(200.0, 160.0),
+            },
+            kurisupdf::annotations::Style::default(),
+        );
+        app.annot.select_only(id);
+        app.explode_selected_symbol();
+        assert!(
+            app.annot
+                .items
+                .iter()
+                .all(|a| !matches!(a.shape, Shape::Symbol { .. })),
+            "分解后不应残留符号标注"
+        );
+        assert!(app.annot.items.len() >= 2, "应拆出多条矢量路径");
     }
 
     /// 端到端回归：选中已有标注后改样式须落到标注上。
@@ -1034,8 +1133,11 @@
         // 页面编辑后的视图重载也可能占锁而推迟：同样等到完成
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while app.page_count != pages + 1 {
-            if let Some((p, pw)) = app.pending_view_reload.take() {
-                app.load_view_from(&p, pw.as_deref(), &ctx);
+            if let Some(r) = app.pending_view_reload.take() {
+                match r {
+                    crate::ViewReload::File(p, pw) => app.load_view_from(&p, pw.as_deref(), &ctx),
+                    crate::ViewReload::Memory(b) => app.load_view_from_bytes(b, &ctx),
+                }
             }
             if app.page_count == pages + 1 {
                 break;
@@ -1198,8 +1300,12 @@
         app.annot.tool = Tool::Label;
         let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
         app.last_viewport = avail;
-        app.handle_annotation_input(avail, Some(egui::pos2(320.0, 260.0)), true, false, true, false);
-        let id = app.annot.selected.expect("应有新标签");
+        let first = egui::pos2(320.0, 260.0);
+        let second = egui::pos2(460.0, 300.0);
+        app.handle_annotation_input(avail, Some(first), true, false, true, false);
+        assert!(app.annot.selected.is_none(), "第一次点击不应立即生成标签");
+        app.handle_annotation_input(avail, Some(second), true, false, true, false);
+        let id = app.annot.selected.expect("第二次点击后应有新标签");
         // 先结束文字编辑（放置后会自动打开编辑框）
         app.handle_annotation_input(avail, Some(egui::pos2(800.0, 800.0)), true, false, true, false);
         app.annot.selected = Some(id);
@@ -1680,6 +1786,8 @@
             locked: false,
             rot: 0.0,
             label_off: Pt::new(0.0, 0.0),
+            symbol_texts: Vec::new(),
+        symbol_size_locked: false,
         };
         app.annot.items.push(a);
         assert_eq!(app.annot.user_hash(), before, "PDF 自带标注不该影响用户哈希");

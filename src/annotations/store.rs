@@ -20,6 +20,12 @@ pub struct Annotation {
     /// 测量文字相对默认位置的偏移（用户拖动文字）。
     #[serde(default)]
     pub label_off: Pt,
+    /// 图库符号的文字属性覆盖（与 SymbolDef.texts 按下标对应）。
+    #[serde(default)]
+    pub symbol_texts: Vec<String>,
+    /// 图库符号尺寸锁定（锁定后属性改尺寸/拖手柄都不改大小）。
+    #[serde(default)]
+    pub symbol_size_locked: bool,
 }
 
 impl Annotation {
@@ -393,6 +399,32 @@ impl AnnotStore {
         true
     }
 
+    /// 导出/写回时需要移除的原 PDF 标注槽位：
+    /// 已接管/删除的，以及 KurisuPDF 能重新规范写出的 PDF 自带标注（修复旧版乱码/红底等）。
+    pub fn export_hidden_pdf(&self) -> std::collections::BTreeSet<(usize, usize)> {
+        let mut out = self.hidden_pdf.clone();
+        for a in &self.items {
+            if !a.visible || !a.from_pdf {
+                continue;
+            }
+            if matches!(
+                a.shape,
+                Shape::Text { .. }
+                    | Shape::Label { .. }
+                    | Shape::Rect { .. }
+                    | Shape::Ellipse { .. }
+                    | Shape::Line { .. }
+                    | Shape::Freehand { .. }
+                    | Shape::TextMark { .. }
+            ) {
+                if let Some(slot) = self.pdf_slots.get(&a.id) {
+                    out.insert(*slot);
+                }
+            }
+        }
+        out
+    }
+
     pub fn structural_hash(&self) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut mix = |v: u64| {
@@ -496,6 +528,8 @@ impl AnnotStore {
             locked: false,
             rot: 0.0,
             label_off: Pt::default(),
+            symbol_texts: Vec::new(),
+            symbol_size_locked: false,
         });
         self.touch();
         id

@@ -85,8 +85,8 @@ pub(crate) struct LoupeTex {
 /// pdfium 读取临时镜像文件，同样不碰原文件。
 pub(crate) struct WorkingDoc {
     pub(crate) doc: lopdf::Document,
-    /// pdfium 读取的镜像文件（临时目录，切标签/关闭时删）。
-    pub(crate) temp: std::path::PathBuf,
+    /// pdfium 读取的镜像文件（临时目录，切标签/关闭时删）；纯内存文档为 None。
+    pub(crate) temp: Option<std::path::PathBuf>,
     /// 有未保存的页面改动。
     pub(crate) dirty: bool,
 }
@@ -95,6 +95,8 @@ pub(crate) struct WorkingDoc {
 pub(crate) struct DocState {
     pub(crate) doc: Option<Arc<PdfDocument<'static>>>,
     pub(crate) doc_path: Option<std::path::PathBuf>,
+    /// 纯内存文档（图片新建、尚未另存）的 PDF 字节，不落盘。
+    pub(crate) doc_bytes: Option<Vec<u8>>,
     pub(crate) page_index: usize,
     pub(crate) page_count: usize,
     pub(crate) page_dims: Vec<(f32, f32)>,

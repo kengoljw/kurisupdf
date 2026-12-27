@@ -29,8 +29,8 @@ pub struct RegionSrc {
 }
 
 enum RenderCmd {
-    SetDoc(Arc<PdfDocument<'static>>),
-    SetSrc(RegionSrc),
+    SetDoc(Arc<PdfDocument<'static>>, u64),
+    SetSrc(Option<RegionSrc>, u64),
     Batch(Vec<RenderReq>),
     /// 预热：提前做掉某页的 `FPDF_LoadPage`（不渲染）；密集图纸约 400ms。
     Warm(usize),
@@ -101,16 +101,14 @@ impl Renderer {
         self.spawn_failed.as_deref()
     }
 
-    /// 切换当前文档（渲染线程会持有同一个 `Arc`）。
-    pub fn set_doc(&self, doc: Arc<PdfDocument<'static>>) {
-        let _ = self.cmd_tx.send(RenderCmd::SetDoc(doc));
+    /// 切换当前文档（渲染线程会持有同一个 `Arc`）。`gen` 是文档代次，旧代次的命令/批次会被忽略。
+    pub fn set_doc(&self, doc: Arc<PdfDocument<'static>>, gen: u64) {
+        let _ = self.cmd_tx.send(RenderCmd::SetDoc(doc, gen));
     }
 
-    /// 告诉渲染线程怎么做"分块整页渲染"（需要 dll/文件路径/密码）。
-    pub fn set_src(&self, src: Option<RegionSrc>) {
-        if let Some(src) = src {
-            let _ = self.cmd_tx.send(RenderCmd::SetSrc(src));
-        }
+    /// 告诉渲染线程怎么做"分块整页渲染"（需要 dll/文件路径/密码）；`None` 表示当前文档没有文件路径。
+    pub fn set_src(&self, src: Option<RegionSrc>, gen: u64) {
+        let _ = self.cmd_tx.send(RenderCmd::SetSrc(src, gen));
     }
 
     /// 发起一批渲染请求。批内所有页都会渲染；空闲时会预热指定页。
@@ -201,6 +199,7 @@ fn render_loop(
     req_gen: Arc<AtomicU64>,
 ) {
     let mut doc: Option<Arc<PdfDocument<'static>>> = None;
+    let mut doc_gen: u64 = 0;
     // 分块整页渲染用的第二份文档句柄（懒打开；打不开就退回整页渲染）
     let mut src: Option<RegionSrc> = None;
     let mut ffi: Option<PdfFfi> = None;
@@ -210,14 +209,21 @@ fn render_loop(
     let mut pending_full: Vec<RenderReq> = Vec::new();
 
     while let Ok(first) = rx.recv() {
-        let mut latest_doc: Option<Arc<PdfDocument<'static>>> = None;
-        let mut latest_src: Option<RegionSrc> = None;
+        let mut latest_doc: Option<(Arc<PdfDocument<'static>>, u64)> = None;
+        let mut latest_src: Option<(Option<RegionSrc>, u64)> = None;
         let mut latest_batch: Option<Vec<RenderReq>> = None;
 
         let mut warm: Option<usize> = None;
         match first {
-            RenderCmd::SetDoc(d) => latest_doc = Some(d),
-            RenderCmd::SetSrc(s) => latest_src = Some(s),
+            RenderCmd::SetDoc(d, g) => {
+                latest_doc = Some((d, g));
+                latest_src = None;
+                // 换文档：旧文档的批次作废；但之后入队的新批次要保留
+                if let Some(prev) = latest_batch.take() {
+                    cancel_reqs(&tx, prev);
+                }
+            }
+            RenderCmd::SetSrc(s, g) => latest_src = Some((s, g)),
             RenderCmd::Batch(reqs) => latest_batch = Some(reqs),
             RenderCmd::Warm(p) => warm = Some(p),
         }
@@ -225,8 +231,15 @@ fn render_loop(
         // 清空此刻队列里积压的命令，只保留最新文档和最新批次。
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
-                RenderCmd::SetDoc(d) => latest_doc = Some(d),
-                RenderCmd::SetSrc(s) => latest_src = Some(s),
+                RenderCmd::SetDoc(d, g) => {
+                    latest_doc = Some((d, g));
+                    latest_src = None;
+                    // 新文档之前的旧批次作废；新文档之后入队的批次不动
+                    if let Some(prev) = latest_batch.take() {
+                        cancel_reqs(&tx, prev);
+                    }
+                }
+                RenderCmd::SetSrc(s, g) => latest_src = Some((s, g)),
                 // 上一批还没渲就被顶掉 → 回传"取消"，主线程好清掉在途标记
                 RenderCmd::Batch(reqs) => {
                     if let Some(prev) = latest_batch.replace(reqs) {
@@ -269,23 +282,33 @@ fn render_loop(
             }
         }
 
-        if let Some(d) = latest_doc {
+        if let Some((d, g)) = latest_doc {
             doc = Some(d);
-            // 切换文档后，之前的批次作废（回传"取消"，别让主线程挂着在途标记）
-            cancel_reqs(&tx, latest_batch.take().unwrap_or_default());
+            doc_gen = g;
+            // 换文档：旧文档的文件句柄/分块流式上下文必须丢掉，否则会继续拿旧文件
+            // 渲整页（纯内存文档没有文件路径，旧的 RegionSrc 会串图）。
+            src = None;
+            ffi = None;
+            ffi_failed = false;
+            // 挂起的旧批次作废（回传"取消"，别让主线程挂着在途标记）；最新批次保留。
             cancel_reqs(&tx, std::mem::take(&mut pending_region));
             cancel_reqs(&tx, std::mem::take(&mut pending_full));
         }
 
-        if let Some(s) = latest_src {
-            src = Some(s);
-            ffi = None;
-            ffi_failed = false;
+        if let Some((s, g)) = latest_src {
+            if g == doc_gen {
+                src = s;
+                ffi = None;
+                ffi_failed = false;
+            }
         }
 
         if let Some(batch) = latest_batch {
+            let (good, stale): (Vec<RenderReq>, Vec<RenderReq>) =
+                batch.into_iter().partition(|r| r.gen == doc_gen);
+            cancel_reqs(&tx, stale);
             let (reg, full): (Vec<RenderReq>, Vec<RenderReq>) =
-                batch.into_iter().partition(|r| r.region.is_some());
+                good.into_iter().partition(|r| r.region.is_some());
             // 只替换这一类的挂起项，另一类继续排队；被顶掉的回传"取消"
             if !reg.is_empty() {
                 cancel_reqs(&tx, std::mem::replace(&mut pending_region, reg));

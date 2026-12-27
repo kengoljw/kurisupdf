@@ -158,9 +158,12 @@ pub(crate) fn translate_shape(shape: &mut Shape, dx: f32, dy: f32) {
                 mv(p);
             }
         }
-        Shape::Label { pos, anchor, .. } => {
+        Shape::Label { pos, anchor, elbow, .. } => {
             mv(pos);
             mv(anchor);
+            if let Some(e) = elbow {
+                mv(e);
+            }
         }
         Shape::Text { pos, .. } => mv(pos),
         Shape::TextMark { rects, .. } => {

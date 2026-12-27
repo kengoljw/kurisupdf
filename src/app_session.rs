@@ -142,7 +142,10 @@ impl PdfApp {
         let new_id = self.annot.add(page, shape, style);
         self.annot.select_only(new_id);
         self.annot.sub = SubSel::None;
-        self.toast("已放置符号（Esc 结束）");
+        self.pending_symbol = None;
+        self.drag_symbol = None;
+        self.annot.tool = Tool::Select;
+        self.toast("已放置符号（拖手柄调大小，属性面板可换符号/改文字）");
     }
 
     /// 打开「存进图库」：把选中的标注（多选也行）抽成一个符号。
@@ -215,6 +218,9 @@ impl PdfApp {
         match def.save_to_dir(&dir) {
             Ok(path) => {
                 let added = self.symbols.add(def);
+                if added {
+                    self.symbols.record_source(&id, path);
+                }
                 self.pending_symbol = Some(id.clone());
                 self.show_symbols = true;
                 self.toast(if added {
@@ -226,7 +232,6 @@ impl PdfApp {
                 } else {
                     format!("这个 id 已经有符号了，换一个名字")
                 });
-                let _ = path;
             }
             Err(e) => self.toast(e),
         }
@@ -263,6 +268,9 @@ impl PdfApp {
                 .unwrap_or(0);
             self.search.apply_reply(&reply);
             self.search.trigger_search = false;
+            if !reply.hits.is_empty() {
+                self.show_search_results = true;
+            }
             if std::env::var("KURISU_TIMING").is_ok() {
                 eprintln!("SEARCH 「{}」{}ms，命中 {} 处", reply.query, ms, reply.hits.len());
             }
@@ -353,6 +361,64 @@ impl PdfApp {
         self.toast(format!(
             "已按参考点缩放 {s:.3}×（宽 {w:.1} → {nw:.1} pt，高 {nh:.1} pt）"
         ));
+    }
+
+
+    /// 把选中的图库符号展开成可逐个编辑的折线/多边形/文字标注（分解）。
+    pub(crate) fn explode_selected_symbol(&mut self) {
+        let ids = self.annot.selected_ids();
+        let mut jobs = Vec::new();
+        for id in ids {
+            let Some(a) = self.annot.get(id) else { continue };
+            if let Shape::Symbol { id: sid, a: p, b: q } = &a.shape {
+                jobs.push((id, a.page, sid.clone(), *p, *q, a.rot, a.style.clone(), a.symbol_texts.clone()));
+            }
+        }
+        if jobs.is_empty() {
+            self.toast("先选中图库符号再分解");
+            return;
+        }
+        self.begin_edit();
+        let mut made = 0usize;
+        for (aid, page, sid, p, q, rot, style, overrides) in jobs {
+            let Some(def) = self.symbols.get(&sid).cloned() else { continue };
+            self.annot.items.retain(|x| x.id != aid);
+            for (pts, closed, _filled) in def.place(p, q, rot) {
+                if pts.len() < 2 {
+                    continue;
+                }
+                let shape = if closed {
+                    Shape::Polygon {
+                        points: pts.clone(),
+                        bulges: vec![0.0; pts.len()],
+                    }
+                } else {
+                    Shape::Polyline {
+                        points: pts.clone(),
+                        bulges: vec![0.0; pts.len()],
+                    }
+                };
+                self.annot.add(page, shape, style.clone());
+                made += 1;
+            }
+            for (i, (pos, text, size)) in def.place_texts(p, q, rot).into_iter().enumerate() {
+                let shown = overrides
+                    .get(i)
+                    .filter(|t| !t.is_empty())
+                    .cloned()
+                    .unwrap_or(text);
+                if shown.is_empty() {
+                    continue;
+                }
+                let mut st = style.clone();
+                st.font_size = size.max(1.0);
+                st.text_frame = false;
+                self.annot.add(page, Shape::Text { pos, text: shown }, st);
+                made += 1;
+            }
+        }
+        self.annot.touch();
+        self.toast(format!("已分解为 {made} 个可编辑标注"));
     }
 
 }

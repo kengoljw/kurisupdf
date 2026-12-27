@@ -83,17 +83,20 @@ impl PdfApp {
         let is_cloud = a.style.line_style == LineStyle::Cloud;
         let is_text = a.shape.is_text();
         let is_image = matches!(a.shape, Shape::Image { .. });
+        let is_symbol_kind = matches!(a.shape, Shape::Symbol { .. });
 
         // 高度必须用常数：取上一帧尺寸会与位置互相影响而抖动，背景框还会画出去一行。
         let mut base_h = props_panel_height(
             is_text || is_label,
             is_poly || is_line,
             self.props_more,
-            a.from_pdf || self.annot.selected_ids().len() > 1,
+            self.annot.selected_ids().len() > 1,
         );
         if self.props_more && is_image {
             base_h += 22.0;
         }
+        let mut kind = crate::app_props_kind::props_kind_for(&a.shape);
+        base_h += kind.extra_height(self, a);
         let size = egui::vec2(PROPS_W, base_h);
         let shape_rect = screen_box
             .unwrap_or_else(|| {
@@ -142,30 +145,31 @@ impl PdfApp {
                             .weak(),
                     );
                 }
-                if from_pdf {
-                    ui.label(egui::RichText::new("只读").small().weak())
-                        .on_hover_text("来自 PDF 的标注");
-                }
-                ui.add_enabled_ui(!from_pdf, |ui| {
+                let _ = from_pdf;
+                ui.add_enabled_ui(true, |ui| {
+                    kind.ui(self, ui, id);
                     self.props_body(
                         ui, can_fill, is_poly, is_polygon, is_line, is_text, is_label, is_cloud,
                         is_image,
                     );
                 });
                 ui.horizontal(|ui| {
-                    if icons::button(
-                        ui,
-                        "save",
-                        "把当前属性保存为新建标注的默认样式",
-                        !from_pdf,
-                        false,
-                        20.0,
-                    )
-                    .clicked()
-                    {
-                        self.save_style_as_default();
+                    // 符号属性区已有“设为默认”，这里不再重复放一个保存按钮。
+                    if !is_symbol_kind {
+                        if icons::button(
+                            ui,
+                            "save",
+                            "把当前属性保存为新建标注的默认样式",
+                            true,
+                            false,
+                            20.0,
+                        )
+                        .clicked()
+                        {
+                            self.save_style_as_default();
+                        }
                     }
-                    if icons::button(ui, "delete", "删除该标注  (Delete)", !from_pdf, false, 20.0)
+                    if icons::button(ui, "delete", "删除该标注  (Delete)", true, false, 20.0)
                         .clicked()
                     {
                         close = true;
@@ -263,50 +267,49 @@ impl PdfApp {
                 self.annot.apply_style_to_selected();
             }
 
-            if num_cursor(&ui
-                .add_sized(egui::vec2(46.0, 20.0),
-                    egui::DragValue::new(&mut self.annot.style.width)
-                        .range(0.3..=20.0)
-                        .speed(0.1),
+            let mut lw = self.annot.style.width;
+            if ui
+                .add_sized(
+                    egui::vec2(58.0, 20.0),
+                    egui::Slider::new(&mut lw, 0.3..=20.0)
+                        .fixed_decimals(1)
+                        .step_by(0.2),
                 )
-                .on_hover_text("线宽 (pt)"))
+                .on_hover_text("线宽 (pt)：拖动滑竿或点击数字输入")
                 .changed()
             {
+                self.annot.style.width = lw;
                 self.annot.apply_style_to_selected();
             }
         });
 
         ui.horizontal(|ui| {
             if can_fill && self.annot.style.fill.is_some() {
-                let r = ui
-                    .add_sized(
-                        egui::vec2(48.0, 20.0),
-                        egui::DragValue::new(&mut self.annot.style.fill_alpha).range(0..=255),
-                    )
-                    .on_hover_text("填充透明度 α（0-255）");
-                if num_cursor(&r).changed() {
+                if percent_slider(ui, &mut self.annot.style.fill_alpha, "填充透明度（%）")
+                    .on_hover_text("填充透明度：拖动滑竿，或点击百分比数字直接输入")
+                    .changed()
+                {
                     self.annot.apply_style_to_selected();
                 }
             }
-            if num_cursor(&ui
-                .add_sized(
-                    egui::vec2(48.0, 20.0),
-                    egui::DragValue::new(&mut self.annot.style.opacity).range(0..=255),
-                )
-                .on_hover_text("整体不透明度 α（0-255）"))
+            if percent_slider(ui, &mut self.annot.style.opacity, "整体不透明度（%）")
+                .on_hover_text("整体不透明度：拖动滑竿，或点击百分比数字直接输入")
                 .changed()
             {
                 self.annot.apply_style_to_selected();
             }
-            if num_cursor(&ui
-                .add_sized(egui::vec2(38.0, 20.0),
-                    egui::DragValue::new(&mut self.annot.style.font_size)
-                        .range(6.0..=96.0)
-                        .speed(0.5),
+            let mut fs = self.annot.style.font_size;
+            if ui
+                .add_sized(
+                    egui::vec2(58.0, 20.0),
+                    egui::Slider::new(&mut fs, 6.0..=96.0)
+                        .fixed_decimals(0)
+                        .step_by(1.0),
                 )
-                .on_hover_text("字号 (pt)"))
+                .on_hover_text("字号 (pt)：拖动滑竿或点击数字输入")
                 .changed()
             {
+                self.annot.style.font_size = fs;
                 self.annot.apply_style_to_selected();
             }
             if ui
@@ -746,5 +749,20 @@ impl PdfApp {
             });
         }
     }
+}
 
+
+/// 0..255 的内部 alpha/不透明度显示成 0..100% 滑竿，支持直接点击数字键盘输入。
+fn percent_slider(ui: &mut egui::Ui, value: &mut u8, hover: &str) -> egui::Response {
+    let mut pct = ((*value as f32) * 100.0 / 255.0).round() as u8;
+    let r = ui
+        .add_sized(
+            egui::vec2(58.0, 20.0),
+            egui::Slider::new(&mut pct, 0..=100).suffix("%").step_by(5.0),
+        )
+        .on_hover_text(hover);
+    if r.changed() {
+        *value = ((pct as f32) * 255.0 / 100.0).round().clamp(0.0, 255.0) as u8;
+    }
+    r
 }

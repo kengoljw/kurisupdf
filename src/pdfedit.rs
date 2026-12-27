@@ -187,6 +187,192 @@ pub fn insert_blank_page(
     Ok(at)
 }
 
+/// 一张已解码的图片页：RGB 像素 + 由图片 DPI 推算的页面尺寸（PDF 点）。
+pub struct ImagePage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    pub page_w: f32,
+    pub page_h: f32,
+}
+
+fn png_dpi_bytes(b: &[u8]) -> Option<f32> {
+    if !b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return None;
+    }
+    let mut i = 8usize;
+    while i + 12 <= b.len() {
+        let len = u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+        let typ = &b[i + 4..i + 8];
+        if i + 12 + len > b.len() {
+            break;
+        }
+        if typ == b"pHYs" && len >= 9 && b[i + 8 + 8] == 1 {
+            let ppu = u32::from_be_bytes([b[i + 8], b[i + 9], b[i + 10], b[i + 11]]);
+            if ppu > 0 {
+                return Some(ppu as f32 * 0.0254);
+            }
+        }
+        if typ == b"IEND" {
+            break;
+        }
+        i += 12 + len;
+    }
+    None
+}
+
+fn jpeg_dpi_bytes(b: &[u8]) -> Option<f32> {
+    if !b.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 4 <= b.len() {
+        if b[i] != 0xFF {
+            break;
+        }
+        let marker = b[i + 1];
+        if marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD9).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+        if len < 2 || i + 2 + len > b.len() {
+            break;
+        }
+        let d = &b[i + 4..i + 2 + len];
+        if marker == 0xE0 && d.starts_with(b"JFIF\0") && d.len() >= 12 {
+            let units = d[7];
+            let x = u16::from_be_bytes([d[8], d[9]]);
+            if x > 0 {
+                match units {
+                    1 => return Some(x as f32),
+                    2 => return Some(x as f32 * 2.54),
+                    _ => {}
+                }
+            }
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// 解码一张图片为可写入 PDF 页面的 RGB 数据；有透明通道的按白底合成。
+/// 页面按 **1 像素 = 1 PDF 点** 建，100% 缩放时与原图逐像素一致；
+/// 像素数据无损 Flate 嵌入，不采样、不压缩掉清晰度。
+pub fn decode_image_page(bytes: &[u8]) -> Res<ImagePage> {
+    let img = image::load_from_memory(bytes).map_err(|e| err("这张图片读不出来", e))?;
+    let rgba = img.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    if width == 0 || height == 0 {
+        return Err(String::from("图片尺寸为 0"));
+    }
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for px in rgba.pixels() {
+        let a = px[3] as u32;
+        let inv = 255 - a;
+        for c in 0..3 {
+            let v = (px[c] as u32 * a + 255 * inv + 127) / 255;
+            rgb.push(v as u8);
+        }
+    }
+    let _ = (png_dpi_bytes(bytes), jpeg_dpi_bytes(bytes));
+    let page_w = (width as f32).clamp(1.0, 14400.0);
+    let page_h = (height as f32).clamp(1.0, 14400.0);
+    Ok(ImagePage {
+        width,
+        height,
+        rgb,
+        page_w,
+        page_h,
+    })
+}
+
+/// 确保文档有页面树（新建空文档时也适用）。
+fn ensure_page_tree(doc: &mut Document) -> Res<()> {
+    if let Ok(cat) = doc.catalog() {
+        if cat.get(b"Pages").and_then(|o| o.as_reference()).is_ok() {
+            return Ok(());
+        }
+    }
+    let pages_id = doc.new_object_id();
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Kids", Object::Array(Vec::new()));
+    pages.set("Count", Object::Integer(0));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+    let catalog_id = doc.add_object(Object::Dictionary({
+        let mut d = Dictionary::new();
+        d.set("Type", Object::Name(b"Catalog".to_vec()));
+        d.set("Pages", Object::Reference(pages_id));
+        d
+    }));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    Ok(())
+}
+
+/// 用一张图片新建一页并插到第 `at` 页之前（空文档/`at == 页数` 追加到最后）。
+/// 图片以 FlateDecode RGB Image XObject 嵌入，铺满整页（页面长宽比与图片一致）。
+pub fn insert_image_page(doc: &mut Document, at: usize, img: &ImagePage) -> Res<usize> {
+    if img.width == 0 || img.height == 0 || img.rgb.len() < img.width as usize * img.height as usize * 3 {
+        return Err("图片像素数据不完整".into());
+    }
+    ensure_page_tree(doc)?;
+    let mut ids = page_ids(doc);
+    let at = at.min(ids.len());
+
+    let mut img_dict = Dictionary::new();
+    img_dict.set("Type", Object::Name(b"XObject".to_vec()));
+    img_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+    img_dict.set("Width", Object::Integer(img.width as i64));
+    img_dict.set("Height", Object::Integer(img.height as i64));
+    img_dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+    img_dict.set("BitsPerComponent", Object::Integer(8));
+    img_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+    // 用快速档 zlib（level 1）：大扫描件也不卡 UI，仍是无损 RGB。
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    use std::io::Write as _;
+    enc.write_all(&img.rgb)
+        .map_err(|e| err("压缩图片数据失败", e))?;
+    let packed = enc.finish().map_err(|e| err("压缩图片数据失败", e))?;
+    img_dict.set("Length", Object::Integer(packed.len() as i64));
+    let stream = Stream::new(img_dict, packed);
+    let img_id = doc.add_object(Object::Stream(stream));
+
+    let content = format!(
+        "q {:.3} 0 0 {:.3} 0 0 cm /Im0 Do Q",
+        img.page_w.max(1.0),
+        img.page_h.max(1.0)
+    );
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+
+    let mut xobj = Dictionary::new();
+    xobj.set("Im0", Object::Reference(img_id));
+    let mut resources = Dictionary::new();
+    resources.set("XObject", Object::Dictionary(xobj));
+
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            0.into(),
+            0.into(),
+            Object::Real(img.page_w.max(1.0)),
+            Object::Real(img.page_h.max(1.0)),
+        ]),
+    );
+    page.set("Resources", Object::Dictionary(resources));
+    page.set("Contents", Object::Reference(content_id));
+    let page_id = doc.add_object(Object::Dictionary(page));
+
+    ids.insert(at, page_id);
+    rewrite_page_tree(doc, &ids)?;
+    Ok(at)
+}
+
 /// 跨文档深拷贝一个对象（含它引用的整棵子图）。
 fn copy_object(
     dst: &mut Document,
@@ -757,5 +943,47 @@ mod tests {
         move_page(&mut doc, 0, 2).unwrap();
         assert_eq!(page_size(&doc, 0).0, 201.0);
         assert_eq!(page_size(&doc, 2).0, 200.0);
+    }
+
+    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([200, 30, 40]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn image_bytes_become_a_page_in_existing_or_new_document() {
+        let png = tiny_png(240, 180);
+        let img = decode_image_page(&png).unwrap();
+        assert_eq!((img.width, img.height), (240, 180));
+        // 1 像素 = 1 PDF 点：240×180px → 240×180pt，100% 缩放逐像素对应
+        assert!((img.page_w - 240.0).abs() < 0.01, "w {}", img.page_w);
+        assert!((img.page_h - 180.0).abs() < 0.01, "h {}", img.page_h);
+
+        let mut doc = tiny_doc(2);
+        let at = insert_image_page(&mut doc, 1, &img).unwrap();
+        assert_eq!(at, 1);
+        assert_eq!(page_ids(&doc).len(), 3);
+        assert!((page_size(&doc, 1).0 - 240.0).abs() < 0.01);
+        assert!((page_size(&doc, 1).1 - 180.0).abs() < 0.01);
+
+        // 空文档直接用图片新建第一页
+        let mut fresh = Document::with_version("1.7");
+        insert_image_page(&mut fresh, 0, &img).unwrap();
+        let dir = std::env::temp_dir().join(format!("kurisu_imgpage_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("out.pdf");
+        save(&mut fresh, &path).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(page_ids(&loaded).len(), 1);
+        assert!((page_size(&loaded, 0).1 - 180.0).abs() < 0.01);
+        // 重新渲染/解析能读到图片流
+        let page_id = page_ids(&loaded)[0];
+        let page = loaded.get_object(page_id).unwrap().as_dict().unwrap();
+        assert!(page.get(b"Resources").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

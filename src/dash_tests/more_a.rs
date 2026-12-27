@@ -1011,16 +1011,19 @@
         let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
         app.last_viewport = avail;
         let pos = egui::pos2(320.0, 260.0);
+        let second = egui::pos2(520.0, 300.0);
         app.handle_annotation_input(avail, Some(pos), true, false, true, false);
-        let id = app.annot.selected.expect("应该选中新建的标签");
+        assert!(app.annot.selected.is_none(), "第一次点击只固定引线起点");
+        app.handle_annotation_input(avail, Some(pos), false, false, false, true);
+        app.handle_annotation_input(avail, Some(second), true, false, true, false);
+        let id = app.annot.selected.expect("第二次点击后应该选中新建的标签");
         let click = app.screen_to_pdf(0, pos, avail).unwrap();
+        let elbow_click = app.screen_to_pdf(0, second, avail).unwrap();
         match &app.annot.get(id).unwrap().shape {
-            Shape::Label { anchor, pos: text_pos, .. } => {
-                assert!(anchor.dist(&click) < 1.5, "锚点应落在点击位置");
-                assert!(
-                    text_pos.x > anchor.x && text_pos.y > anchor.y,
-                    "文字框应在右上方"
-                );
+            Shape::Label { anchor, elbow, .. } => {
+                assert!(anchor.dist(&click) < 1.5, "锚点应落在第一次点击位置");
+                let elbow = elbow.expect("两次点击应记录水平横线起点");
+                assert!(elbow.dist(&elbow_click) < 1.5, "水平线起点应在第二次点击位置");
             }
             other => panic!("应该是 Label，实际 {other:?}"),
         }
@@ -1047,7 +1050,7 @@
         app.save_path = Some(dir.join("drawing.kurisu.json"));
         app.working = Some(WorkingDoc {
             doc: kurisupdf::pdfedit::load(&work).unwrap(),
-            temp: dir.join("mirror.pdf"),
+            temp: Some(dir.join("mirror.pdf")),
             dirty: false,
         });
         let ctx = egui::Context::default();
@@ -1496,3 +1499,174 @@
         }
     }
 
+
+    /// 复制/粘贴标注对象：选中标注 Ctrl+C 后 Ctrl+V 应生成独立副本（PDF 自带标注也可复制）。
+    #[test]
+    fn copy_paste_annotation_object_creates_copy() {
+        let mut app = test_app();
+        let id = app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(100.0, 100.0),
+                b: Pt::new(160.0, 140.0),
+            },
+            Style::default(),
+        );
+        app.annot.items[0].from_pdf = true;
+        app.annot.selected = Some(id);
+        app.copy_annots();
+        app.paste_annots();
+        assert_eq!(app.annot.items.len(), 2, "粘贴应生成一个新的标注对象");
+        let pasted = app.annot.items.iter().find(|a| a.id != id).unwrap();
+        assert!(!pasted.from_pdf, "粘贴出来的标注应是可自由编辑的新标注");
+        assert!(pasted.visible);
+    }
+
+    /// 标签工具：第一次点击只出现引线起点；移动鼠标有预览；第二次点击才生成标签。
+    #[test]
+    fn label_tool_click_click_preview_and_creation() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Label;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        let first = egui::pos2(320.0, 260.0);
+        let second = egui::pos2(520.0, 300.0);
+        app.handle_annotation_input(avail, Some(first), true, false, true, false);
+        app.handle_annotation_input(avail, Some(first), false, false, false, true);
+        assert!(app.annot.selected.is_none(), "第一次点击不应生成标签");
+        match &app.annot.draft.as_ref().unwrap().shape {
+            Shape::Label { anchor, elbow, .. } => {
+                let click = app.screen_to_pdf(0, first, avail).unwrap();
+                assert!(anchor.dist(&click) < 1.5);
+                assert!(elbow.is_none(), "第一次点击后只固定引线起点，不应有横线起点");
+            }
+            other => panic!("草稿应为 Label，实际 {other:?}"),
+        }
+        // 鼠标移到第二个点：预览应出现横线起点
+        app.handle_annotation_input(avail, Some(second), false, false, false, false);
+        match &app.annot.draft.as_ref().unwrap().shape {
+            Shape::Label { elbow, .. } => {
+                let e = elbow.expect("移动鼠标后应出现标签预览横线");
+                let click2 = app.screen_to_pdf(0, second, avail).unwrap();
+                assert!(e.dist(&click2) < 1.5);
+            }
+            other => panic!("草稿应为 Label，实际 {other:?}"),
+        }
+        // 第二次单击：落成标签并打开文字编辑
+        app.handle_annotation_input(avail, Some(second), true, false, true, false);
+        let id = app.annot.selected.expect("第二次点击后应选中新建标签");
+        let click1 = app.screen_to_pdf(0, first, avail).unwrap();
+        let click2 = app.screen_to_pdf(0, second, avail).unwrap();
+        match &app.annot.get(id).unwrap().shape {
+            Shape::Label { anchor, elbow, pos, .. } => {
+                assert!(anchor.dist(&click1) < 1.5, "引线起点应为第一次点击");
+                let elbow = elbow.expect("应记录第二次点击作为横线起点");
+                assert!(elbow.dist(&click2) < 1.5, "横线起点应为第二次点击");
+                assert!(pos.x > elbow.x, "文字框应接在横线右侧");
+            }
+            other => panic!("应为 Label，实际 {other:?}"),
+        }
+        assert!(app.annot.draft.is_none());
+        assert_eq!(app.annot.tool, Tool::Select);
+        assert!(app.text_editor.is_some(), "完成后应自动打开文字编辑框");
+    }
+
+    /// 所有绘制对象以及建筑图库符号都支持复制/粘贴，且符号文字覆盖、旋转、备注等属性一起保留。
+    #[test]
+    fn copy_paste_covers_all_objects_and_symbol_metadata() {
+        use kurisupdf::annotations::Shape;
+        let mut app = test_app();
+        let shapes = vec![
+            Shape::Rect { a: Pt::new(10.0, 10.0), b: Pt::new(30.0, 20.0) },
+            Shape::Ellipse { a: Pt::new(10.0, 10.0), b: Pt::new(30.0, 20.0) },
+            Shape::Line { a: Pt::new(10.0, 10.0), b: Pt::new(30.0, 20.0), bulge: 0.0 },
+            Shape::Arrow { a: Pt::new(10.0, 10.0), b: Pt::new(30.0, 20.0), bulge: 0.0 },
+            Shape::polyline(vec![Pt::new(10.0, 10.0), Pt::new(20.0, 30.0)]),
+            Shape::polygon(vec![Pt::new(10.0, 10.0), Pt::new(30.0, 10.0), Pt::new(20.0, 30.0)]),
+            Shape::Label {
+                pos: Pt::new(40.0, 40.0),
+                anchor: Pt::new(10.0, 10.0),
+                text: "标签".into(),
+                elbow: Some(Pt::new(25.0, 40.0)),
+            },
+            Shape::Freehand { points: vec![Pt::new(10.0, 10.0), Pt::new(20.0, 20.0)] },
+            Shape::Text { pos: Pt::new(10.0, 10.0), text: "文字".into() },
+            Shape::Symbol {
+                id: "elev".into(),
+                a: Pt::new(10.0, 10.0),
+                b: Pt::new(30.0, 20.0),
+            },
+        ];
+        for shape in shapes {
+            app.annot.items.clear();
+            let id = app.annot.add(0, shape, Style::default());
+            {
+                let a = app.annot.get_mut(id).unwrap();
+                a.rot = 0.25;
+                a.content = "备注".into();
+                a.label_off = Pt::new(3.0, -2.0);
+                a.symbol_texts = vec!["±0.000".into()];
+                a.symbol_size_locked = true;
+            }
+            app.annot.selected = Some(id);
+            app.copy_annots();
+            let n = app.annot.items.len();
+            app.paste_annots();
+            assert_eq!(app.annot.items.len(), n + 1, "粘贴应生成新对象");
+            let p = app.annot.items.last().unwrap();
+            assert!(!p.from_pdf);
+            assert_eq!(p.rot, 0.25);
+            assert_eq!(p.content, "备注");
+            assert_eq!(p.label_off, Pt::new(3.0, -2.0));
+            assert_eq!(p.symbol_texts, vec!["±0.000".to_owned()]);
+            assert!(p.symbol_size_locked);
+        }
+    }
+
+    /// 验证键盘 Ctrl+C / Ctrl+V 真正作用于画布对象（不是只测直接调用）。
+    #[test]
+    fn keyboard_copy_paste_shortcuts_copy_canvas_objects() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        let id = app.annot.add(
+            0,
+            Shape::Rect {
+                a: Pt::new(10.0, 10.0),
+                b: Pt::new(40.0, 30.0),
+            },
+            Style::default(),
+        );
+        app.annot.selected = Some(id);
+        let key = |k: egui::Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            },
+        };
+        let mods = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::ModifiersChanged(mods));
+        raw.events.push(key(egui::Key::C));
+        let mut out = ctx.run_ui(raw, |_ui| {
+            app.handle_keys(&ctx);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.annot_clip.len(), 1, "Ctrl+C 应复制选中对象");
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::ModifiersChanged(mods));
+        raw.events.push(key(egui::Key::V));
+        let mut out = ctx.run_ui(raw, |_ui| {
+            app.handle_keys(&ctx);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.annot.items.len(), 2, "Ctrl+V 应粘贴出新对象");
+    }

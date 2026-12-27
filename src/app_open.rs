@@ -31,6 +31,7 @@ impl PdfApp {
     doc_state_fields! {
         doc => |s: &mut PdfApp| s.doc.take(),
         doc_path => |s: &mut PdfApp| s.doc_path.take(),
+        doc_bytes => |s: &mut PdfApp| s.doc_bytes.take(),
         page_count,
         page_index,
         page_dims => |s: &mut PdfApp| std::mem::take(&mut s.page_dims),
@@ -99,10 +100,25 @@ impl PdfApp {
         self.props_rect = None;
         self.editor_rect = None;
         self.menu_rect = None;
+        // 换文档/关标签：旧的区域图、放大镜、缓存不能留给新文档（否则会盖在另一份图纸上）
+        self.region_tex.clear();
+        self.region_requested.clear();
+        self.region_cache_hit = None;
+        self.loupe_tex = None;
+        self.loupe_requested = None;
+        self.loupe_idle_since = None;
+        self.color_refill = None;
+        self.region_unavailable = self.doc_path.is_none();
+        self.region_sent_at = None;
+        self.region_stall = 0;
+        self.region_hard_fail = false;
+        self.render_retry_at.clear();
+        self.render_failed.clear();
+        self.requested.clear();
         if let Some(doc) = &self.doc {
-            self.renderer.set_doc(doc.clone());
+            self.renderer.set_doc(doc.clone(), self.doc_gen);
         let src = self.region_src();
-        self.renderer.set_src(src.clone());
+        self.renderer.set_src(src.clone(), self.doc_gen);
         self.region_renderer.set_src(src.clone());
         self.loupe_renderer.set_src(src);
         }
@@ -112,6 +128,7 @@ impl PdfApp {
         let empty = DocState {
             doc: None,
             doc_path: None,
+            doc_bytes: None,
             page_index: 0,
             page_count: 0,
             page_dims: Vec::new(),
@@ -227,16 +244,29 @@ impl PdfApp {
         if i >= self.tabs.len() {
             return;
         }
+        // 关闭图片新建的未命名标签页时，把对应临时 PDF 一起清掉
+        let closing_path = if i == self.active_tab {
+            self.doc_path.clone()
+        } else {
+            self.tabs.get(i).and_then(|t| t.path.clone())
+        };
+        if let Some(p) = closing_path {
+            crate::app_files::remove_untitled_temp(&p);
+        }
         if i == self.active_tab {
             if let Some(w) = self.working.take() {
-                let _ = std::fs::remove_file(&w.temp);
+                if let Some(t) = &w.temp {
+                                let _ = std::fs::remove_file(t);
+                            }
                 self.working = Some(WorkingDoc { dirty: false, ..w });
                 self.working = None;
             }
         } else if let Some(t) = self.tabs.get_mut(i) {
             if let Some(st) = t.state.as_mut() {
                 if let Some(w) = st.working.take() {
-                    let _ = std::fs::remove_file(&w.temp);
+                    if let Some(t) = &w.temp {
+                                let _ = std::fs::remove_file(t);
+                            }
                 }
             }
         }
@@ -260,6 +290,121 @@ impl PdfApp {
             self.request_render();
         } else if i < self.active_tab {
             self.active_tab -= 1;
+        }
+    }
+
+    /// 在内存里新建标签页并打开 PDF 字节（图片新建用，不写任何临时文件）。
+    pub(crate) fn open_in_memory_tab(&mut self, bytes: Vec<u8>, title: String, ctx: &egui::Context) {
+        if !self.tabs.is_empty() {
+            self.park_active_tab();
+        }
+        self.reset_doc_state();
+        let tab_title = title.clone();
+        self.tabs.push(Tab {
+            title,
+            path: None,
+            state: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.open_pdf_bytes(bytes, tab_title, ctx);
+    }
+
+    /// 纯内存打开 PDF：pdfium 从字节读，工作副本/视图刷新也不落盘。
+    pub(crate) fn open_pdf_bytes(&mut self, bytes: Vec<u8>, title: String, ctx: &egui::Context) {
+        let Some(open_guard) = pdfguard::try_lock() else {
+            self.pending_open_mem = Some((bytes, title));
+            self.status = "正在打开：等后台渲染让出…".to_owned();
+            pdfguard::set_urgent(true);
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            return;
+        };
+        pdfguard::set_urgent(false);
+        let Some(pdfium) = self.pdfium else {
+            drop(open_guard);
+            self.status = "PDFium 未绑定，无法打开文档".to_owned();
+            return;
+        };
+        self.chars_cache.clear();
+        self.textsel.clear();
+        self.calib_first = None;
+        self.pending_pick = None;
+        self.calib_dialog = None;
+        self.doc_path = None;
+        self.doc_bytes = Some(bytes.clone());
+        self.save_path = None;
+        self.save_dirty = None;
+        self.password = None;
+        match pdfium.load_pdf_from_byte_vec(bytes, None) {
+            Ok(doc) => {
+                self.working = None;
+                self.forms.clear();
+                self.forms_loaded = false;
+                self.forms_dirty = false;
+                self.form_selected = None;
+                self.page_count = doc.pages().len() as usize;
+                self.page_dims.clear();
+                self.dims_rev = self.dims_rev.wrapping_add(1);
+                let first = match doc.pages().get(0) {
+                    Ok(p) => (p.width().value, p.height().value),
+                    Err(_) => (595.0, 842.0),
+                };
+                self.page_dims.resize(self.page_count, first);
+                self.dims_known.clear();
+                self.dims_known.resize(self.page_count, false);
+                if self.page_count > 0 {
+                    self.dims_known[0] = true;
+                }
+                drop(open_guard);
+                self.page_index = 0;
+                self.offset = egui::Vec2::ZERO;
+                self.scroll_y = 0.0;
+                self.page_textures.clear();
+                self.streaming_page.clear();
+                self.region_tex.clear();
+                self.region_requested.clear();
+                self.region_cache.clear();
+                self.region_cache_hit = None;
+                // 纯内存文档没有文件路径给区域渲染线程，停用深度放大（整页渲染足够清晰）
+                self.region_unavailable = true;
+                self.region_sent_at = None;
+                self.loupe_tex = None;
+                self.loupe_requested = None;
+                self.render_retry_at.clear();
+                self.render_failed.clear();
+                self.requested.clear();
+                self.drag = None;
+                self.snap_hint = None;
+                self.doc_gen = self.doc_gen.wrapping_add(1);
+                let doc = Arc::new(doc);
+                self.renderer.set_doc(doc.clone(), self.doc_gen);
+                let src = self.region_src();
+                self.renderer.set_src(src.clone(), self.doc_gen);
+                self.region_renderer.set_src(src.clone());
+                self.loupe_renderer.set_src(src);
+                self.sidebar.set_document(&doc, self.page_count, ctx);
+                self.search.reset();
+                self.annot.selected = None;
+                self.annot.draft = None;
+                self.drag = None;
+                self.doc = Some(doc.clone());
+                self.opened_at = Some(std::time::Instant::now());
+                // 图片页按 1px=1pt 建，尺寸远大于普通纸张；首屏直接适合页面，避免只看到图的一角。
+                let vw = self.last_viewport.width();
+                let vh = self.last_viewport.height();
+                if vw >= 64.0 && vh >= 64.0 {
+                    self.fit_page((vw - 40.0).max(100.0), (vh - 40.0).max(100.0));
+                } else {
+                    self.fit_page(960.0, 700.0);
+                }
+                self.request_render();
+                self.toast(format!("已打开 {title}（内存文档，Ctrl+S 可另存）"));
+                self.scan_page_annots(&doc, 0);
+            }
+            Err(e) => {
+                drop(open_guard);
+                self.doc_bytes = None;
+                self.toast(format!("打开失败：{e}"));
+            }
         }
     }
 
@@ -292,6 +437,7 @@ impl PdfApp {
         self.pending_pick = None;
         self.calib_dialog = None;
         self.doc_path = Some(path.to_path_buf());
+        self.doc_bytes = None;
         self.save_path = None;
         self.save_dirty = None;
         // 项目文件（标注 + 比例尺）：与 PDF 同目录的 <同名>.kurisu.json
@@ -401,9 +547,9 @@ impl PdfApp {
                 self.requested.clear();
 
                 let doc = Arc::new(doc);
-                self.renderer.set_doc(doc.clone());
+                self.renderer.set_doc(doc.clone(), self.doc_gen);
                 let src = self.region_src();
-                self.renderer.set_src(src.clone());
+                self.renderer.set_src(src.clone(), self.doc_gen);
                 self.region_renderer.set_src(src.clone());
                 self.loupe_renderer.set_src(src);
                 self.sidebar.set_document(&doc, self.page_count, ctx);
@@ -538,9 +684,9 @@ impl PdfApp {
         self.doc_gen = self.doc_gen.wrapping_add(1);
 
         let doc = std::sync::Arc::new(doc);
-        self.renderer.set_doc(doc.clone());
+        self.renderer.set_doc(doc.clone(), self.doc_gen);
         let src = self.region_src();
-        self.renderer.set_src(src.clone());
+        self.renderer.set_src(src.clone(), self.doc_gen);
         self.region_renderer.set_src(src.clone());
         self.loupe_renderer.set_src(src);
         self.sidebar.set_document(&doc, count, ctx);

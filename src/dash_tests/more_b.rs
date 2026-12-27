@@ -317,7 +317,7 @@
         std::fs::write(&temp, b"%PDF-1.4 mirror").expect("造临时镜像");
         let w = WorkingDoc {
             doc: lopdf::Document::with_version("1.4"),
-            temp: temp.clone(),
+            temp: Some(temp.clone()),
             dirty: true,
         };
         let slot: SaveSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(w)));
@@ -329,8 +329,8 @@
         let guard = slot.lock().unwrap_or_else(|p| p.into_inner());
         let kept = guard.as_ref().expect("工作副本必须还在槽里");
         assert!(kept.dirty, "未保存标记不能丢");
-        assert!(kept.temp.exists(), "临时镜像文件不能提前删掉");
-        assert_eq!(kept.temp, temp);
+        assert!(kept.temp.as_ref().is_some_and(|t| t.exists()), "临时镜像文件不能提前删掉");
+        assert_eq!(kept.temp.as_deref(), Some(temp.as_path()));
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -423,3 +423,92 @@
         assert!(err.contains("过大") || err.contains("32MB"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+#[test]
+fn memory_doc_switch_renders_new_document_not_old_file() {
+    let Some(pdfium) = locate_pdfium().and_then(|p| Pdfium::bind_to_library(&p).ok().map(Pdfium::new)) else { return; };
+    let pdfium: &'static Pdfium = Box::leak(Box::new(pdfium));
+    let mut app = test_app();
+    app.pdfium = Some(pdfium);
+    let ctx = egui::Context::default();
+    // 先打开一份普通文件文档，让渲染线程持有它的 RegionSrc / 分块句柄
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_bookmarks.pdf");
+    app.open_in_tab(&p, &ctx);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    while app.renderer.poll().is_some() {}
+    // 再切到纯内存文档：400×200 纯红图片页（宽高比 2:1）
+    let img = kurisupdf::pdfedit::ImagePage {
+        width: 400,
+        height: 200,
+        rgb: (0..400 * 200).flat_map(|_| [255u8, 0, 0]).collect(),
+        page_w: 400.0,
+        page_h: 200.0,
+    };
+    let mut doc = lopdf::Document::with_version("1.7");
+    kurisupdf::pdfedit::insert_image_page(&mut doc, usize::MAX, &img).unwrap();
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    app.open_in_memory_tab(bytes, "red.pdf".into(), &ctx);
+    assert!(app.doc_path.is_none());
+    assert_eq!(app.page_count, 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut rendered = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(r) = app.renderer.poll() {
+            if let Some(im) = r.image {
+                rendered = Some(im);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let im = rendered.expect("内存文档应该渲染出结果");
+    let [w, h] = im.resolution();
+    let ratio = w as f32 / h as f32;
+    assert!((ratio - 2.0).abs() < 0.1, "渲染出的应是新图片页的 2:1 宽高比，而不是旧文件页: {w}x{h}");
+    let c = im.pixels()[0];
+    assert!(c.r() > 200 && c.g() < 40 && c.b() < 40, "像素应是新图片页的红色，而不是旧文档内容: {c:?}");
+    // 再做一次会触发重新渲染的操作（增加标注后改缩放/请求重绘），仍应是新图片页
+    app.annot.add(0, kurisupdf::annotations::Shape::Text { pos: kurisupdf::annotations::Pt::new(10.0, 10.0), text: "文字".into() }, kurisupdf::annotations::Style::default());
+    app.scale = 0.5;
+    app.requested.clear();
+    app.request_render();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut rendered2 = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(r) = app.renderer.poll() {
+            if r.image.is_some() { rendered2 = r.image; break; }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let im2 = rendered2.expect("第二批次也应渲染出结果");
+    let c2 = im2.pixels()[0];
+    assert!(c2.r() > 200 && c2.g() < 40 && c2.b() < 40, "插入文字后的重渲染仍应是新图片页: {c2:?}");
+    // 切到旧文件标签再切回来，仍应是图片页
+    app.last_viewport = egui::Rect::from_min_size(egui::pos2(0.0,0.0), egui::vec2(1180.0,760.0));
+    app.switch_tab(0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        app.collect_render(&ctx);
+        if app.page_textures.contains_key(&0) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    app.switch_tab(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        app.collect_render(&ctx);
+        if let Some(pt) = app.page_textures.get(&0) {
+            if let Some(c) = &pt.color {
+                let px = c.pixels()[0];
+                eprintln!("after switch back px={:?} size={:?}", px, c.resolution());
+                assert!(px.r() > 200 && px.g() < 40 && px.b() < 40, "切回标签后仍应是新图片页: {px:?}");
+                break;
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            eprintln!("switch back textures={} requested={:?} streaming={}", app.page_textures.len(), app.requested, app.streaming_page.len());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
