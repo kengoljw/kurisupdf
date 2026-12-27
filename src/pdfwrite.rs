@@ -2190,7 +2190,7 @@ mod clip_tests {
         let doc = Document::load(&dst).expect("读取导出 PDF");
         let mut poly_w = None;
         let mut text_w = None;
-        for (_, obj) in doc.objects.iter() {
+        for obj in doc.objects.values() {
             let Ok(dict) = obj.as_dict() else { continue };
             let subtype = dict.get(b"Subtype").and_then(|o| o.as_name()).unwrap_or(b"");
             let Some(rect) = dict.get(b"Rect").ok().and_then(|o| o.as_array().ok()) else {

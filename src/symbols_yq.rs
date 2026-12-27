@@ -2,6 +2,8 @@
 
 use crate::symbols::{SymbolCategory, SymbolDef, SymbolPath, SymbolLibrary, SymbolText};
 
+// 坐标是从 yqarch.slb 解码的归一化数据，数值恰好接近 π 分数但并非角度计算，允许 approx_constant。
+#[allow(clippy::approx_constant)]
 pub(crate) fn add(lib: &mut SymbolLibrary) {
 
     lib.add(SymbolDef { id: "yq-section-plane".into(), name: "平面剖切符号".into(), category: SymbolCategory::Annotation,

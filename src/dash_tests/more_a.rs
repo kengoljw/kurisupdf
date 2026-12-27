@@ -356,7 +356,7 @@
         app.last_viewport =
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(5000.0, 3000.0));
         let w = app.page_width_px(0) as f32;
-        assert!(w < 20208.0 && w <= 8000.0, "绝对宽度上限也生效：{w}");
+        assert!(w <= 8000.0, "绝对宽度上限也生效：{w}");
 
         // 窄长页面时总像素上限起作用
         app.page_dims = vec![(100.0, 5000.0)];

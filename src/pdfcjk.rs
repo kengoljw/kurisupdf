@@ -231,8 +231,7 @@ impl Ttf {
             return out;
         }
         let mut p = 10usize;
-        loop {
-            let Some(flags) = be16(glyph, p) else { break };
+        while let Some(flags) = be16(glyph, p) {
             let Some(comp) = be16(glyph, p + 2) else { break };
             out.push(comp);
             p += 4;
@@ -411,7 +410,7 @@ impl Ttf {
                 }
             }
         }
-        tables_out.sort_by(|a, b| a.0.cmp(&b.0));
+        tables_out.sort_by_key(|t| t.0);
 
         let n = tables_out.len() as u16;
         let mut entry_selector = 0u16;

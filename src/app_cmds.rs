@@ -22,9 +22,7 @@ impl PdfApp {
             let has_annot_sel = self.annot.selected.is_some() || !self.annot.multi.is_empty();
             if self.annot.tool == Tool::TextSelect && self.copy_text_selection() {
                 // 选字模式优先复制文字
-            } else if has_annot_sel {
-                self.copy_annots();
-            } else if !self.copy_text_selection() {
+            } else if has_annot_sel || !self.copy_text_selection() {
                 self.copy_annots();
             }
         }
