@@ -34,6 +34,7 @@ mod shortcuts;
 mod session;
 mod sidebar;
 mod textsel;
+mod view_state;
 
 pub(crate) use app_geom::*;
 
@@ -1241,6 +1242,10 @@ struct PdfApp {
     last_modifiers: egui::Modifiers,
     pdfium_help_dismissed: bool,
     rotation: u16,
+    /// 视口列表：views[0] 与下方平铺字段双写同步（迁移期）；views[1..] 目前只渲染不交互。
+    views: Vec<view_state::ViewState>,
+    /// 当前交互视口（最近一次有输入的）；views[1..] 暂不接受交互。
+    active_view: usize,
     show_settings: bool,
     show_search_results: bool,
     zoom_presets: Vec<f32>,

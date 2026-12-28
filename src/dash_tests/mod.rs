@@ -234,6 +234,8 @@
             doc: None,
             doc_bytes: None,
             rotation: 0,
+            views: vec![crate::view_state::ViewState::new()],
+            active_view: 0,
             show_settings: false,
             show_search_results: false,
             zoom_presets: kurisupdf::prefs::DEFAULT_ZOOM_PRESETS.to_vec(),

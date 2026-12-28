@@ -8,6 +8,51 @@ use kurisupdf::annotations::{LayerMove, Pt, Shape, SubSel, Tool};
 use kurisupdf::pdfffi::Region;
 
 impl PdfApp {
+    /// 把 views[idx] 的状态写到平铺字段（该视口成为"当前"时调用）。
+    pub(crate) fn sync_view_to_fields(&mut self, idx: usize) {
+        if let Some(v) = self.views.get(idx) {
+            self.scale = v.scale;
+            self.offset = v.offset;
+            self.scroll_y = v.scroll_y;
+            self.page_index = v.page_index;
+            self.continuous_mode = v.continuous_mode;
+            self.rotation = v.rotation;
+            self.last_viewport = v.last_viewport;
+            self.zoom_at = v.zoom_at;
+        }
+    }
+
+    /// 把平铺字段快照进 views[idx]（离开该视口前调用，保存其状态）。
+    pub(crate) fn sync_fields_to_view(&mut self, idx: usize) {
+        if self.views.len() <= idx {
+            self.views.resize_with(idx + 1, || crate::view_state::ViewState::new());
+        }
+        let v = &mut self.views[idx];
+        v.scale = self.scale;
+        v.offset = self.offset;
+        v.scroll_y = self.scroll_y;
+        v.page_index = self.page_index;
+        v.continuous_mode = self.continuous_mode;
+        v.rotation = self.rotation;
+        v.last_viewport = self.last_viewport;
+        v.zoom_at = self.zoom_at;
+    }
+
+    /// 确保 views[0] 与平铺字段一致（双写同步入口，viewer 开头调用）。
+    pub(crate) fn sync_fields_to_view0(&mut self) {
+        self.sync_fields_to_view(0);
+    }
+
+    /// 确保有第二个视口（分屏）；返回 views[1] 的索引。
+    pub(crate) fn ensure_second_view(&mut self) -> usize {
+        self.sync_fields_to_view0();
+        if self.views.len() < 2 {
+            let v1 = self.views[0].clone();
+            self.views.push(v1);
+        }
+        1
+    }
+
     pub(crate) fn clamp_scroll(&mut self, avail_height: f32) {
         let max = (self.doc_height() - avail_height).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, max);

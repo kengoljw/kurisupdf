@@ -162,6 +162,18 @@ impl PdfApp {
             last_modifiers: egui::Modifiers::default(),
             pdfium_help_dismissed: false,
             rotation: 0,
+            // 视口数：KURISU_VIEWS=2 开启分屏（右侧视口纯渲染，交互只作用于左侧）
+            views: if std::env::var("KURISU_VIEWS").map(|v| v == "2").unwrap_or(false) {
+                let mut v0 = crate::view_state::ViewState::new();
+                // 右视口默认显示下一页，避免两视口同图
+                v0.page_index = 1;
+                let mut v1 = v0.clone();
+                v1.page_index = 1;
+                vec![v0, v1]
+            } else {
+                vec![crate::view_state::ViewState::new()]
+            },
+            active_view: 0,
             // 截图核对用：KURISU_SHOW_SETTINGS=1 启动就打开设置面板
             show_settings: std::env::var("KURISU_SHOW_SETTINGS").is_ok(),
             show_search_results: false,

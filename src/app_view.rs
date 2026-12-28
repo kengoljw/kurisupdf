@@ -59,9 +59,76 @@ impl PdfApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(canvas_fill))
             .show(ui, |ui| {
-            self.handle_keys(ctx);
+            // 多视口：views.len()>1 时左右分屏，各视口独立 scale/offset/page。
+            // 交互（handle_keys/handle_annotation_input 等）只对视口 0 生效；
+            // 其余视口纯渲染，用 views[i] 的 ViewState 临时切到字段再画。
+            let total = ui.available_rect_before_wrap();
+            let n_views = self.views.len().max(1);
+            for view_idx in 0..n_views {
+                let avail = if n_views == 1 {
+                    total
+                } else {
+                    let half = total.width() * 0.5;
+                    if view_idx == 0 {
+                        egui::Rect::from_min_max(total.min, egui::pos2(total.min.x + half, total.max.y))
+                    } else {
+                        egui::Rect::from_min_max(egui::pos2(total.min.x + half, total.min.y), total.max)
+                    }
+                };
+                self.paint_viewport_body(ui, ctx, avail, view_idx == 0);
+            }
+            // 视口 0 的字段保持最新（交互路径仍读旧字段）
+            self.sync_view_to_fields(0);
+        });
+    }
 
-            let avail = ui.available_rect_before_wrap();
+    /// 单个视口的完整绘制+交互体。active=false 时先把 views[view_idx] 切到字段、画完切回 views[0]；
+    /// 交互函数（handle_keys/handle_annotation_input）只在 active=true 时调用。
+    fn paint_viewport_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, avail: egui::Rect, active: bool) {
+        let view_idx = if active { 0 } else { 1.min(self.views.len().saturating_sub(1)) };
+        if !active {
+            self.sync_view_to_fields(view_idx);
+        }
+        self.last_viewport = avail;
+
+        // 非活动视口只画不交互：跳过输入处理/请求渲染，直接进绘制段。
+        // 但 last_viewport 仍要更新（区域图请求/吸附等依赖它）。
+        if !active {
+            // 非活动视口：views[view_idx] 已切到字段，直接画
+            let painter = ui.painter_at(avail);
+            painter.rect_filled(
+                avail,
+                0.0,
+                if self.theme_dark {
+                    egui::Color32::from_gray(60)
+                } else {
+                    egui::Color32::from_gray(205)
+                },
+            );
+            if self.doc.is_none() {
+                // 空状态只在活动视口画
+            } else {
+                if self.continuous_mode {
+                    self.draw_continuous(&painter, avail);
+                } else {
+                    self.draw_single(&painter, avail);
+                }
+                self.draw_form_overlay(&painter, avail);
+                self.draw_annotations(&painter, avail, None);
+                self.paint_pick_marks(&painter, avail);
+                self.draw_text_selection(&painter, avail);
+                self.paint_region_hint(&painter, avail, ui.input(|i| i.time));
+            }
+            // 切回 views[0]
+            self.sync_fields_to_view(view_idx);
+            self.sync_view_to_fields(0);
+            return;
+        }
+
+        // 键盘快捷键只对活动视口生效，避免每个视口都触发一次
+        self.handle_keys(ctx);
+
+            let avail = avail;
             self.last_viewport = avail;
 
             let panel_min = ui.max_rect().min;
@@ -190,7 +257,7 @@ impl PdfApp {
                     }
                 }
             }
-            if self.doc.is_some() && (!over_ui || dragging) && !form_busy {
+            if self.doc.is_some() && active && (!over_ui || dragging) && !form_busy {
                 // 有符号待放置时，任何工具模式下点击画布都应能落位
                 let has_pending_symbol = self.pending_symbol.is_some();
                 if !has_pending_symbol {
@@ -553,14 +620,20 @@ impl PdfApp {
             }
             self.draw_text_selection(&painter, avail);
             self.paint_region_hint(&painter, avail, ui.input(|i| i.time));
-            self.draw_toast(&painter, avail, ctx);
-            self.draw_autosave_error(&painter, avail);
+            // toast/自动保存错误只在活动视口画，避免双份
+            if active {
+                self.draw_toast(&painter, avail, ctx);
+                self.draw_autosave_error(&painter, avail);
+            }
 
             if self.search.has_results() {
                 self.draw_search_highlights(&painter, avail);
             }
 
-        });
+        if !active {
+            self.sync_fields_to_view(view_idx);
+            self.sync_view_to_fields(0);
+        }
     }
 
     /// 把页面纹理按当前旋转画到 `view_rect` 里（用带 UV 的 Mesh，支持任意角度）。
