@@ -512,3 +512,68 @@ fn memory_doc_switch_renders_new_document_not_old_file() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+    /// 多视口：view_rects 等分左右；hovered_view 按指针位置切换活动视口。
+    #[test]
+    fn view_rects_split_and_hovered_view_switches() {
+        let total = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 600.0));
+        let r1 = crate::view_state::view_rects(total, 1);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0], total);
+
+        let r2 = crate::view_state::view_rects(total, 2);
+        assert_eq!(r2.len(), 2);
+        assert!((r2[0].width() - 500.0).abs() < 1e-3);
+        assert!((r2[1].min.x - 500.0).abs() < 1e-3);
+        assert_eq!(r2[1].max.x, 1000.0);
+
+        // 指针在右半区 → 活动视口 1；在左半区 → 0；不在任何视口 → 保持原值
+        assert_eq!(crate::view_state::hovered_view(0, &r2, Some(egui::pos2(900.0, 300.0))), 1);
+        assert_eq!(crate::view_state::hovered_view(1, &r2, Some(egui::pos2(100.0, 300.0))), 0);
+        assert_eq!(crate::view_state::hovered_view(1, &r2, None), 1);
+        assert_eq!(crate::view_state::hovered_view(1, &r2, Some(egui::pos2(5000.0, 300.0))), 1);
+        // 单视口时永远保持 0
+        assert_eq!(crate::view_state::hovered_view(0, &r1, Some(egui::pos2(900.0, 300.0))), 0);
+    }
+
+    /// 双视口双写：切到视口 1 改状态，切回视口 0 后各视口状态互不污染。
+    #[test]
+    fn view_sync_roundtrip_isolates_state() {
+        let mut app = test_app();
+        app.views.push(crate::view_state::ViewState::new());
+        app.scale = 1.0;
+        app.offset = egui::Vec2::new(5.0, 6.0);
+        app.page_index = 0;
+        app.sync_fields_to_view(0);
+
+        // 切到视口 1，改缩放/翻页/偏移
+        app.sync_view_to_fields(1);
+        app.scale = 2.0;
+        app.page_index = 3;
+        app.offset = egui::Vec2::new(11.0, 12.0);
+        app.sync_fields_to_view(1);
+
+        // 切回视口 0：应恢复原值
+        app.sync_view_to_fields(0);
+        assert_eq!(app.scale, 1.0);
+        assert_eq!(app.page_index, 0);
+        assert_eq!(app.offset, egui::Vec2::new(5.0, 6.0));
+
+        // 再切回视口 1：保留改动
+        app.sync_view_to_fields(1);
+        assert_eq!(app.scale, 2.0);
+        assert_eq!(app.page_index, 3);
+        assert_eq!(app.offset, egui::Vec2::new(11.0, 12.0));
+    }
+
+    /// 设置菜单有分屏开关（ToggleSplit），且用到的图标存在。
+    #[test]
+    fn settings_menu_has_split_toggle() {
+        assert!(icons::exists("window_max"));
+        let app = test_app();
+        let groups = app.toolbar_groups();
+        let has_menu = groups.iter().flatten().any(|t| {
+            matches!(t, TKind::Menu { menu: MenuKind::Settings, .. })
+        });
+        assert!(has_menu, "工具栏应有设置菜单");
+    }

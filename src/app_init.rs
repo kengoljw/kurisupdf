@@ -164,12 +164,8 @@ impl PdfApp {
             rotation: 0,
             // 视口数：KURISU_VIEWS=2 开启分屏（右侧视口纯渲染，交互只作用于左侧）
             views: if std::env::var("KURISU_VIEWS").map(|v| v == "2").unwrap_or(false) {
-                let mut v0 = crate::view_state::ViewState::new();
-                // 右视口默认显示下一页，避免两视口同图
-                v0.page_index = 1;
-                let mut v1 = v0.clone();
-                v1.page_index = 1;
-                vec![v0, v1]
+                let v0 = crate::view_state::ViewState::new();
+                vec![v0.clone(), v0]
             } else {
                 vec![crate::view_state::ViewState::new()]
             },

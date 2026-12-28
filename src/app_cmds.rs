@@ -857,6 +857,18 @@ impl PdfApp {
                 item(ui, "settings", "设置：比例尺 / 单位 / 小数 / 界面缩放", Cmd::Settings, true, &mut out);
                 item(
                     ui,
+                    "window_max",
+                    if self.views.len() >= 2 {
+                        "关闭分屏（回到单视口）"
+                    } else {
+                        "分屏查看（左右双视口）"
+                    },
+                    Cmd::ToggleSplit,
+                    has_doc,
+                    &mut out,
+                );
+                item(
+                    ui,
                     "keyboard",
                     "快捷键与全部功能一览…",
                     Cmd::Shortcuts,
@@ -950,6 +962,22 @@ impl PdfApp {
                 if let Some(p) = crate::prefs_path() {
                     let _ = kurisupdf::prefs::clear_recent_files(&p);
                 }
+            }
+            Cmd::ToggleSplit => {
+                self.sync_fields_to_view0();
+                if self.views.len() >= 2 {
+                    // 关闭分屏：保留视口 0
+                    self.views.truncate(1);
+                    self.active_view = 0;
+                } else {
+                    // 开启分屏：右视口从当前状态复制，默认翻到下一页便于对比
+                    let mut v1 = self.views.first().cloned().unwrap_or_else(crate::view_state::ViewState::new);
+                    if v1.page_index + 1 < self.page_count.max(1) {
+                        v1.page_index += 1;
+                    }
+                    self.views.push(v1);
+                }
+                ctx.request_repaint();
             }
             Cmd::Sidebar => {
                 self.show_sidebar = !self.show_sidebar;

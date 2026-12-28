@@ -924,6 +924,7 @@ pub(crate) enum Cmd {
     Open,
     OpenRecent(usize),
     ClearRecent,
+    ToggleSplit,
     Sidebar,
     ZoomIn,
     ZoomOut,

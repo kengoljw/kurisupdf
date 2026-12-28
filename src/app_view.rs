@@ -64,31 +64,21 @@ impl PdfApp {
             // 其余视口纯渲染，用 views[i] 的 ViewState 临时切到字段再画。
             let total = ui.available_rect_before_wrap();
             let n_views = self.views.len().max(1);
-            for view_idx in 0..n_views {
-                let avail = if n_views == 1 {
-                    total
-                } else {
-                    let half = total.width() * 0.5;
-                    if view_idx == 0 {
-                        egui::Rect::from_min_max(total.min, egui::pos2(total.min.x + half, total.max.y))
-                    } else {
-                        egui::Rect::from_min_max(egui::pos2(total.min.x + half, total.min.y), total.max)
-                    }
-                };
-                self.paint_viewport_body(ui, ctx, avail, view_idx == 0);
+            let rects = crate::view_state::view_rects(total, n_views);
+            let hover = ctx.input(|i| i.pointer.hover_pos());
+            self.active_view = crate::view_state::hovered_view(self.active_view, &rects, hover);
+            for (view_idx, avail) in rects.into_iter().enumerate() {
+                self.paint_viewport_body(ui, ctx, avail, view_idx, self.active_view == view_idx);
             }
-            // 视口 0 的字段保持最新（交互路径仍读旧字段）
-            self.sync_view_to_fields(0);
+            // 活动视口的字段保持最新（交互路径仍读旧字段）
+            self.sync_view_to_fields(self.active_view);
         });
     }
 
     /// 单个视口的完整绘制+交互体。active=false 时先把 views[view_idx] 切到字段、画完切回 views[0]；
     /// 交互函数（handle_keys/handle_annotation_input）只在 active=true 时调用。
-    fn paint_viewport_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, avail: egui::Rect, active: bool) {
-        let view_idx = if active { 0 } else { 1.min(self.views.len().saturating_sub(1)) };
-        if !active {
-            self.sync_view_to_fields(view_idx);
-        }
+    fn paint_viewport_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, avail: egui::Rect, view_idx: usize, active: bool) {
+        self.sync_view_to_fields(view_idx);
         self.last_viewport = avail;
 
         // 非活动视口只画不交互：跳过输入处理/请求渲染，直接进绘制段。
@@ -119,9 +109,9 @@ impl PdfApp {
                 self.draw_text_selection(&painter, avail);
                 self.paint_region_hint(&painter, avail, ui.input(|i| i.time));
             }
-            // 切回 views[0]
+            // 切回活动视口的字段（本函数开头切到了 view_idx，离开前要还原）
             self.sync_fields_to_view(view_idx);
-            self.sync_view_to_fields(0);
+            self.sync_view_to_fields(self.active_view);
             return;
         }
 
@@ -630,10 +620,9 @@ impl PdfApp {
                 self.draw_search_highlights(&painter, avail);
             }
 
-        if !active {
-            self.sync_fields_to_view(view_idx);
-            self.sync_view_to_fields(0);
-        }
+        // 保存本视口状态（活动/非活动都要存回 views[view_idx]）
+        self.sync_fields_to_view(view_idx);
+        self.sync_view_to_fields(self.active_view);
     }
 
     /// 把页面纹理按当前旋转画到 `view_rect` 里（用带 UV 的 Mesh，支持任意角度）。

@@ -97,6 +97,7 @@ impl PdfApp {
         // 换了文档：旧的在途请求作废，浮动窗位置也重算
         self.doc_gen = self.doc_gen.wrapping_add(1);
         self.page_tops_cache.borrow_mut().take();
+        self.reset_views_for_doc();
         self.props_rect = None;
         self.editor_rect = None;
         self.menu_rect = None;
@@ -166,6 +167,7 @@ impl PdfApp {
             form_selected: None,
         };
         self.put_doc_state(empty);
+        self.reset_views_for_doc();
     }
 
     pub(crate) fn open_initial(&mut self, path: &std::path::Path, ctx: &egui::Context) {
@@ -571,6 +573,7 @@ impl PdfApp {
                 // 旧顺序是「先扫标注再渲染」，两者串行，标注多的大图纸要多等一次整页渲染。
                 self.doc = Some(doc.clone());
                 self.opened_at = Some(std::time::Instant::now());
+                self.reset_views_for_doc();
                 self.request_render();
                 phase("提交首屏渲染", &mut mark);
                 self.toast(format!("已打开 {}", path.display()));

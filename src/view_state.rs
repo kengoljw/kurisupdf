@@ -29,18 +29,32 @@ impl ViewState {
             zoom_at: None,
         }
     }
+}
 
-    /// 从 PdfApp 旧字段快照（迁移期双写用）。
-    pub fn snapshot(
-        scale: f32,
-        offset: egui::Vec2,
-        scroll_y: f32,
-        page_index: usize,
-        continuous_mode: bool,
-        rotation: u16,
-        last_viewport: egui::Rect,
-        zoom_at: Option<std::time::Instant>,
-    ) -> Self {
-        Self { scale, offset, scroll_y, page_index, continuous_mode, rotation, last_viewport, zoom_at }
+/// 把一个矩形按等宽切成 n 个视口（目前 n=1 或 2：左右分屏）。
+pub fn view_rects(total: egui::Rect, n: usize) -> Vec<egui::Rect> {
+    let n = n.max(1);
+    if n == 1 {
+        return vec![total];
     }
+    let w = total.width() / n as f32;
+    (0..n)
+        .map(|i| {
+            let l = total.min.x + w * i as f32;
+            let r = if i + 1 == n { total.max.x } else { l + w };
+            egui::Rect::from_min_max(egui::pos2(l, total.min.y), egui::pos2(r, total.max.y))
+        })
+        .collect()
+}
+
+/// 指针落在哪个视口就把哪个设为活动视口；不在任何视口时保持原值。
+pub fn hovered_view(active: usize, rects: &[egui::Rect], hover: Option<egui::Pos2>) -> usize {
+    if rects.len() > 1 {
+        if let Some(p) = hover {
+            if let Some(i) = rects.iter().position(|r| r.contains(p)) {
+                return i;
+            }
+        }
+    }
+    active
 }
