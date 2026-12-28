@@ -958,6 +958,8 @@ pub(crate) enum Cmd {
     SplitPages,
     InsertBlankPage,
     NewPdfFromImage,
+    NewBlankPdf,
+    NewPdfFromTemplate,
     InsertImagePage,
     InsertPagesFrom,
     DeletePage,
@@ -1316,6 +1318,11 @@ struct PdfApp {
     textsel: textsel::TextSel,
     chars_cache: HashMap<usize, std::sync::Arc<Vec<textsel::CharBox>>>,
     status: String,
+    // —— Task 6：水印 / 右上角固定标签 / 页码（placeholder 占位，后续接入）——
+    watermark_enabled: bool,
+    watermark_text: String,
+    fixed_label_text: String,
+    page_number_enabled: bool,
 }
 
 pub(crate) struct DragState {

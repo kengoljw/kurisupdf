@@ -344,39 +344,47 @@ impl PdfApp {
         let Some(mut ed) = self.text_editor.take() else {
             return;
         };
-        let mut open = true;
         let mut apply = false;
         let mut cancel = false;
 
-        let win = egui::Window::new("编辑文字")
-            .collapsible(false)
-            .resizable(true)
-            .default_pos(egui::pos2(340.0, 180.0))
-            .default_width(340.0)
-            .open(&mut open)
+        // 内联：把无边框编辑浮层直接贴在标注文本框的屏幕位置（egui::Area）。
+        let fallback = egui::pos2(340.0, 180.0);
+        let screen_rect = self
+            .annot
+            .get(ed.id)
+            .and_then(|a| {
+                let (p1, p2) = a.shape.text_box(a.style.font_size)?;
+                let page = a.page;
+                let avail = self.last_viewport;
+                let s1 = self.pdf_to_screen(page, p1, avail)?;
+                let s2 = self.pdf_to_screen(page, p2, avail)?;
+                let min = egui::pos2(s1.x.min(s2.x), s1.y.min(s2.y));
+                let max = egui::pos2(s1.x.max(s2.x), s1.y.max(s2.y));
+                Some(egui::Rect::from_min_max(min, max))
+            })
+            .unwrap_or(egui::Rect::from_min_max(fallback, fallback + egui::vec2(340.0, 100.0)));
+        // 至少留出一个可编辑尺寸，避免文本框过小无法操作
+        let editor_rect = screen_rect
+            .expand(4.0)
+            .union(egui::Rect::from_min_max(screen_rect.min, screen_rect.min + egui::vec2(160.0, 60.0)));
+
+        let area = egui::Area::new(egui::Id::unique("text_editor"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(editor_rect.min)
+            .constrain(true)
             .show(ctx, |ui| {
-                let resp = ui.add(
+                let width = editor_rect.width().max(160.0);
+                let resp = ui.add_sized(
+                    egui::vec2(width, editor_rect.height().max(60.0)),
                     egui::TextEdit::multiline(&mut ed.text)
                         .desired_rows(4)
-                        .desired_width(320.0)
+                        .desired_width(width)
+                        .frame(egui::Frame::NONE)
                         .hint_text("输入文字内容…"),
                 );
                 if !resp.has_focus() {
                     resp.request_focus();
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("确定").clicked() {
-                        apply = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        cancel = true;
-                    }
-                    ui.label(
-                        egui::RichText::new("Ctrl+Enter 确定 · Esc 取消 · 点画布也能确定")
-                            .small()
-                            .weak(),
-                    );
-                });
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     cancel = true;
                 }
@@ -385,14 +393,14 @@ impl PdfApp {
                 }
             });
 
-        self.editor_rect = win.map(|w| w.response.rect);
+        self.editor_rect = Some(area.response.rect);
 
         if apply {
             self.text_editor = Some(ed);
             self.commit_text_editor();
             return;
         }
-        if cancel || !open {
+        if cancel {
             self.editor_rect = None;
             return;
         }
@@ -938,7 +946,7 @@ impl PdfApp {
             .filter(|d| self.symbols.source_file(&d.id).is_some())
             .map(|d| d.id.clone())
             .collect();
-        egui::Window::new("建筑图库")
+        let win = egui::Window::new("建筑图库")
             .open(&mut open)
             .resizable(true)
             .collapsible(false)
@@ -1113,6 +1121,14 @@ impl PdfApp {
                     }
                 }
             });
+        if let Some(win_resp) = win {
+            // 焦点修：滚轮落在本窗口上（滚符号列表/滚按钮区）时抢焦点，
+            // 否则滚轮先被画布消费成缩放，用户必须先点一下窗口才能滚列表。
+            let scroll_delta = ctx.input(|i| i.smooth_scroll_delta);
+            if scroll_delta.y.abs() > 0.001 && win_resp.response.hovered() {
+                win_resp.response.request_focus();
+            }
+        }
         self.show_symbols = open;
         self.symbol_category = cat;
         if let Some(id) = chosen {
@@ -1367,6 +1383,24 @@ impl PdfApp {
                     self.set_gray_base(gray);
                 }
                 ui.checkbox(&mut self.theme_dark, "深色主题");
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(egui::RichText::new("水印 / 页码 / 固定标签").small().weak());
+                ui.checkbox(&mut self.watermark_enabled, "水印")
+                    .on_hover_text("在每页画布上叠加半透明文字水印（开发中）");
+                if self.watermark_enabled {
+                    ui.horizontal(|ui| {
+                        ui.label("水印文字");
+                        ui.add(egui::TextEdit::singleline(&mut self.watermark_text).desired_width(160.0));
+                    });
+                }
+                ui.checkbox(&mut self.page_number_enabled, "页码")
+                    .on_hover_text("在每页右下角显示页码（开发中）");
+                ui.horizontal(|ui| {
+                    ui.label("右上角固定标签");
+                    ui.add(egui::TextEdit::singleline(&mut self.fixed_label_text).desired_width(160.0));
+                });
 
                 ui.horizontal(|ui| {
                     ui.label("界面缩放");

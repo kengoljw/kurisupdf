@@ -86,25 +86,31 @@ impl PdfApp {
                 self.zoom_at((scroll.y * 0.002).exp(), hover, panel_min);
                 need_repaint = true;
             } else if scroll.y != 0.0 {
-                if self.continuous_mode {
-                    self.scroll_y -= scroll.y;
-                    self.clamp_scroll(avail.height());
-                    self.page_index = layout::page_at_scroll(
-                        &self.page_dims,
-                        self.scale,
-                        PAGE_GAP,
-                        self.scroll_y,
-                        avail.height(),
-                        0.4,
-                    );
-                } else {
-                    self.offset.y += scroll.y;
+                // 滚轮悬在浮动窗口（图库/图章）上时，缩放/平移归窗口里的滚动区管，画布别抢
+                let scroll_owned_by_overlay = self.show_symbols || self.show_stamps;
+                if !scroll_owned_by_overlay {
+                    if self.continuous_mode {
+                        self.scroll_y -= scroll.y;
+                        self.clamp_scroll(avail.height());
+                        self.page_index = layout::page_at_scroll(
+                            &self.page_dims,
+                            self.scale,
+                            PAGE_GAP,
+                            self.scroll_y,
+                            avail.height(),
+                            0.4,
+                        );
+                    } else {
+                        self.offset.y += scroll.y;
+                    }
+                    need_repaint = true;
                 }
-                need_repaint = true;
             }
             if scroll.x != 0.0 && self.continuous_mode {
-                self.offset.x += scroll.x;
-                need_repaint = true;
+                if !(self.show_symbols || self.show_stamps) {
+                    self.offset.x += scroll.x;
+                    need_repaint = true;
+                }
             }
 
             let response = ui.allocate_rect(avail, egui::Sense::click_and_drag());
@@ -113,7 +119,8 @@ impl PdfApp {
             // 否则标注/草稿会用上一帧的页面位置换算，拖动时看起来在漂。
             let pan_delta = if response.dragged_by(egui::PointerButton::Middle)
                 || (response.dragged_by(egui::PointerButton::Primary)
-                    && matches!(self.annot.tool, Tool::Hand))
+                    && matches!(self.annot.tool, Tool::Hand)
+                    && self.pending_symbol.is_none())
             {
                 Some(response.drag_delta())
             } else {
@@ -184,27 +191,41 @@ impl PdfApp {
                 }
             }
             if self.doc.is_some() && (!over_ui || dragging) && !form_busy {
-                match self.annot.tool {
-                    Tool::Hand => {}
-                    Tool::TextSelect => {
-                        annot_busy = self.handle_text_select(
-                            avail,
-                            interact_pos,
-                            pressed,
-                            down,
-                            released,
-                        );
+                // 有符号待放置时，任何工具模式下点击画布都应能落位
+                let has_pending_symbol = self.pending_symbol.is_some();
+                if !has_pending_symbol {
+                    match self.annot.tool {
+                        Tool::Hand => {}
+                        Tool::TextSelect => {
+                            annot_busy = self.handle_text_select(
+                                avail,
+                                interact_pos,
+                                pressed,
+                                down,
+                                released,
+                            );
+                        }
+                        _ => {
+                            annot_busy = self.handle_annotation_input(
+                                avail,
+                                interact_pos,
+                                pressed,
+                                dbl,
+                                down,
+                                released,
+                            );
+                        }
                     }
-                    _ => {
-                        annot_busy = self.handle_annotation_input(
-                            avail,
-                            interact_pos,
-                            pressed,
-                            dbl,
-                            down,
-                            released,
-                        );
-                    }
+                }
+                if has_pending_symbol {
+                    annot_busy = self.handle_annotation_input(
+                        avail,
+                        interact_pos,
+                        pressed,
+                        dbl,
+                        down,
+                        released,
+                    );
                 }
             }
 
@@ -337,6 +358,7 @@ impl PdfApp {
                                 Pt::default(),
                                 &[],
                                 None,
+                                false,
                             );
                         }
                     }
@@ -367,6 +389,7 @@ impl PdfApp {
                     Pt::default(),
                     &[],
                     None,
+                    false,
                 );
             }
             if let (Some(id), Some((hpage, hpt))) = (self.drag_symbol.as_deref(), mouse_pdf) {

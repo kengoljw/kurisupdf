@@ -716,6 +716,20 @@ impl PdfApp {
                 );
                 item(
                     ui,
+                    "page_new",
+                    "新建空白 PDF…（A4 单页）",
+                    Cmd::NewBlankPdf,
+                    true,
+                );
+                item(
+                    ui,
+                    "page_import",
+                    "新建 PDF（Word/PPT/Excel/DWG 模板）…",
+                    Cmd::NewPdfFromTemplate,
+                    true,
+                );
+                item(
+                    ui,
                     "save_as",
                     "另存为…（含标注）  Ctrl+Shift+S",
                     Cmd::SaveAs,
@@ -1087,6 +1101,8 @@ impl PdfApp {
             Cmd::InsertImage => self.insert_image(ctx),
             Cmd::InsertBlankPage => self.insert_blank_page(ctx),
             Cmd::NewPdfFromImage => self.new_pdf_from_images(ctx),
+            Cmd::NewBlankPdf => self.new_blank_pdf(ctx),
+            Cmd::NewPdfFromTemplate => self.new_pdf_from_template(ctx),
             Cmd::InsertImagePage => self.insert_image_pages(ctx),
             Cmd::InsertPagesFrom => self.insert_pages_from_pdf(ctx),
             Cmd::DeletePage => self.delete_current_page(ctx),
