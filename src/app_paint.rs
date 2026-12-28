@@ -172,6 +172,11 @@ impl PdfApp {
                 continue;
             }
             let selected = self.annot.selected == Some(a.id);
+            let editing = self
+                .text_editor
+                .as_ref()
+                .map(|e| e.id == a.id)
+                .unwrap_or(false);
             self.paint_shape(
                 painter,
                 avail,
@@ -185,6 +190,7 @@ impl PdfApp {
                 a.label_off,
                 &a.symbol_texts,
                 Some(a.id),
+                editing,
             );
             if !a.from_pdf && !a.content.is_empty() && !matches!(a.shape, Shape::Text { .. }) {
                 let (min, max) = a.shape.bounds();
@@ -281,6 +287,7 @@ impl PdfApp {
                     Pt::default(),
                     &[],
                     None,
+                    false,
                 );
             }
         }
@@ -474,6 +481,7 @@ impl PdfApp {
         label_off: Pt,
         symbol_texts: &[String],
         cache_id: Option<u64>,
+        hide_text: bool,
     ) {
         let color = self.stroke_color(style);
         // 线宽：screen_fixed 时固定为屏幕像素，否则随缩放
@@ -736,16 +744,18 @@ impl PdfApp {
                         egui::Stroke::new(bw, color),
                         egui::StrokeKind::Middle,
                     );
-                    painter.galley(box_rect.min + pad, galley.clone(), color);
-                    if style.text_bold {
-                        painter.galley(
-                            box_rect.min + pad + egui::vec2(0.7, 0.0),
-                            galley.clone(),
-                            color,
-                        );
-                    }
-                    if style.text_underline {
-                        Self::paint_underline(painter, &galley, box_rect.min + pad, color, 1.2);
+                    if !hide_text {
+                        painter.galley(box_rect.min + pad, galley.clone(), color);
+                        if style.text_bold {
+                            painter.galley(
+                                box_rect.min + pad + egui::vec2(0.7, 0.0),
+                                galley.clone(),
+                                color,
+                            );
+                        }
+                        if style.text_underline {
+                            Self::paint_underline(painter, &galley, box_rect.min + pad, color, 1.2);
+                        }
                     }
                 }
             }
@@ -791,11 +801,15 @@ impl PdfApp {
             }
             Shape::Text { pos, text } => {
                 if let Some(sp) = conv(*pos) {
-                    let shown = match seq {
-                        Some(n) => format!("{}{}", self.annot.seq.format.render(n), text),
-                        None => text.clone(),
-                    };
-                    self.paint_text(painter, sp, &shown, style, color);
+                    if hide_text {
+                        // 正在内联编辑：文字由编辑框显示，避免重影
+                    } else {
+                        let shown = match seq {
+                            Some(n) => format!("{}{}", self.annot.seq.format.render(n), text),
+                            None => text.clone(),
+                        };
+                        self.paint_text(painter, sp, &shown, style, color);
+                    }
                 }
             }
             Shape::MeasureLen { points } => {

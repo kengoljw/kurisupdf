@@ -499,7 +499,13 @@ impl Shape {
                     true
                 }
                 2 if elbow.is_some() => {
-                    *elbow = Some(p);
+                    // 拖动横线内节点时，文字框竖向中心保持与横线对齐：
+                    // pos.y - th/2 == elbow.y，所以 elbow 竖向移动时 pos.y 同步移动相同增量。
+                    if let Some(e) = elbow.as_mut() {
+                        let dy = p.y - e.y;
+                        pos.y += dy;
+                        *e = p;
+                    }
                     true
                 }
                 _ => false,

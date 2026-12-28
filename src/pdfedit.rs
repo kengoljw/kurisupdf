@@ -160,10 +160,8 @@ pub fn insert_blank_page(
     width_pt: f32,
     height_pt: f32,
 ) -> Res<usize> {
+    ensure_page_tree(doc)?;
     let mut ids = page_ids(doc);
-    if ids.is_empty() {
-        return Err("目标 PDF 没有页面".into());
-    }
     let at = at.min(ids.len());
 
     let content_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
@@ -734,6 +732,22 @@ mod tests {
             .as_i64()
             .unwrap();
         assert_eq!(count, 4);
+    }
+
+    /// 新建空白 PDF：空文档（还没有页面树）也能插入第一页。
+    #[test]
+    fn insert_blank_page_into_empty_doc() {
+        let mut doc = Document::with_version("1.7");
+        assert_eq!(page_ids(&doc).len(), 0);
+        let at = insert_blank_page(&mut doc, 0, 595.0, 842.0).unwrap();
+        assert_eq!(at, 0);
+        let ids = page_ids(&doc);
+        assert_eq!(ids.len(), 1, "空文档应生成 1 页");
+        assert_eq!(page_size(&doc, 0), (595.0, 842.0));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let reloaded = Document::load_mem(&bytes).expect("空白 PDF 应可重新载入");
+        assert_eq!(page_ids(&reloaded).len(), 1);
     }
 
     #[test]

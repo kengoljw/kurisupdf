@@ -62,7 +62,17 @@ impl PdfApp {
         down: bool,
         released: bool,
     ) -> bool {
-        if self.text_editor.is_some() && pressed {
+        if let Some(ed_rect) = &self.editor_rect {
+            if self.text_editor.is_some() && pressed {
+                // 点在编辑浮层内不提交（该区域由编辑框自行处理），点在画布空白处才提交。
+                let in_editor = mouse.map(|m| ed_rect.contains(m)).unwrap_or(false);
+                if !in_editor {
+                    self.commit_text_editor();
+                    return true;
+                }
+                return true; // 编辑框区域内的点击交给编辑框，画布不处理
+            }
+        } else if self.text_editor.is_some() && pressed {
             self.commit_text_editor();
             return true;
         }
@@ -111,6 +121,7 @@ impl PdfApp {
             return true;
         }
         // 图库/图章选中：点画布落下并保持选中，方便连续放置。
+        // **与当前工具无关**：手型/选字模式下也能落位（图库窗口选完符号后不一定记得切回选择工具）。
         if pressed {
             if let Some(id) = self.pending_symbol.clone() {
                 if self.symbols.get(&id).is_some() {

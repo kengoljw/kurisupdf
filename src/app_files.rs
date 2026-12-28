@@ -759,6 +759,31 @@ impl PdfApp {
         self.toast(format!("已用 {} 张图片新建标签页：{title}（未写磁盘，Ctrl+S 可另存）", pages.len()));
     }
 
+    /// 新建空白 PDF：内存里生成一页空白 PDF，作为新标签页打开（不写磁盘，Ctrl+S 另存）。
+    pub(crate) fn new_blank_pdf(&mut self, ctx: &egui::Context) {
+        let mut doc = lopdf::Document::with_version("1.7");
+        // A4 竖版 595×842pt
+        if let Err(e) = kurisupdf::pdfedit::insert_blank_page(&mut doc, 0, 595.0, 842.0) {
+            self.toast(format!("生成空白 PDF 失败：{e}"));
+            return;
+        }
+        let mut bytes = Vec::new();
+        if let Err(e) = doc.save_to(&mut bytes) {
+            self.toast(format!("生成内存 PDF 失败：{e}"));
+            return;
+        }
+        let title = "空白.pdf".to_string();
+        self.open_in_memory_tab(bytes, title.clone(), ctx);
+        self.toast(format!("已新建空白 PDF 标签页：{title}（未写磁盘，Ctrl+S 可另存）"));
+    }
+
+    /// 新建 PDF（模板）：Word/PPT/Excel/DWG 模板转换为 PDF —— 当前为占位实现。
+    pub(crate) fn new_pdf_from_template(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
+        // 模板转换依赖外部工具（LibreOffice / AutoCAD 等），后续版本接入。
+        self.toast("模板新建 PDF 功能开发中：支持 Word/PPT/Excel/DWG 模板转换，敬请期待");
+    }
+
     /// 用图片在当前页后新建页面（每张图片一页，内存工作副本，Ctrl+S 保存）。
     pub(crate) fn insert_image_pages(&mut self, ctx: &egui::Context) {
         if self.doc_path.is_none() {

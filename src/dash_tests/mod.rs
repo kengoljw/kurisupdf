@@ -385,6 +385,10 @@
             show_keymap: false,
             key_capture: None,
             status: String::new(),
+            watermark_enabled: false,
+            watermark_text: String::new(),
+            fixed_label_text: String::new(),
+            page_number_enabled: false,
         }
     }
 
@@ -992,6 +996,24 @@
         assert!(Tool::Select.uses_page_annotation());
     }
 
+    /// 手型/选字模式下选中图库符号后，点画布仍应能落位（符号放置与当前工具解耦）。
+    #[test]
+    fn pending_symbol_places_even_in_hand_mode() {
+        let mut app = test_app();
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        let def = app.symbols.all().first().cloned().expect("图库不为空");
+        app.pending_symbol = Some(def.id.clone());
+        for tool in [Tool::Hand, Tool::TextSelect, Tool::Select] {
+            app.annot.tool = tool;
+            app.handle_annotation_input(avail, Some(egui::pos2(400.0, 300.0)), true, false, true, false);
+            app.handle_annotation_input(avail, Some(egui::pos2(400.0, 300.0)), false, false, false, true);
+            assert!(app.pending_symbol.is_none(), "落位后应退出放置模式");
+            let placed = app.annot.items.iter().any(|a| matches!(a.shape, Shape::Symbol { .. }));
+            assert!(placed, "工具 {tool:?} 下应能放符号");
+        }
+    }
+
     fn sel_app() -> PdfApp {
         let mut app = test_app();
         app.annot.tool = Tool::TextSelect;
@@ -1291,6 +1313,64 @@
             .and_then(|a| a.shape.text().cloned())
             .unwrap_or_default();
         assert!(text.contains("ABC"), "点画布应把内容写进标注，实际 {text:?}");
+    }
+
+    /// 内联文字编辑（Task 4）：编辑框贴在标注文本框附近；点编辑框内不提交，点画布空白处提交。
+    #[test]
+    fn inline_text_editor_sits_on_annotation_and_click_inside_keeps_it_open() {
+        let mut app = test_app();
+        app.annot.tool = Tool::Text;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        app.handle_annotation_input(
+            avail,
+            Some(egui::pos2(300.0, 300.0)),
+            true,
+            false,
+            true,
+            false,
+        );
+        let id = app.annot.selected.expect("应有新文字");
+
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            ));
+            let mut out = ctx.run_ui(input, |ui| {
+                app.text_editor_window(ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        let rect = app.editor_rect.expect("内联编辑框应有屏幕矩形");
+        let (p1, _) = app
+            .annot
+            .get(id)
+            .unwrap()
+            .shape
+            .text_box(app.annot.style.font_size)
+            .unwrap();
+        let anchor = app.pdf_to_screen(0, p1, avail).unwrap();
+        assert!(
+            (rect.min.x - anchor.x).abs() < 80.0 && (rect.min.y - anchor.y).abs() < 80.0,
+            "编辑框应贴在标注文本框附近: rect={rect:?} anchor={anchor:?}"
+        );
+
+        // 点编辑框内部不提交
+        app.handle_annotation_input(avail, Some(rect.center()), true, false, true, false);
+        assert!(app.text_editor.is_some(), "点编辑框内不应提交");
+        // 点画布空白处提交
+        app.handle_annotation_input(
+            avail,
+            Some(egui::pos2(850.0, 850.0)),
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(app.text_editor.is_none(), "点画布空白处应提交");
     }
 
     /// 标签引线端点（anchor）可拖走，文字框不动。
