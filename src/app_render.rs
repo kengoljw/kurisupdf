@@ -14,11 +14,12 @@ use kurisupdf::render;
 impl PdfApp {
     /// 用户点了"这一页渲不出来"那块提示：清掉退避和失败标记，让下一帧重新请求。
     pub(crate) fn retry_page_render(&mut self, page: usize) {
+        let view = self.active_view;
         self.render_failed.remove(&page);
         // 退避按 (页, 宽度) 记；点重试时清掉这一页所有宽度的退避与失败标记，否则缩放一档又撞上。
         self.render_retry_at.retain(|(p, _), _| *p != page);
-        self.requested.remove(&page);
-        self.region_requested.remove(&page);
+        self.requested.remove(&(view, page));
+        self.region_requested.remove(&(view, page));
         self.toast("重试渲染这一页…");
     }
 
@@ -31,6 +32,7 @@ impl PdfApp {
     }
 
     pub(crate) fn request_single(&mut self) {
+        let view = self.draw_view;
         let page = self.page_index;
         self.ensure_page_dims(page);
         let mut reqs: Vec<render::RenderReq> = Vec::new();
@@ -42,11 +44,12 @@ impl PdfApp {
         if let Some(want) = self.color_refill_cell.take() {
             self.color_refill = Some(want);
         }
-        if self.color_refill == Some(page) {
-            let have = self.page_textures.get(&page).map(|t| t.width_px).unwrap_or(0);
-            if have > 0 && self.requested.get(&page) != Some(&have) {
-                self.requested.insert(page, have);
+        if self.color_refill == Some((view, page)) {
+            let have = self.page_textures.get(&(view, page)).map(|t| t.width_px).unwrap_or(0);
+            if have > 0 && self.requested.get(&(view, page)) != Some(&have) {
+                self.requested.insert((view, page), have);
                 reqs.push(render::RenderReq {
+                    view,
                     page,
                     width_px: have,
                     gen: self.doc_gen,
@@ -56,7 +59,7 @@ impl PdfApp {
         }
 
         let need = self.page_width_px(page);
-        let have = self.page_textures.get(&page).map(|t| t.width_px).unwrap_or(0);
+        let have = self.page_textures.get(&(view, page)).map(|t| t.width_px).unwrap_or(0);
         // 深度放大时整页图只当占位底图（清晰度交给区域图）；正在缩放（250ms 内）不重渲整页，旧纹理先拉伸顶着，停下再补。
         let deep = self.deep_zoom(page);
         let satisfied = have > 0
@@ -73,9 +76,10 @@ impl PdfApp {
                 need
             };
             let backing_off = self.render_backoff_active(page, target);
-            if self.requested.get(&page) != Some(&target) && !backing_off {
-                self.requested.insert(page, target);
+            if self.requested.get(&(view, page)) != Some(&target) && !backing_off {
+                self.requested.insert((view, page), target);
                 reqs.push(render::RenderReq {
+                    view,
                     page,
                     width_px: target,
                     gen: self.doc_gen,
@@ -122,11 +126,12 @@ impl PdfApp {
         );
 
         let mut reqs = Vec::new();
+        let view = self.draw_view;
         for page in visible {
             self.ensure_page_dims(page);
             self.region_request_if_needed(page, avail);
             let need = self.page_width_px(page);
-            let have = self.page_textures.get(&page).map(|t| t.width_px).unwrap_or(0);
+            let have = self.page_textures.get(&(view, page)).map(|t| t.width_px).unwrap_or(0);
             // 深度放大时整页图只当占位底图，避免为 900% 整页渲十几 MP 占住渲染线程、拖慢其它页。
             if self.deep_zoom(page) && have > 0 {
                 continue;
@@ -139,11 +144,12 @@ impl PdfApp {
             } else {
                 need
             };
-            if self.requested.get(&page) == Some(&target) {
+            if self.requested.get(&(view, page)) == Some(&target) {
                 continue;
             }
-            self.requested.insert(page, target);
+            self.requested.insert((view, page), target);
             reqs.push(render::RenderReq {
+                view,
                 page,
                 width_px: target,
                 gen: self.doc_gen,
@@ -163,15 +169,16 @@ impl PdfApp {
                 continue;
             }
             let Some(region) = result.region else { continue };
+            let key = (result.view, result.page);
             // 只有「正是当前等的那一块」才算到货：迟到结果不能清新请求的未完成标记。
-            let current = self.region_requested.get(&result.page).copied();
+            let current = self.region_requested.get(&key).copied();
             let is_current = current == Some((region, result.width_px));
             let round_trip = self
                 .region_sent_at
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(0);
             if is_current {
-                self.region_requested.remove(&result.page);
+                self.region_requested.remove(&key);
             }
             self.region_result_arrived(is_current, result.image.is_some(), round_trip);
 
@@ -218,26 +225,31 @@ impl PdfApp {
                     }
                     // 缓存存原图：底图灰显只是显示开关，不该污染缓存。
                     let raw = image.clone();
-                    let keep_color = result.page == self.page_index;
+                    let view_page = self
+                        .views
+                        .get(result.view)
+                        .map(|v| v.page_index)
+                        .unwrap_or(self.page_index);
+                    let keep_color = result.page == view_page;
                     let color = keep_color.then(|| std::sync::Arc::new(image.clone()));
                     let mut image = image;
                     if self.gray_base {
                         gray_in_place(&mut image);
                     }
                     let tex = ctx.load_texture(
-                        format!("region-{}", result.page),
+                        format!("region-{}-{}", result.view, result.page),
                         image,
                         egui::TextureOptions::LINEAR,
                     );
                     if keep_color {
-                        for (p, rt) in self.region_tex.iter_mut() {
-                            if *p != result.page {
+                        for ((v, p), rt) in self.region_tex.iter_mut() {
+                            if *v == result.view && *p != result.page {
                                 rt.color = None;
                             }
                         }
                     }
                     self.region_tex.insert(
-                        result.page,
+                        key,
                         RegionTex {
                             region,
                             width_px: result.width_px,
@@ -267,9 +279,15 @@ impl PdfApp {
 
     /// 缓存命中：把那张图贴成这一页的区域纹理（必要时才上传）。
     pub(crate) fn apply_region_cache_hit(&mut self, ctx: &egui::Context) {
-        let Some((page, region)) = self.region_cache_hit.take() else {
+        let Some((view, page, region)) = self.region_cache_hit.take() else {
             return;
         };
+        let key = (view, page);
+        let view_page = self
+            .views
+            .get(view)
+            .map(|v| v.page_index)
+            .unwrap_or(self.page_index);
         let need = self
             .visible_page_region(page, self.last_viewport)
             .map(|(r, w)| w as f32 / r.w.max(1e-6))
@@ -278,10 +296,10 @@ impl PdfApp {
             return;
         };
         let width_px = (hit.region.w * hit.px_per_pt).round() as i32;
-        let color = (page == self.page_index).then(|| hit.image.clone());
+        let color = (page == view_page).then(|| hit.image.clone());
         if let Some(tex) = hit.tex.clone() {
             self.region_tex.insert(
-                page,
+                key,
                 RegionTex {
                     region: hit.region,
                     width_px,
@@ -301,7 +319,7 @@ impl PdfApp {
             gray_in_place(&mut img);
         }
         let tex = ctx.load_texture(
-            format!("region-{page}-cache"),
+            format!("region-{view}-{page}-cache"),
             img,
             egui::TextureOptions::LINEAR,
         );
@@ -312,7 +330,7 @@ impl PdfApp {
             hit.tex = Some(tex.clone());
         }
         self.region_tex.insert(
-            page,
+            key,
             RegionTex {
                 region: cached_region,
                 width_px,
@@ -382,6 +400,7 @@ impl PdfApp {
         }
         self.loupe_requested = Some((page, tile, out_w));
         self.loupe_renderer.request(vec![render::RenderReq {
+            view: self.active_view,
             page,
             width_px: out_w,
             gen: self.doc_gen,
@@ -432,6 +451,7 @@ impl PdfApp {
     }
 
     pub(crate) fn collect_render(&mut self, ctx: &egui::Context) {
+        self.draw_view = self.active_view;
         self.apply_region_cache_hit(ctx);
         // 兜底：深度放大且曾因慢放弃区域图时每 2 秒重试，避免永久糊。
         if self.region_unavailable && !self.region_hard_fail && self.doc_path.is_some() {
@@ -470,10 +490,13 @@ impl PdfApp {
             if result.gen != self.doc_gen {
                 continue;
             }
+            let view = result.view;
+            let key = (view, result.page);
             if let Some(prog) = result.progress {
                 if let Some(strip) = result.image {
                     self.apply_page_strip(
                         ctx,
+                        result.view,
                         result.page,
                         result.width_px,
                         prog.y,
@@ -485,27 +508,27 @@ impl PdfApp {
             }
             // 被顶掉的结果不要动在途标记：清掉会导致每帧重发→又被顶掉→永远渲不完。
             if result.cancelled {
-                self.streaming_page.remove(&result.page);
+                self.streaming_page.remove(&key);
                 if region_log() {
                     eprintln!("RES 页{} 宽{} 被顶掉（不动在途标记）", result.page + 1, result.width_px);
                 }
                 continue;
             }
             // 宽度校验：等于当前需要→采用；小于→作预览图并随后补全；大于→过期丢弃。
-            let expected = self.page_width_px(result.page);
+            let expected = self.page_width_px_in(view, result.page);
             let is_preview = result.width_px < expected;
             if result.width_px > expected {
-                self.requested.remove(&result.page);
-                self.streaming_page.remove(&result.page);
+                self.requested.remove(&key);
+                self.streaming_page.remove(&key);
                 continue;
             }
-            if self.color_refill == Some(result.page) {
+            if self.color_refill == Some(key) {
                 self.color_refill = None;
-                self.requested.remove(&result.page);
+                self.requested.remove(&key);
                 if let Some(image) = result.image {
-                    let had = self.page_textures.get(&result.page).map(|t| t.width_px).unwrap_or(0);
+                    let had = self.page_textures.get(&key).map(|t| t.width_px).unwrap_or(0);
                     if had == result.width_px {
-                        if let Some(t) = self.page_textures.get_mut(&result.page) {
+                        if let Some(t) = self.page_textures.get_mut(&key) {
                             t.color = Some(std::sync::Arc::new(image));
                         }
                         continue;
@@ -516,27 +539,27 @@ impl PdfApp {
                         gray_in_place(&mut image);
                     }
                     let tex = ctx.load_texture(
-                        format!("page-{}", result.page),
+                        format!("page-{}-{}", view, result.page),
                         image,
                         egui::TextureOptions::LINEAR,
                     );
-                    let h_px = self.page_height_px(result.page).round() as i32;
+                    let h_px = self.page_height_px_in(view, result.page).round() as i32;
                     self.page_textures.insert(
-                        result.page,
+                        key,
                         PageTex::single(tex, result.width_px, h_px, Some(color)),
                     );
                     continue;
                 }
             }
-            let had = self.page_textures.get(&result.page).map(|t| t.width_px).unwrap_or(0);
+            let had = self.page_textures.get(&key).map(|t| t.width_px).unwrap_or(0);
             if had > result.width_px {
-                self.requested.remove(&result.page);
+                self.requested.remove(&key);
                 continue;
             }
 
             // 真失败才清在途标记并记退避时间，否则会每帧重发把整页渲染永远顶掉。
             if result.image.is_none() && !result.streamed {
-                self.streaming_page.remove(&result.page);
+                self.streaming_page.remove(&key);
                 // 失败要在界面上看得见，否则只清标记重试时用户看到一片空白。
                 self.render_failed.insert(result.page);
                 self.render_retry_at
@@ -549,15 +572,15 @@ impl PdfApp {
                     );
                 }
             }
-            self.requested.remove(&result.page);
+            self.requested.remove(&key);
 
             if result.streamed {
-                let done = self.streaming_page.remove(&result.page);
+                let done = self.streaming_page.remove(&key);
                 let ready = done.and_then(|mut st| {
                     if st.width_px != result.width_px || !strips_cover(&st.strips, st.height_px) {
                         return None;
                     }
-                    if result.page != self.page_index {
+                    if result.page != self.view_page_index(view) {
                         st.color = None;
                     } else if let Some(c) = &st.color {
                         let full = c.width() == st.width_px as usize
@@ -573,9 +596,10 @@ impl PdfApp {
                     if let Some(c) = &st.color {
                         self.sidebar.provide_thumb(ctx, result.page, c);
                     }
-                    self.page_textures.insert(result.page, st);
+                    self.page_textures.insert(key, st);
                     self.after_page_texture_ready(
                         ctx,
+                        view,
                         result.page,
                         result.width_px,
                         is_preview,
@@ -591,24 +615,25 @@ impl PdfApp {
                 self.render_failed.remove(&result.page);
                 // 已有整页图：侧栏缩略图直接缩它，避免重复 PDFium 渲染拖慢翻页。
                 self.sidebar.provide_thumb(ctx, result.page, &image);
-                let color = (result.page == self.page_index).then(|| std::sync::Arc::new(image.clone()));
+                let color = (result.page == self.view_page_index(view)).then(|| std::sync::Arc::new(image.clone()));
                 let mut tex_img = image;
                 if self.gray_base {
                     gray_in_place(&mut tex_img);
                 }
                 let tex = ctx.load_texture(
-                    format!("page-{}", result.page),
+                    format!("page-{}-{}", view, result.page),
                     tex_img,
                     egui::TextureOptions::LINEAR,
                 );
-                let h_px = self.page_height_px(result.page).round() as i32;
-                self.streaming_page.remove(&result.page);
+                let h_px = self.page_height_px_in(view, result.page).round() as i32;
+                self.streaming_page.remove(&key);
                 self.page_textures.insert(
-                    result.page,
+                    key,
                     PageTex::single(tex, result.width_px, h_px, color),
                 );
                 self.after_page_texture_ready(
                     ctx,
+                    view,
                     result.page,
                     result.width_px,
                     is_preview,
@@ -622,6 +647,7 @@ impl PdfApp {
     pub(crate) fn apply_page_strip(
         &mut self,
         ctx: &egui::Context,
+        view: usize,
         page: usize,
         width_px: i32,
         y: i32,
@@ -635,21 +661,22 @@ impl PdfApp {
         if img.resolution()[0] != width_px as usize || y + h > total_h {
             return;
         }
-        let wanted = self.requested.get(&page).copied() == Some(width_px)
-            || self.page_textures.get(&page).map(|t| t.width_px) == Some(width_px);
+        let key = (view, page);
+        let wanted = self.requested.get(&key).copied() == Some(width_px)
+            || self.page_textures.get(&key).map(|t| t.width_px) == Some(width_px);
         if !wanted {
             return;
         }
         let stale = self
             .streaming_page
-            .get(&page)
+            .get(&key)
             .map(|t| t.width_px != width_px || t.height_px != total_h)
             .unwrap_or(false);
         if stale {
-            self.streaming_page.remove(&page);
+            self.streaming_page.remove(&key);
         }
-        let need_color = page == self.page_index;
-        let entry = self.streaming_page.entry(page).or_insert_with(|| PageTex {
+        let need_color = page == self.view_page_index(view);
+        let entry = self.streaming_page.entry(key).or_insert_with(|| PageTex {
             width_px,
             height_px: total_h,
             strips: Vec::new(),
@@ -681,7 +708,7 @@ impl PdfApp {
             gray_in_place(&mut img);
         }
         let tex = ctx.load_texture(
-            format!("page-{}-strip-{}", page, y),
+            format!("page-{}-{}-strip-{}", view, page, y),
             img,
             egui::TextureOptions::LINEAR,
         );
@@ -694,22 +721,26 @@ impl PdfApp {
     pub(crate) fn after_page_texture_ready(
         &mut self,
         ctx: &egui::Context,
+        view: usize,
         page: usize,
         width_px: i32,
         is_preview: bool,
         expected: i32,
     ) {
-        if page == self.page_index {
+        let vpage = self.view_page_index(view);
+        if page == vpage {
             self.color_refill = None;
             // 预加载下一页：看完这页多半往下翻，避免当场等一页渲染。
             let next = page + 1;
+            let next_key = (view, next);
             if next < self.page_count
-                && !self.page_textures.contains_key(&next)
-                && !self.requested.contains_key(&next)
+                && !self.page_textures.contains_key(&next_key)
+                && !self.requested.contains_key(&next_key)
             {
-                let target = self.page_width_px(next);
-                self.requested.insert(next, target);
+                let target = self.page_width_px_in(view, next);
+                self.requested.insert(next_key, target);
                 self.renderer.request_batch(vec![render::RenderReq {
+                    view,
                     page: next,
                     width_px: target,
                     gen: self.doc_gen,
@@ -720,10 +751,10 @@ impl PdfApp {
         self.evict_page_textures();
         // 这一页真的画出来了：补读它的 PDF 自带标注（懒加载）
         self.scan_pdf_annots(page);
-        let mut pending: Vec<usize> = self.requested.keys().copied().collect();
-        pending.push(self.page_index);
-        if self.page_index + 1 < self.page_count {
-            pending.push(self.page_index + 1);
+        let mut pending: Vec<usize> = self.requested.keys().map(|(_, p)| *p).collect();
+        pending.push(vpage);
+        if vpage + 1 < self.page_count {
+            pending.push(vpage + 1);
         }
         self.sidebar.set_pending_pages(pending);
         self.sidebar.begin_thumbs();
@@ -736,11 +767,12 @@ impl PdfApp {
             );
         }
         if is_preview
-            && !self.deep_zoom(page)
+            && !self.deep_zoom_in(view, page)
             && (width_px as f32) < expected as f32 * REUSE_RATIO
         {
-            self.requested.insert(page, expected);
+            self.requested.insert((view, page), expected);
             self.renderer.request_batch(vec![render::RenderReq {
+                view,
                 page,
                 width_px: expected,
                 gen: self.doc_gen,
@@ -778,13 +810,13 @@ impl PdfApp {
         } else {
             [self.page_index].into_iter().collect()
         };
-        let mut cands: Vec<usize> = self
+        let mut cands: Vec<(usize, usize)> = self
             .page_textures
             .keys()
             .copied()
-            .filter(|p| !visible.contains(p))
+            .filter(|(_, p)| !visible.contains(p))
             .collect();
-        cands.sort_by_key(|p| p.abs_diff(self.page_index));
+        cands.sort_by_key(|(_, p)| p.abs_diff(self.view_page_index(self.active_view)));
         cands.reverse();
         for p in cands {
             if total <= budget {
@@ -794,6 +826,55 @@ impl PdfApp {
                 total -= pixels(&t);
             }
         }
+    }
+
+    /// 某视口当前的页号（views 越界时退回活动视口）。
+    pub(crate) fn view_page_index(&self, view: usize) -> usize {
+        // 正在绘制的视口/活动视口：字段就是它的权威值（双写未落盘前 views 可能滞后）
+        if view == self.draw_view || view == self.active_view {
+            return self.page_index;
+        }
+        self.views.get(view).map(|v| v.page_index).unwrap_or(self.page_index)
+    }
+
+    fn page_width_px_with(&self, page: usize, scale: f32, viewport_w: f32) -> i32 {
+        let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
+        let want = w_pts * scale;
+        let aspect = if w_pts > 0.0 { h_pts / w_pts } else { 1.0 };
+        let by_pixels = if aspect > 0.0 {
+            (max_render_pixels() / aspect).sqrt()
+        } else {
+            MAX_RENDER_W as f32
+        };
+        let by_screen = (viewport_w.max(320.0) * 2.0).max(1600.0);
+        want.min(MAX_RENDER_W as f32)
+            .min(by_pixels)
+            .min(by_screen)
+            .max(1.0)
+            .round() as i32
+    }
+
+    /// 指定视口下某页应有的渲染像素宽度（结果回流时按请求视口校验）。
+    pub(crate) fn page_width_px_in(&self, view: usize, page: usize) -> i32 {
+        if view == self.active_view {
+            return self.page_width_px(page);
+        }
+        let scale = self.views.get(view).map(|v| v.scale).unwrap_or(self.scale);
+        let vw = self
+            .views
+            .get(view)
+            .map(|v| v.last_viewport.width())
+            .unwrap_or(self.last_viewport.width());
+        self.page_width_px_with(page, scale, vw)
+    }
+
+    pub(crate) fn page_height_px_in(&self, view: usize, page: usize) -> f32 {
+        let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
+        if w_pts <= 0.0 {
+            let scale = self.views.get(view).map(|v| v.scale).unwrap_or(self.scale);
+            return h_pts * scale;
+        }
+        self.page_width_px_in(view, page) as f32 * h_pts / w_pts
     }
 
 
@@ -812,21 +893,7 @@ impl PdfApp {
 
     /// 某页**渲染纹理**的像素宽度（未旋转；渲染请求与纹理校验都用它）。
     pub(crate) fn page_width_px(&self, page: usize) -> i32 {
-        let (w_pts, h_pts) = self.page_dims.get(page).copied().unwrap_or((595.0, 842.0));
-        let want = w_pts * self.scale;
-        // 三条上限：绝对宽度、总像素、屏幕两倍；多出来的分辨率屏幕上显示不出，剩下的清晰度交给区域图。
-        let aspect = if w_pts > 0.0 { h_pts / w_pts } else { 1.0 };
-        let by_pixels = if aspect > 0.0 {
-            (max_render_pixels() / aspect).sqrt()
-        } else {
-            MAX_RENDER_W as f32
-        };
-        let by_screen = (self.last_viewport.width().max(320.0) * 2.0).max(1600.0);
-        want.min(MAX_RENDER_W as f32)
-            .min(by_pixels)
-            .min(by_screen)
-            .max(1.0)
-            .round() as i32
+        self.page_width_px_with(page, self.scale, self.last_viewport.width())
     }
 
     /// 旋转后的页面尺寸（PDF 点）。90/270 时宽高互换，布局算法不用改。
@@ -1073,6 +1140,18 @@ impl PdfApp {
         w_pts * self.scale > self.page_width_px(page) as f32 * 1.02
     }
 
+    /// 指定视口下的深度放大判断（结果回流时用，不依赖活动视口字段）。
+    pub(crate) fn deep_zoom_in(&self, view: usize, page: usize) -> bool {
+        if self.region_unavailable || std::env::var("KURISU_NO_REGION").is_ok() {
+            return false;
+        }
+        let Some((w_pts, _)) = self.page_dims.get(page).copied() else {
+            return false;
+        };
+        let scale = self.views.get(view).map(|v| v.scale).unwrap_or(self.scale);
+        w_pts * scale > self.page_width_px_in(view, page) as f32 * 1.02
+    }
+
     /// 视口可见页面区域（点，左上原点未旋转页面坐标）+余量；深度放大靠区域图保证清晰。
     pub(crate) fn visible_page_region(&self, page: usize, avail: egui::Rect) -> Option<(Region, i32)> {
         let (w_pts, h_pts) = self.page_dims.get(page).copied()?;
@@ -1131,13 +1210,15 @@ impl PdfApp {
         page: usize,
         avail: egui::Rect,
     ) -> Option<render::RenderReq> {
+        let view = self.draw_view;
+        let key = (view, page);
         let Some((w_pts, _)) = self.page_dims.get(page).copied() else {
             return None;
         };
         let want = w_pts * self.scale;
         let capped = self.page_width_px(page) as f32;
         if want <= capped * 1.02 {
-            self.region_requested.remove(&page);
+            self.region_requested.remove(&key);
             return None;
         }
         let (region, out_w) = self.visible_page_region(page, avail)?;
@@ -1153,7 +1234,7 @@ impl PdfApp {
         let snapped_per_pt = snapped_w as f32 / snapped.w.max(1e-6);
 
         // ① 屏幕上已贴着且够清→什么都不用做；这条必须排在缓存查询前，否则每帧命中缓存重复贴图。
-        if let Some(rt) = self.region_tex.get(&page) {
+        if let Some(rt) = self.region_tex.get(&key) {
             let have_per_pt = rt.width_px as f32 / rt.region.w.max(1e-6);
             if rt.region.covers(&snapped, 2.0) && have_per_pt >= snapped_per_pt * 0.95 {
                 return None;
@@ -1167,13 +1248,13 @@ impl PdfApp {
                 .find(page, snapped, snapped_per_pt)
                 .is_some()
         {
-            self.region_cache_hit = Some((page, snapped));
-            self.region_requested.remove(&page);
+            self.region_cache_hit = Some((view, page, snapped));
+            self.region_requested.remove(&key);
             return None;
         }
 
         let (region, out_w) = (snapped, snapped_w);
-        self.region_requested.insert(page, (region, out_w));
+        self.region_requested.insert(key, (region, out_w));
         if region_log() {
             eprintln!(
                 "REGION 请求 页{} 区域 {:.0},{:.0} {:.0}×{:.0} → {}px（每点 {:.2}px）",
@@ -1188,6 +1269,7 @@ impl PdfApp {
         }
         self.region_sent_at = Some(std::time::Instant::now());
         self.region_renderer.request(vec![render::RenderReq {
+            view,
             page,
             width_px: out_w,
             gen: self.doc_gen,

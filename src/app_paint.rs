@@ -395,7 +395,7 @@ impl PdfApp {
 
     pub(crate) fn pick_color_at(&self, page: usize, pos: egui::Pos2, avail: egui::Rect) -> Option<egui::Color32> {
         let rect = self.page_screen_rect(page, avail)?;
-        let tex = self.page_textures.get(&page)?;
+        let tex = self.page_textures.get(&(self.draw_view, page))?;
         let img = tex.color.as_ref()?;
         if rect.width() <= 1.0 || rect.height() <= 1.0 {
             return None;
@@ -1065,7 +1065,10 @@ impl PdfApp {
         // 正片叠底：填充网格 UV 贴到页面位图，epaint 用「纹理 × 顶点色」实现逐像素相乘。
         if style.fill_blend == BlendMode::Multiply {
             if let (Some(page_rect), Some(tex)) =
-                (self.page_screen_rect(page, avail), self.page_textures.get(&page))
+                (
+                    self.page_screen_rect(page, avail),
+                    self.page_textures.get(&(self.draw_view, page)),
+                )
             {
                 if tex.width_px == self.page_width_px(page) {
                     if let Some(id) = tex.single_tex_id() {

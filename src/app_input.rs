@@ -98,7 +98,10 @@ impl PdfApp {
             return false;
         };
         // 页面渲染失败：点提示即重试，避免逼用户找工具栏或重启。
-        if pressed && self.render_failed.contains(&page) && !self.page_textures.contains_key(&page) {
+        if pressed
+            && self.render_failed.contains(&page)
+            && !self.page_textures.contains_key(&(self.active_view, page))
+        {
             self.retry_page_render(page);
             return true;
         }

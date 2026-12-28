@@ -40,6 +40,7 @@ fn main() {
     let n = page_count.min(5);
     let reqs: Vec<RenderReq> = (0..n)
         .map(|page| RenderReq {
+            view: 0,
             page,
             width_px: 900,
             gen: 0,

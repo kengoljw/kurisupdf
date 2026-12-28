@@ -490,14 +490,14 @@ fn memory_doc_switch_renders_new_document_not_old_file() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < deadline {
         app.collect_render(&ctx);
-        if app.page_textures.contains_key(&0) { break; }
+        if app.page_textures.contains_key(&(0, 0)) { break; }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     app.switch_tab(1);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         app.collect_render(&ctx);
-        if let Some(pt) = app.page_textures.get(&0) {
+        if let Some(pt) = app.page_textures.get(&(0, 0)) {
             if let Some(c) = &pt.color {
                 let px = c.pixels()[0];
                 eprintln!("after switch back px={:?} size={:?}", px, c.resolution());

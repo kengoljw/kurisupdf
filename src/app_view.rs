@@ -37,7 +37,7 @@ impl PdfApp {
                         ctx.request_repaint_after(std::time::Duration::from_millis(120));
                     }
                     // 正在整页渲染的页、当前页/下一页不排缩略图（整页图出来直接缩）。
-                    let mut pending: Vec<usize> = self.requested.keys().copied().collect();
+                    let mut pending: Vec<usize> = self.requested.keys().map(|(_, p)| *p).collect();
                     pending.push(self.page_index);
                     if self.page_index + 1 < self.page_count {
                         pending.push(self.page_index + 1);
@@ -72,6 +72,7 @@ impl PdfApp {
             }
             // 活动视口的字段保持最新（交互路径仍读旧字段）
             self.sync_view_to_fields(self.active_view);
+            self.draw_view = self.active_view;
         });
     }
 
@@ -80,11 +81,12 @@ impl PdfApp {
     fn paint_viewport_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, avail: egui::Rect, view_idx: usize, active: bool) {
         self.sync_view_to_fields(view_idx);
         self.last_viewport = avail;
+        self.draw_view = view_idx;
 
-        // 非活动视口只画不交互：跳过输入处理/请求渲染，直接进绘制段。
-        // 但 last_viewport 仍要更新（区域图请求/吸附等依赖它）。
+        // 非活动视口只画不交互：跳过输入处理，但仍按自己的视口补发渲染/区域请求。
         if !active {
-            // 非活动视口：views[view_idx] 已切到字段，直接画
+            // 非活动视口：views[view_idx] 已切到字段，先补请求再画（缓存按 (视口, 页) 隔离）
+            self.request_render();
             let painter = ui.painter_at(avail);
             painter.rect_filled(
                 avail,
@@ -816,8 +818,8 @@ impl PdfApp {
 
         // 缩放中宽度不匹配也按页面矩形拉伸显示，比留白看起来快。
         match (
-            self.page_textures.get(&page),
-            self.region_tex.get(&page),
+            self.page_textures.get(&(self.draw_view, page)),
+            self.region_tex.get(&(self.draw_view, page)),
         ) {
             (Some(pt), region) => {
                 self.paint_page_tex(painter, rect, pt);
@@ -837,7 +839,10 @@ impl PdfApp {
     }
 
     pub(crate) fn paint_region_hint(&self, painter: &egui::Painter, avail: egui::Rect, time: f64) {
-        if self.region_requested.is_empty() || !avail.is_positive() || avail.width() < 320.0 {
+        if self.region_requested.keys().all(|(v, _)| *v != self.draw_view)
+            || !avail.is_positive()
+            || avail.width() < 320.0
+        {
             return;
         }
         let text = format!("清晰化中{}", ".".repeat(1 + (time as usize * 2) % 3));
@@ -892,7 +897,10 @@ impl PdfApp {
             // 存在两页之间的阴影/间隙感：先画白底
             painter.rect_filled(rect, 2.0, egui::Color32::WHITE);
 
-            match (self.page_textures.get(&page), self.region_tex.get(&page)) {
+            match (
+                self.page_textures.get(&(self.draw_view, page)),
+                self.region_tex.get(&(self.draw_view, page)),
+            ) {
                 (Some(pt), region) => {
                     self.paint_page_tex(painter, rect, pt);
                     if let Some(rt) = region {

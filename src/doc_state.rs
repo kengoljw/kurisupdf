@@ -107,10 +107,10 @@ pub(crate) struct DocState {
     pub(crate) scale: f32,
     pub(crate) offset: egui::Vec2,
     pub(crate) scroll_y: f32,
-    pub(crate) page_textures: HashMap<usize, PageTex>,
+    pub(crate) page_textures: HashMap<(usize, usize), PageTex>,
     /// 流式分条渲染暂存区（收齐整页后移入 `page_textures`）。
-    pub(crate) streaming_page: HashMap<usize, PageTex>,
-    pub(crate) requested: HashMap<usize, i32>,
+    pub(crate) streaming_page: HashMap<(usize, usize), PageTex>,
+    pub(crate) requested: HashMap<(usize, usize), i32>,
     pub(crate) sidebar: sidebar::Sidebar,
     pub(crate) continuous_mode: bool,
     pub(crate) search: search::SearchState,

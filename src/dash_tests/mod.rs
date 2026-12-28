@@ -236,6 +236,7 @@
             rotation: 0,
             views: vec![crate::view_state::ViewState::new()],
             active_view: 0,
+            draw_view: 0,
             show_settings: false,
             show_search_results: false,
             zoom_presets: kurisupdf::prefs::DEFAULT_ZOOM_PRESETS.to_vec(),
@@ -605,15 +606,15 @@
         app.scale = 1.0;
         let w = app.page_width_px(0);
         let total_h = (w as f32 * 842.0 / 595.0).round() as i32;
-        app.requested.insert(0, w);
+        app.requested.insert((0, 0), w);
         let mut y = 0;
         while y < total_h {
             let h = (total_h - y).min(80);
             let strip = egui::ColorImage::filled([w as usize, h as usize], egui::Color32::WHITE);
-            app.apply_page_strip(&ctx, 0, w, y, total_h, strip);
+            app.apply_page_strip(&ctx, 0, 0, w, y, total_h, strip);
             y += h;
         }
-        let st = app.streaming_page.get(&0).expect("应攒出暂存页");
+        let st = app.streaming_page.get(&(0, 0)).expect("应攒出暂存页");
         assert!(st.strips.len() > 1, "长页应被分成多条");
         assert!(strips_cover(&st.strips, total_h), "横条应盖满整页");
         assert!(
@@ -1233,7 +1234,7 @@
         let img = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
         let tex = ctx.load_texture("region", img, egui::TextureOptions::LINEAR);
         app.region_tex.insert(
-            0,
+            (0, 0),
             RegionTex {
                 region: Region {
                     x: 0.0,

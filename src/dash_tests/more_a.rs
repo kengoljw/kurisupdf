@@ -379,13 +379,13 @@
         let img = egui::ColorImage::filled([400, 566], egui::Color32::WHITE);
         let tex = ctx.load_texture("p", img, egui::TextureOptions::LINEAR);
         app.page_textures.insert(
-            0,
+            (0, 0),
             PageTex::single(tex, 400, 566, None),
         );
         app.zoom_at(9.0, Some(egui::pos2(400.0, 300.0)), egui::pos2(220.0, 125.0));
         assert!(app.scale > 8.0, "应该放大到 900% 附近：{}", app.scale);
         assert!(
-            app.page_textures.contains_key(&0),
+            app.page_textures.contains_key(&(0, 0)),
             "缩放把位图清掉了——用户会看到一片白，等很久"
         );
     }
@@ -419,7 +419,7 @@
         let img = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
         let tex = ctx.load_texture("region-old", img, egui::TextureOptions::LINEAR);
         app.region_tex.insert(
-            0,
+            (0, 0),
             RegionTex {
                 region: Region {
                     x: 0.0,
@@ -438,7 +438,7 @@
         app.region_requested.clear();
         let _ = app.region_request_if_needed(0, avail);
         assert!(
-            app.region_requested.contains_key(&0),
+            app.region_requested.contains_key(&(0, 0)),
             "放大后应该重新请求区域图，而不是继续用旧的拉伸"
         );
     }
@@ -460,7 +460,7 @@
         let img = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
         let tex = ctx.load_texture("region-sharp", img, egui::TextureOptions::LINEAR);
         app.region_tex.insert(
-            0,
+            (0, 0),
             RegionTex {
                 region: Region {
                     x: 0.0,
@@ -478,7 +478,7 @@
         app.region_requested.clear();
         let _ = app.region_request_if_needed(0, avail);
         assert!(
-            !app.region_requested.contains_key(&0),
+            !app.region_requested.contains_key(&(0, 0)),
             "已经够清就不该再请求，否则一直在白渲"
         );
     }
@@ -495,20 +495,20 @@
         let img = egui::ColorImage::filled([400, 566], egui::Color32::WHITE);
         let tex = ctx.load_texture("p1", img, egui::TextureOptions::LINEAR);
         app.page_textures.insert(
-            1,
+            (0, 1),
             PageTex::single(tex, 400, 566, None), // 省掉 CPU 位图
         );
         app.page_index = 1;
         // 吸附无 CPU 像素 → 记在 Cell
-        app.color_refill_cell.set(Some(1));
+        app.color_refill_cell.set(Some((0, 1)));
         app.request_single();
-        assert_eq!(app.color_refill, Some(1), "应该记下要补像素");
+        assert_eq!(app.color_refill, Some((0, 1)), "应该记下要补像素");
         // 纹理不够清（400 < 595）→ 先请整页图，同时带来 CPU 像素
-        let first = *app.requested.get(&1).expect("应该发过请求");
+        let first = *app.requested.get(&(0, 1)).expect("应该发过请求");
         assert!(first >= 400, "请求宽度不合理：{first}");
         // 再跑一帧不重复发请求
         app.request_single();
-        assert_eq!(app.requested.get(&1), Some(&first), "同一页不该重复请求");
+        assert_eq!(app.requested.get(&(0, 1)), Some(&first), "同一页不该重复请求");
     }
 
     /// 低内存：连续模式翻几十页后页面位图总和不能无限涨。
@@ -527,7 +527,7 @@
         for page in 0..60usize {
             let tex = ctx.load_texture(format!("p{page}"), img.clone(), egui::TextureOptions::LINEAR);
             app.page_textures.insert(
-                page,
+                (0, page),
                 PageTex::single(tex, 1000, 1000, None),
             );
         }
@@ -544,7 +544,7 @@
             "一页都没删（{} 页）",
             app.page_textures.len()
         );
-        assert!(app.page_textures.contains_key(&30), "当前页不能删");
+        assert!(app.page_textures.contains_key(&(0, 30)), "当前页不能删");
     }
 
     /// 深度放大：屏幕视口换成页面上那一块，输出像素≈屏幕像素（1:1）。
@@ -601,7 +601,7 @@
         let img = egui::ColorImage::filled([4, 6], egui::Color32::WHITE);
         let tex = ctx.load_texture("page", img.clone(), egui::TextureOptions::LINEAR);
         app.page_textures.insert(
-            0,
+            (0, 0),
             PageTex::single(
                 tex,
                 app.page_width_px(0),
@@ -652,16 +652,16 @@
         let img = egui::ColorImage::filled([595, 842], egui::Color32::WHITE);
         let tex = ctx.load_texture("t", img.clone(), egui::TextureOptions::LINEAR);
         app.page_textures.insert(
-            0,
+            (0, 0),
             PageTex::single(tex, 595, 842, Some(std::sync::Arc::new(img))),
         );
         app.set_scale(2.0);
         assert!(
-            app.page_textures.contains_key(&0),
+            app.page_textures.contains_key(&(0, 0)),
             "缩放后旧纹理必须留着，否则会先白屏"
         );
         // 内存原始像素也要在（吸附/吸管用）
-        assert!(app.page_textures[&0].color.as_ref().unwrap().width() == 595);
+        assert!(app.page_textures[&(0, 0)].color.as_ref().unwrap().width() == 595);
     }
 
     /// 首帧渲染宽度：不要先给一张糊图。
@@ -922,7 +922,7 @@
     fn any_region_result_clears_the_stall_counter() {
         let mut app = test_app();
         app.region_stall = 3;
-        app.region_requested.insert(7, (Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 100));
+        app.region_requested.insert((0, 7), (Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 100));
         app.region_sent_at = Some(std::time::Instant::now());
         // 被顶掉的（is_current=false）也算管道活着
         app.region_result_arrived(false, false, 900);

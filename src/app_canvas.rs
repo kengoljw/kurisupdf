@@ -533,7 +533,7 @@ impl PdfApp {
         if !drawn {
             // 没有高清图时用区域图或整页图顶着；别因整页纹理缺席就吞掉放大镜。
             let mut used = false;
-            if let Some(rt) = self.region_tex.get(&page) {
+            if let Some(rt) = self.region_tex.get(&(self.draw_view, page)) {
                 let r = rt.region;
                 if r.w > 0.5
                     && r.h > 0.5
@@ -555,7 +555,7 @@ impl PdfApp {
                 }
             }
             if !used {
-                let Some(tex) = self.page_textures.get(&page) else {
+                let Some(tex) = self.page_textures.get(&(self.draw_view, page)) else {
                     return;
                 };
                 self.paint_page_uv_in_rect(&painter, rect, tex, (u0, v0, u1, v1));
@@ -624,7 +624,7 @@ impl PdfApp {
             if w_pt > 1.0 && h_pt > 1.0 {
                 let v_down = h_pt - pt.y;
                 let debug = std::env::var("KURISU_SNAP_DEBUG").is_ok();
-                if let Some(rt) = self.region_tex.get(&page) {
+                if let Some(rt) = self.region_tex.get(&(self.draw_view, page)) {
                     let r = rt.region;
                     if let Some(color) = rt.color.as_ref() {
                         if r.w > 0.5
@@ -657,10 +657,10 @@ impl PdfApp {
                     }
                 }
                 if snapped.is_none() {
-                    match self.page_textures.get(&page) {
+                    match self.page_textures.get(&(self.draw_view, page)) {
                         Some(tex) => match tex.color.as_ref() {
                             // 这一页的 CPU 像素被省掉了（低内存）：标记一下，下一帧补渲再吸附
-                            None => self.color_refill_cell.set(Some(page)),
+                            None => self.color_refill_cell.set(Some((self.draw_view, page))),
                             Some(color) => {
                                 let tw = color.resolution()[0] as f32;
                                 let precision = (w_pt / tw) * self.scale;

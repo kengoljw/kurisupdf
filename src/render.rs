@@ -12,6 +12,8 @@ use std::sync::Arc;
 /// 单页渲染请求。
 #[derive(Clone, Copy)]
 pub struct RenderReq {
+    /// 请求方所在的视口：多视口时结果必须回到发出请求的那一个，不能串到别的视口。
+    pub view: usize,
     pub page: usize,
     pub width_px: i32,
     /// 文档代次：切标签/换文件时 +1，旧代次的结果一律丢弃
@@ -44,6 +46,8 @@ pub struct RenderProgress {
 
 /// 一次渲染的结果。
 pub struct RenderResult {
+    /// 对应请求的视口
+    pub view: usize,
     pub page: usize,
     pub width_px: i32,
     pub gen: u64,
@@ -180,6 +184,7 @@ fn fail_page() -> Option<usize> {
 fn cancel_reqs(tx: &mpsc::Sender<RenderResult>, reqs: Vec<RenderReq>) {
     for r in reqs {
         let _ = tx.send(RenderResult {
+            view: r.view,
             page: r.page,
             width_px: r.width_px,
             gen: r.gen,
@@ -340,6 +345,7 @@ fn render_loop(
             // `KURISU_FAIL_PAGE=<页码>` 固定该页渲染失败，放在缓存之前以测试失败路径。
             if req.region.is_none() && fail_page() == Some(req.page) {
                 let _ = tx.send(RenderResult {
+                    view: req.view,
                     page: req.page,
                     width_px: req.width_px,
                     gen: req.gen,
@@ -363,6 +369,7 @@ fn render_loop(
                     }
                     if tx
                         .send(RenderResult {
+                            view: req.view,
                             page: req.page,
                             width_px: req.width_px,
                             gen: req.gen,
@@ -422,6 +429,7 @@ fn render_loop(
                             // 一条渲完立刻传回主线程上传纹理（同一条通道，顺序有保证）
                             if tx
                                 .send(RenderResult {
+                                    view: req.view,
                                     page: req.page,
                                     width_px: req.width_px,
                                     gen: req.gen,
@@ -497,6 +505,7 @@ fn render_loop(
 
             if tx
                 .send(RenderResult {
+                    view: req.view,
                     page: req.page,
                     width_px: req.width_px,
                     gen: req.gen,
@@ -664,6 +673,7 @@ fn region_loop(rx: mpsc::Receiver<RegionCmd>, tx: mpsc::Sender<RenderResult>) {
             crate::pdfguard::set_urgent(false);
             if tx
                 .send(RenderResult {
+                    view: req.view,
                     page: req.page,
                     width_px: req.width_px,
                     gen: req.gen,
@@ -689,8 +699,15 @@ mod tests {
     fn cancel_reqs_reports_every_superseded_request() {
         let (tx, rx) = mpsc::channel::<RenderResult>();
         let reqs = vec![
-            RenderReq { page: 0, width_px: 100, gen: 7, region: None },
             RenderReq {
+                view: 0,
+                page: 0,
+                width_px: 100,
+                gen: 7,
+                region: None,
+            },
+            RenderReq {
+                view: 0,
                 page: 1,
                 width_px: 100,
                 gen: 7,

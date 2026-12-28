@@ -170,6 +170,7 @@ impl PdfApp {
                 vec![crate::view_state::ViewState::new()]
             },
             active_view: 0,
+            draw_view: 0,
             // 截图核对用：KURISU_SHOW_SETTINGS=1 启动就打开设置面板
             show_settings: std::env::var("KURISU_SHOW_SETTINGS").is_ok(),
             show_search_results: false,
