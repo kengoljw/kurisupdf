@@ -624,7 +624,9 @@ impl PdfApp {
                     b.max_ms,
                     self.annot.items.len()
                 );
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                // 直接退出：ViewportCommand::Close 在无桌面/自动化环境下可能不响应，
+                // 导致 bench 进程挂住。bench 已拿到数据，退出安全。
+                std::process::exit(0);
             } else {
                 ctx.request_repaint();
             }

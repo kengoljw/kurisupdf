@@ -89,6 +89,12 @@ jobs:
       - name: Test
         run: cargo test -- --include-ignored
 
+      # 性能基线门禁：KURISU_BENCH 跑 63 帧测帧时间，超阈值即红。
+      # 阈值按 test_bookmarks.pdf（小样本）定；大图纸用 KURISU_BENCH + 大 PDF 手动跑。
+      - name: Bench gate
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench_gate.ps1
+
   # 夜跑：GUI 自验收（剪贴板/截图/窗口生命周期），只在 schedule/手动触发时跑，
   # push/PR 不跑——它依赖真实桌面 session 且耗时较长。
   selftest:

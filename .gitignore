@@ -41,3 +41,4 @@ testrun/
 *.kurisu-assets/
 # 标注侧车（测试时会在仓库根目录生成）
 /*.kurisu.json
+.ci-logs/
