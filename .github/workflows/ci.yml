@@ -5,6 +5,10 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  # 夜跑：每天 UTC 18:00（北京 02:00）跑一遍 GUI 自验收，抓只有真实窗口才暴露的问题
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -84,6 +88,38 @@ jobs:
 
       - name: Test
         run: cargo test -- --include-ignored
+
+  # 夜跑：GUI 自验收（剪贴板/截图/窗口生命周期），只在 schedule/手动触发时跑，
+  # push/PR 不跑——它依赖真实桌面 session 且耗时较长。
+  selftest:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download PDFium 8125
+        shell: bash
+        run: |
+          mkdir -p lib
+          curl -L --ssl-no-revoke "$PDFIUM_URL" -o pdfium-win-x64.tgz
+          echo "$PDFIUM_SHA256  pdfium-win-x64.tgz" | sha256sum -c -
+          tar xzf pdfium-win-x64.tgz -C lib/
+
+      - name: Selftest (GUI 边界 + 截图回归)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/selftest.ps1
+
+      - name: Upload 截图证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-snapshot
+          path: target/selftest_snapshot.png
+          if-no-files-found: ignore
 
   deny:
     runs-on: ubuntu-latest
