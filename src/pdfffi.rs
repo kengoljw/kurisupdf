@@ -456,7 +456,6 @@ mod tests {
 
     /// 分块拼出来的整页必须和 pdfium-render 的整页渲染基本一致（有接缝就会崩坏）。
     #[test]
-    #[ignore = "needs pdfium.dll"]
     fn chunked_page_matches_full_render() {
         let Some(dll) = pdfium_path() else {
             eprintln!("跳过：没有 pdfium.dll");
@@ -528,7 +527,6 @@ mod tests {
     /// 同一页反复渲染必须复用页面句柄：`FPDF_LoadPage` 在密集图纸上单次要 400ms，
     /// 每次渲染都重开就等于把 99% 的时间花在建页面对象上（实测提速 ~20 倍）。
     #[test]
-    #[ignore = "needs pdfium.dll"]
     fn page_hands_are_cached_per_document() {
         let Some(dll) = pdfium_path() else {
             eprintln!("跳过：没有 pdfium.dll");
@@ -566,7 +564,6 @@ mod tests {
 
     /// 带 `/Rotate` 的页面：区域渲染必须与 pdfium-render 自动旋转的结果一致。
     #[test]
-    #[ignore = "needs pdfium.dll"]
     fn rotated_page_region_matches_rotated_full_render() {
         let Some(dll) = pdfium_path() else {
             eprintln!("跳过：没有 pdfium.dll");
@@ -690,7 +687,6 @@ mod tests {
 
     /// 区域渲染必须与整页渲染对应裁剪一致；只在有内容像素上比较（白底会稀释误差）。
     #[test]
-    #[ignore = "needs pdfium.dll"]
     fn region_render_matches_full_page_crop() {
         let Some(dll) = pdfium_path() else {
             eprintln!("跳过：没有 pdfium.dll");
@@ -781,7 +777,6 @@ mod tests {
 mod perf_probe {
     use super::*;
     #[test]
-    #[ignore]
     fn two_renders_same_page() {
         if std::env::var("KURISU_PERF_PDF").is_err() {
             return;

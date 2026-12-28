@@ -1113,7 +1113,6 @@
 
     /// 端到端：插入空白页后页数立刻 +1，且新页能被 pdfium 渲染。
     #[test]
-    #[ignore = "needs pdfium.dll"]
     fn inserted_page_shows_up_through_pdfium() {
         let Some(pdfium) = locate_pdfium().and_then(|p| {
             Pdfium::bind_to_library(&p).ok().map(Pdfium::new)
@@ -1199,7 +1198,6 @@
 
     /// 页面编辑后的视图重载也不能在 UI 线程等锁。
     #[test]
-    #[ignore = "needs pdfium.dll"]
     fn view_reload_defers_instead_of_blocking_the_ui_thread() {
         let mut app = test_app();
         let Some(pdfium) = locate_pdfium().and_then(|p| {

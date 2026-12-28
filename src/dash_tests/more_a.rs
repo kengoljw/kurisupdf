@@ -969,7 +969,6 @@
 
     /// 测量 PDFium 渲染耗时（用于判断首屏慢的原因）。
     #[test]
-    #[ignore = "needs pdfium.dll"]
     fn measure_render_cost() {
         let Some(pdfium) = locate_pdfium().and_then(|p| Pdfium::bind_to_library(&p).ok().map(Pdfium::new)) else {
             return;
@@ -1231,7 +1230,6 @@
 
     /// 端到端：加密 PDF 须能由 pdfium 用密码打开（lopdf 读加密文件是懒加载）。
     #[test]
-    #[ignore = "needs pdfium.dll"]
     fn pdfium_can_open_our_encrypted_pdf() {
         let Some(pdfium) = locate_pdfium().and_then(|p| {
             Pdfium::bind_to_library(&p)
