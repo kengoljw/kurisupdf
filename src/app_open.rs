@@ -489,6 +489,10 @@ impl PdfApp {
         // 刚打开时的标注就是"已保存状态"：已存在的侧车内容 / PDF 自带标注都不该算未保存
         self.saved_hash = self.annot.user_hash();
         self.save_dirty = None;
+        // 记进最近文件（prefs_path 缺失/写失败都不阻塞打开）
+        if let Some(conf) = crate::prefs_path() {
+            let _ = kurisupdf::prefs::push_recent_file(&conf, path);
+        }
         let Some(pdfium) = self.pdfium else {
             self.status = "PDFium 未绑定，无法打开文档".to_owned();
             diag::stage("界面主循环");

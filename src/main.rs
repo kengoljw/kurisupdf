@@ -921,6 +921,8 @@ pub(crate) const ORDINARY_TOOLS: &[(Tool, &str, &str)] = &[
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Cmd {
     Open,
+    OpenRecent(usize),
+    ClearRecent,
     Sidebar,
     ZoomIn,
     ZoomOut,

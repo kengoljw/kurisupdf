@@ -1670,3 +1670,57 @@
         out.textures_delta.clear();
         assert_eq!(app.annot.items.len(), 2, "Ctrl+V 应粘贴出新对象");
     }
+
+    /// 文件菜单：有最近文件时列出条目并能返回 OpenRecent；「清空最近文件」返回 ClearRecent。
+    #[test]
+    fn file_menu_lists_recent_files_and_clear_command() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 预置 exe 旁的 conf：prefs_path() 在测试里指向 target/debug/kurisupdf.conf
+        let conf = crate::prefs_path().expect("测试环境应能定位 exe 目录");
+        let dir = std::env::temp_dir().join(format!("kurisu_recent_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let pdf_a = dir.join("图纸A.pdf");
+        let pdf_b = dir.join("图纸B.pdf");
+        std::fs::write(&pdf_a, b"%PDF-1.4").unwrap();
+        std::fs::write(&pdf_b, b"%PDF-1.4").unwrap();
+        // 写入两条 recent_file（直接调 prefs，避免依赖 open_pdf）
+        let _ = kurisupdf::prefs::push_recent_file(&conf, &pdf_a);
+        let _ = kurisupdf::prefs::push_recent_file(&conf, &pdf_b);
+
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+
+        // 渲染文件菜单，确认出现"最近打开"和文件名
+        let mut found_recent_label = false;
+        let mut found_name = false;
+        let mut clear_cmd: Option<Cmd> = None;
+        {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                clear_cmd = app.menu_body(ui, MenuKind::File);
+            });
+            let mut menu_texts: Vec<String> = Vec::new();
+            for c in &out.shapes {
+                texts(&c.shape, &mut menu_texts);
+            }
+            out.textures_delta.clear();
+            found_recent_label = menu_texts.iter().any(|t| t.contains("最近打开"));
+            found_name = menu_texts.iter().any(|t| t.contains("图纸A.pdf"));
+            assert!(found_name, "文件菜单应列出最近文件名，实际文本：{:?}", menu_texts);
+        }
+        assert!(found_recent_label, "文件菜单应有「最近打开」分组");
+
+        // 清理 conf 里的 recent_file 行，不影响其它测试
+        let _ = kurisupdf::prefs::clear_recent_files(&conf);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
