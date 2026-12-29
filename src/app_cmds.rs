@@ -707,112 +707,126 @@ impl PdfApp {
         match kind {
             MenuKind::File => {
                 item(ui, "open", "打开…  Ctrl+O", Cmd::Open, true, &mut out);
-                // 最近文件：最多 10 个，点开直接进标签；文件被删过的由 prefs 层过滤。
-                if let Some(p) = crate::prefs_path() {
-                    let recents = kurisupdf::prefs::load_recent_files(&p);
-                    if !recents.is_empty() {
-                        ui.separator();
-                        ui.label(egui::RichText::new("最近打开").small().weak());
-                        for (i, path) in recents.iter().enumerate() {
-                            let name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string());
-                            let dir = path
-                                .parent()
-                                .map(|d| d.display().to_string())
-                                .unwrap_or_default();
-                            let label = if dir.is_empty() {
-                                name
-                            } else {
-                                format!("{name}  —  {dir}")
-                            };
-                            if icons::menu_item(ui, "open", &label, false, true).clicked() {
-                                out = Some(Cmd::OpenRecent(i));
-                                ui.close();
-                            }
-                        }
-                        if icons::menu_item(ui, "clear", "清空最近文件", false, true).clicked() {
-                            out = Some(Cmd::ClearRecent);
+                // 最近文件放进二级菜单：最多 10 个，点开直接进标签；文件被删过的由 prefs 层过滤。
+                let recents = crate::prefs_path()
+                    .map(|p| kurisupdf::prefs::load_recent_files(&p))
+                    .unwrap_or_default();
+                icons::menu_submenu(ui, "open", "最近打开", true, |ui| {
+                    if recents.is_empty() {
+                        ui.add_enabled(
+                            false,
+                            egui::Label::new(egui::RichText::new("暂无最近文件").small().weak()),
+                        );
+                        return;
+                    }
+                    for (i, path) in recents.iter().enumerate() {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let dir = path
+                            .parent()
+                            .map(|d| d.display().to_string())
+                            .unwrap_or_default();
+                        let label = if dir.is_empty() {
+                            name
+                        } else {
+                            format!("{name}  —  {dir}")
+                        };
+                        if icons::menu_item(ui, "open", &label, false, true).clicked() {
+                            out = Some(Cmd::OpenRecent(i));
                             ui.close();
                         }
                     }
-                }
-                item(
-                    ui,
-                    "photo",
-                    "从图片新建 PDF…（PNG/JPG）",
-                    Cmd::NewPdfFromImage,
-                    true, &mut out);
-                item(
-                    ui,
-                    "page_new",
-                    "新建空白 PDF…（A4 单页）",
-                    Cmd::NewBlankPdf,
-                    true, &mut out);
-                item(
-                    ui,
-                    "page_import",
-                    "新建 PDF（Word/PPT/Excel/DWG 模板）…",
-                    Cmd::NewPdfFromTemplate,
-                    true, &mut out);
-                item(
-                    ui,
-                    "save_as",
-                    "另存为…（含标注）  Ctrl+Shift+S",
-                    Cmd::SaveAs,
-                    has_doc, &mut out);
-                item(
-                    ui,
-                    "lock",
-                    "另存为加密 PDF（设密码）…",
-                    Cmd::SaveAsEncrypted,
-                    has_doc, &mut out);
-                item(
-                    ui,
-                    "photo",
-                    "导出为图片（每页 PNG）…",
-                    Cmd::ExportImages,
-                    has_doc, &mut out);
-                item(
-                    ui,
-                    "export",
-                    "写回 PDF 注解（另存新文件）…",
-                    Cmd::Export,
-                    has_doc, &mut out);
+                    ui.separator();
+                    if icons::menu_item(ui, "clear", "清空最近文件", false, true).clicked() {
+                        out = Some(Cmd::ClearRecent);
+                        ui.close();
+                    }
+                });
                 ui.separator();
-                item(ui, "pages", "合并多个 PDF…", Cmd::MergePdfs, true, &mut out);
-                item(ui, "photo", "批量导出图片…（多个 PDF 每页 PNG）", Cmd::BatchExportImages, true, &mut out);
-                item(ui, "export", "批量写回标注…（按各自侧车）", Cmd::BatchWriteBack, true, &mut out);
-                item(ui, "lock", "批量加密 PDF…", Cmd::BatchEncrypt, true, &mut out);
-                item(ui, "pdf", "两版图纸对比…", Cmd::CompareVersions, true, &mut out);
-                item(ui, "form", "表单填写（AcroForm）…", Cmd::Forms, has_doc, &mut out);
+                icons::menu_submenu(ui, "page_new", "新建", true, |ui| {
+                    item(
+                        ui,
+                        "photo",
+                        "从图片新建 PDF…（PNG/JPG）",
+                        Cmd::NewPdfFromImage,
+                        true, &mut out);
+                    item(
+                        ui,
+                        "page_new",
+                        "新建空白 PDF…（A4 单页）",
+                        Cmd::NewBlankPdf,
+                        true, &mut out);
+                    item(
+                        ui,
+                        "page_import",
+                        "新建 PDF（Word/PPT/Excel/DWG 模板）…",
+                        Cmd::NewPdfFromTemplate,
+                        true, &mut out);
+                });
+                icons::menu_submenu(ui, "save", "保存与导出", has_doc, |ui| {
+                    item(
+                        ui,
+                        "save_as",
+                        "另存为…（含标注）  Ctrl+Shift+S",
+                        Cmd::SaveAs,
+                        has_doc, &mut out);
+                    item(
+                        ui,
+                        "lock",
+                        "另存为加密 PDF（设密码）…",
+                        Cmd::SaveAsEncrypted,
+                        has_doc, &mut out);
+                    item(
+                        ui,
+                        "photo",
+                        "导出为图片（每页 PNG）…",
+                        Cmd::ExportImages,
+                        has_doc, &mut out);
+                    item(
+                        ui,
+                        "export",
+                        "写回 PDF 注解（另存新文件）…",
+                        Cmd::Export,
+                        has_doc, &mut out);
+                    let has_user = self.annot.items.iter().any(|a| a.visible && !a.from_pdf);
+                    item(
+                        ui,
+                        "list",
+                        "导出标注清单 CSV（整改单）…",
+                        Cmd::AnnotListCsv,
+                        has_user, &mut out);
+                });
                 ui.separator();
-                let has_user = self.annot.items.iter().any(|a| a.visible && !a.from_pdf);
-                item(
-                    ui,
-                    "list",
-                    "导出标注清单 CSV（整改单）…",
-                    Cmd::AnnotListCsv,
-                    has_user, &mut out);
-                item(
-                    ui,
-                    "theme",
-                    "底图转灰度（另存新文件）…",
-                    Cmd::GrayBase,
-                    has_doc, &mut out);
-                item(
-                    ui,
-                    "save",
-                    "替换底图…（保留标注）",
-                    Cmd::ReplaceBase,
-                    has_doc, &mut out);
-                item(
-                    ui,
-                    "photo",
-                    "插入图片…（可正片叠底）",
-                    Cmd::InsertImage,
-                    has_doc, &mut out);
+                icons::menu_submenu(ui, "pages", "批量工具", true, |ui| {
+                    item(ui, "pages", "合并多个 PDF…", Cmd::MergePdfs, true, &mut out);
+                    item(ui, "photo", "批量导出图片…（多个 PDF 每页 PNG）", Cmd::BatchExportImages, true, &mut out);
+                    item(ui, "export", "批量写回标注…（按各自侧车）", Cmd::BatchWriteBack, true, &mut out);
+                    item(ui, "lock", "批量加密 PDF…", Cmd::BatchEncrypt, true, &mut out);
+                    item(ui, "pdf", "两版图纸对比…", Cmd::CompareVersions, true, &mut out);
+                });
+                icons::menu_submenu(ui, "theme", "文档处理", has_doc, |ui| {
+                    item(
+                        ui,
+                        "theme",
+                        "底图转灰度（另存新文件）…",
+                        Cmd::GrayBase,
+                        has_doc, &mut out);
+                    item(
+                        ui,
+                        "save",
+                        "替换底图…（保留标注）",
+                        Cmd::ReplaceBase,
+                        has_doc, &mut out);
+                    item(
+                        ui,
+                        "photo",
+                        "插入图片…（可正片叠底）",
+                        Cmd::InsertImage,
+                        has_doc, &mut out);
+                    item(ui, "form", "表单填写（AcroForm）…", Cmd::Forms, has_doc, &mut out);
+                });
                 ui.separator();
                 item(
                     ui,
@@ -869,63 +883,74 @@ impl PdfApp {
                 );
                 item(
                     ui,
-                    "keyboard",
-                    "快捷键与全部功能一览…",
-                    Cmd::Shortcuts,
-                    true, &mut out);
-                item(
-                    ui,
-                    "keyboard",
-                    "自定义快捷键…",
-                    Cmd::KeymapEditor,
-                    true, &mut out);
-                item(
-                    ui,
                     "theme_dark",
                     "切换深浅主题",
                     Cmd::Theme,
-                    true, &mut out);
+                    true, &mut out,
+                );
                 item(ui, "help", "帮助  F1", Cmd::Help, true, &mut out);
                 ui.separator();
-                item(ui, "open", "关联 .pdf 文件（当前用户）", Cmd::AssociatePdf, true, &mut out);
-                item(ui, "close", "取消 .pdf 关联", Cmd::UnassociatePdf, true, &mut out);
+                icons::menu_submenu(ui, "keyboard", "快捷键", true, |ui| {
+                    item(
+                        ui,
+                        "keyboard",
+                        "快捷键与全部功能一览…",
+                        Cmd::Shortcuts,
+                        true, &mut out);
+                    item(
+                        ui,
+                        "keyboard",
+                        "自定义快捷键…",
+                        Cmd::KeymapEditor,
+                        true, &mut out);
+                });
+                icons::menu_submenu(ui, "open", "文件关联", true, |ui| {
+                    item(ui, "open", "关联 .pdf 文件（当前用户）", Cmd::AssociatePdf, true, &mut out);
+                    item(ui, "close", "取消 .pdf 关联", Cmd::UnassociatePdf, true, &mut out);
+                });
             }
             MenuKind::Pages => {
-                item(
-                    ui,
-                    "page_new",
-                    "在当前页后插入空白页",
-                    Cmd::InsertBlankPage,
-                    has_doc, &mut out);
-                item(
-                    ui,
-                    "photo",
-                    "用图片新建页面…（可多选，插在当前页后）",
-                    Cmd::InsertImagePage,
-                    has_doc, &mut out);
-                item(
-                    ui,
-                    "page_import",
-                    "从另一个 PDF 插入页面…",
-                    Cmd::InsertPagesFrom,
-                    has_doc, &mut out);
-                item(
-                    ui,
-                    "copy",
-                    "提取这些页为新 PDF…",
-                    Cmd::ExtractPages,
-                    has_doc, &mut out);
-                item(ui, "pages", "拆分成多个文件…", Cmd::SplitPages, has_doc, &mut out);
-                item(
-                    ui,
-                    "delete",
-                    "删除当前页",
-                    Cmd::DeletePage,
-                    has_doc && self.page_count > 1, &mut out);
-                item(ui, "rotate", "当前页旋转 90°（改文件）", Cmd::RotatePage, has_doc, &mut out);
+                icons::menu_submenu(ui, "page_new", "插入页面", has_doc, |ui| {
+                    item(
+                        ui,
+                        "page_new",
+                        "在当前页后插入空白页",
+                        Cmd::InsertBlankPage,
+                        has_doc, &mut out);
+                    item(
+                        ui,
+                        "photo",
+                        "用图片新建页面…（可多选，插在当前页后）",
+                        Cmd::InsertImagePage,
+                        has_doc, &mut out);
+                    item(
+                        ui,
+                        "page_import",
+                        "从另一个 PDF 插入页面…",
+                        Cmd::InsertPagesFrom,
+                        has_doc, &mut out);
+                });
+                icons::menu_submenu(ui, "pages", "页面操作", has_doc, |ui| {
+                    item(
+                        ui,
+                        "copy",
+                        "提取这些页为新 PDF…",
+                        Cmd::ExtractPages,
+                        has_doc, &mut out);
+                    item(ui, "pages", "拆分成多个文件…", Cmd::SplitPages, has_doc, &mut out);
+                    item(
+                        ui,
+                        "delete",
+                        "删除当前页",
+                        Cmd::DeletePage,
+                        has_doc && self.page_count > 1, &mut out);
+                    item(ui, "rotate", "当前页旋转 90°（改文件）", Cmd::RotatePage, has_doc, &mut out);
+                });
                 ui.separator();
-                item(ui, "next", "下一个标签页  Ctrl+Tab", Cmd::NextTab, self.tabs.len() > 1, &mut out);
-                item(ui, "prev", "上一个标签页  Ctrl+Shift+Tab", Cmd::PrevTab, self.tabs.len() > 1, &mut out);
+                icons::menu_submenu(ui, "prev", "标签页", self.tabs.len() > 1, |ui| {
+                    item(ui, "next", "下一个标签页  Ctrl+Tab", Cmd::NextTab, self.tabs.len() > 1, &mut out);
+                    item(ui, "prev", "上一个标签页  Ctrl+Shift+Tab", Cmd::PrevTab, self.tabs.len() > 1, &mut out);
+                });
             }
         }
         out

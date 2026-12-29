@@ -609,6 +609,71 @@ pub fn menu_item(
     resp
 }
 
+/// 二级菜单入口：外观与 `menu_item` 一致，右侧带展开箭头。
+/// 悬停或点击后展开子菜单；返回值是子菜单内容闭包的结果（未展开时为 None）。
+pub fn menu_submenu<R>(
+    ui: &mut egui::Ui,
+    icon: &str,
+    text: &str,
+    enabled: bool,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    let visual = ui.visuals().clone();
+    let text_color = if !enabled {
+        visual.weak_text_color()
+    } else {
+        visual.text_color()
+    };
+    let font = egui::FontId::proportional(13.0);
+    let text_w = ui
+        .fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), text_color).size().x);
+    // 右侧多留箭头的位置，避免文字压到箭头上
+    let size = egui::vec2((text_w + 78.0).max(150.0), 24.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let p = ui.painter();
+    if enabled && resp.hovered() {
+        p.rect_filled(rect.shrink2(egui::vec2(2.0, 1.0)), 4.0, visual.widgets.hovered.bg_fill);
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 15.0, rect.center().y),
+        egui::vec2(15.0, 15.0),
+    );
+    paint(p, icon_rect, icon, text_color);
+    p.text(
+        egui::pos2(rect.left() + 30.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font,
+        text_color,
+    );
+    let arrow_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 15.0, rect.center().y),
+        egui::vec2(8.0, 9.0),
+    );
+    p.add(egui::containers::menu::SubMenuButton::arrow_shape(
+        arrow_rect,
+        if enabled {
+            visual.weak_text_color()
+        } else {
+            visual.weak_text_color().gamma_multiply(0.6)
+        },
+    ));
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, text)
+    });
+    if !enabled {
+        return None;
+    }
+    egui::containers::menu::SubMenu::new()
+        .show(ui, &resp, add_contents)
+        .map(|inner| inner.inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

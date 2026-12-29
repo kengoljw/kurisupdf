@@ -1669,12 +1669,14 @@
         assert_eq!(app.annot.items.len(), 2, "Ctrl+V 应粘贴出新对象");
     }
 
-    /// 文件菜单：有最近文件时列出条目并能返回 OpenRecent；「清空最近文件」返回 ClearRecent。
+    /// 文件菜单：最近文件收在二级菜单里；悬停「最近打开」展开列出条目，点「清空最近文件」返回 ClearRecent。
     #[test]
     fn file_menu_lists_recent_files_and_clear_command() {
-        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
             match shape {
-                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.job.text.clone(), t.pos));
+                }
                 egui::Shape::Vec(v) => {
                     for s in v {
                         texts(s, out);
@@ -1698,25 +1700,78 @@
 
         let ctx = egui::Context::default();
         let mut app = test_app();
-
-        // 渲染文件菜单，确认出现"最近打开"和文件名
-        let mut found_recent_label = false;
-        let mut found_name = false;
-        let mut clear_cmd: Option<Cmd> = None;
-        {
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                clear_cmd = app.menu_body(ui, MenuKind::File);
+        let frame = |pointer: egui::Pos2, press: Option<bool>, app: &mut PdfApp| -> (Option<Cmd>, Vec<(String, egui::Pos2)>) {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            ));
+            input.events.push(egui::Event::PointerMoved(pointer));
+            if let Some(pressed) = press {
+                input.events.push(egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut cmd = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                let resp = ui.button("文件");
+                egui::Popup::menu(&resp)
+                    .open_memory(Some(egui::SetOpenCommand::Bool(true)))
+                    .show(|ui| {
+                        ui.set_min_width(210.0);
+                        cmd = app.menu_body(ui, MenuKind::File);
+                    });
             });
-            let mut menu_texts: Vec<String> = Vec::new();
+            let mut menu_texts: Vec<(String, egui::Pos2)> = Vec::new();
             for c in &out.shapes {
                 texts(&c.shape, &mut menu_texts);
             }
             out.textures_delta.clear();
-            found_recent_label = menu_texts.iter().any(|t| t.contains("最近打开"));
-            found_name = menu_texts.iter().any(|t| t.contains("图纸A.pdf"));
-            assert!(found_name, "文件菜单应列出最近文件名，实际文本：{:?}", menu_texts);
-        }
-        assert!(found_recent_label, "文件菜单应有「最近打开」分组");
+            (cmd, menu_texts)
+        };
+
+        // 第一帧：一级菜单里只有「最近打开」入口，不再平铺最近文件名
+        let _ = frame(egui::pos2(0.0, 0.0), None, &mut app);
+        let (_, first) = frame(egui::pos2(0.0, 0.0), None, &mut app);
+        let recent_pos = first
+            .iter()
+            .find(|(t, _)| t.contains("最近打开"))
+            .map(|(_, p)| *p)
+            .expect("文件菜单应有一级「最近打开」入口");
+        assert!(
+            !first.iter().any(|(t, _)| t.contains("图纸A.pdf")),
+            "一级文件菜单不应直接平铺最近文件：{:?}",
+            first.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
+
+        // 第二帧：指针悬停「最近打开」，二级菜单展开并列出文件名与清除命令
+        let hover = recent_pos + egui::vec2(40.0, 8.0);
+        let _ = frame(hover, None, &mut app);
+        let _ = frame(hover, None, &mut app);
+        let (_, opened) = frame(hover, None, &mut app);
+        let names: Vec<&str> = opened.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(
+            names.iter().any(|t| t.contains("图纸A.pdf")),
+            "展开二级菜单应列出最近文件名，实际文本：{names:?}"
+        );
+        let clear_pos = opened
+            .iter()
+            .find(|(t, _)| t.contains("清空最近文件"))
+            .map(|(_, p)| *p + egui::vec2(40.0, 8.0))
+            .expect("二级菜单应有「清空最近文件」");
+
+        // 悬停并点击「清空最近文件」：返回 ClearRecent
+        let (_, _) = frame(clear_pos, None, &mut app);
+        let (_, _) = frame(clear_pos, Some(true), &mut app);
+        let (cmd, _) = frame(clear_pos, Some(false), &mut app);
+        assert!(
+            matches!(cmd, Some(Cmd::ClearRecent)),
+            "点二级菜单的「清空最近文件」应返回 ClearRecent，实际：{:?}",
+            cmd.is_some()
+        );
 
         // 清理 conf 里的 recent_file 行，不影响其它测试
         let _ = kurisupdf::prefs::clear_recent_files(&conf);
