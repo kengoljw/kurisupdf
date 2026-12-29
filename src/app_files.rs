@@ -486,7 +486,12 @@ impl PdfApp {
     }
 
     /// 把工作副本刷回视图：文件文档走临时镜像；纯内存文档直接序列化成字节喂给 pdfium。
-    pub(crate) fn sync_working_to_view(&mut self, ctx: &egui::Context) {
+    /// `reuse` 是页面编辑后的缩略图复用映射（新页号 -> 旧页号）；整份换文档传 None。
+    pub(crate) fn sync_working_to_view(
+        &mut self,
+        ctx: &egui::Context,
+        reuse: Option<Vec<Option<usize>>>,
+    ) {
         let Some(w) = self.working.as_mut() else {
             return;
         };
@@ -495,7 +500,7 @@ impl PdfApp {
                 self.toast(format!("生成临时文件失败：{e}"));
                 return;
             }
-            self.load_view_from(&temp, None, ctx);
+            self.load_view_from(&temp, None, ctx, reuse);
         } else {
             let mut bytes = Vec::new();
             if let Err(e) = w.doc.save_to(&mut bytes) {
@@ -503,15 +508,20 @@ impl PdfApp {
                 return;
             }
             self.doc_bytes = Some(bytes.clone());
-            self.load_view_from_bytes(bytes, ctx);
+            self.load_view_from_bytes(bytes, ctx, reuse);
         }
     }
 
     /// 纯内存字节重建 pdfium 视图（等待锁时延后）。
-    pub(crate) fn load_view_from_bytes(&mut self, bytes: Vec<u8>, ctx: &egui::Context) {
+    pub(crate) fn load_view_from_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        ctx: &egui::Context,
+        reuse: Option<Vec<Option<usize>>>,
+    ) {
         let Some(pdfium) = self.pdfium else { return };
         let Some(_guard) = pdfguard::try_lock() else {
-            self.pending_view_reload = Some(crate::ViewReload::Memory(bytes));
+            self.pending_view_reload = Some(crate::ViewReload::Memory(bytes, reuse));
             self.status = "正在等待后台渲染完成，稍后刷新视图…".to_owned();
             pdfguard::set_urgent(true);
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
@@ -537,6 +547,7 @@ impl PdfApp {
         self.dims_rev = self.dims_rev.wrapping_add(1);
         drop(_guard);
         self.doc_bytes = Some(bytes);
+        self.view_pdf_path = None;
         self.page_index = self.page_index.min(self.page_count.saturating_sub(1));
         self.page_textures.clear();
         self.streaming_page.clear();
@@ -547,11 +558,20 @@ impl PdfApp {
         self.loupe_tex = None;
         self.loupe_requested = None;
         self.requested.clear();
+        self.render_failed.clear();
+        self.render_retry_at.clear();
+        self.loupe_tex = None;
+        self.loupe_requested = None;
         self.drag = None;
         self.snap_hint = None;
         self.doc_gen = self.doc_gen.wrapping_add(1);
         let doc = Arc::new(doc);
         self.renderer.set_doc(doc.clone(), self.doc_gen);
+        let src = self.region_src();
+        self.renderer.set_src(src.clone(), self.doc_gen);
+        self.region_renderer.set_src(src.clone());
+        self.loupe_renderer.set_src(src);
+        self.sidebar.set_reuse_map_for_next_document(reuse);
         self.sidebar.set_document(&doc, self.page_count, ctx);
         self.doc = Some(doc);
         self.request_render();
@@ -563,12 +583,14 @@ impl PdfApp {
         path: &std::path::Path,
         password: Option<&str>,
         ctx: &egui::Context,
+        reuse: Option<Vec<Option<usize>>>,
     ) {
         let Some(pdfium) = self.pdfium else { return };
         let Some(_guard) = pdfguard::try_lock() else {
             self.pending_view_reload = Some(crate::ViewReload::File(
                 path.to_path_buf(),
                 password.map(|s| s.to_owned()),
+                reuse,
             ));
             self.status = "正在等待后台渲染完成，稍后刷新视图…".to_owned();
             pdfguard::set_urgent(true);
@@ -599,19 +621,29 @@ impl PdfApp {
         self.streaming_page.clear();
         self.region_tex.clear();
         self.region_requested.clear();
-        // 换文档：区域渲染的"不可用/超时"状态要重置，重新给一次机会
+        // 换文档：区域渲染 / 渲染失败 / 局部放大状态都要重置，重新给一次机会
         self.region_unavailable = false;
+        self.region_hard_fail = false;
+        self.region_stall = 0;
         self.region_sent_at = None;
+        self.render_failed.clear();
+        self.render_retry_at.clear();
+        self.loupe_tex = None;
+        self.loupe_requested = None;
         self.requested.clear();
         self.drag = None;
         self.snap_hint = None;
         self.doc_gen = self.doc_gen.wrapping_add(1);
+        self.view_pdf_path = Some(path.to_path_buf());
+        self.region_cache.clear();
+        self.region_cache_hit = None;
         let doc = Arc::new(doc);
         self.renderer.set_doc(doc.clone(), self.doc_gen);
         let src = self.region_src();
         self.renderer.set_src(src.clone(), self.doc_gen);
         self.region_renderer.set_src(src.clone());
         self.loupe_renderer.set_src(src);
+        self.sidebar.set_reuse_map_for_next_document(reuse);
         self.sidebar.set_document(&doc, self.page_count, ctx);
         self.doc = Some(doc);
         self.request_render();
@@ -657,6 +689,7 @@ impl PdfApp {
         };
         match res {
             Ok((msg, delta)) => {
+                let reuse_map = crate::sidebar::reuse_map_for_change(self.page_count, &delta);
                 match delta {
                     PageChange::None => {}
                     PageChange::Insert { at, n } => {
@@ -669,16 +702,38 @@ impl PdfApp {
                             std::cmp::Ordering::Greater => Some(p - 1),
                         });
                     }
+                    PageChange::DeleteMany { pages } => {
+                        let set: std::collections::HashSet<usize> =
+                            pages.iter().copied().collect();
+                        self.remap_annot_pages(|p| {
+                            if set.contains(&p) {
+                                None
+                            } else {
+                                let removed_before = pages.iter().filter(|&&x| x < p).count();
+                                Some(p - removed_before)
+                            }
+                        });
+                    }
                     PageChange::Move { from, to } => {
                         self.remap_annot_pages(|p| Some(permute_index(p, from, to)));
                     }
+                    PageChange::Reorder { new_order } => {
+                        let mut inverse = vec![0usize; new_order.len()];
+                        for (new_pos, &old_pos) in new_order.iter().enumerate() {
+                            if old_pos < inverse.len() {
+                                inverse[old_pos] = new_pos;
+                            }
+                        }
+                        self.remap_annot_pages(|p| inverse.get(p).copied());
+                    }
+                    PageChange::Rotate { .. } => {}
                 }
                 // 页面结构/顺序变了：表单字段的页码索引作废，下次打开面板重新读取
                 self.forms.clear();
                 self.forms_loaded = false;
                 self.forms_dirty = false;
                 self.form_selected = None;
-                self.sync_working_to_view(ctx);
+                self.sync_working_to_view(ctx, Some(reuse_map));
                 self.toast(format!("{msg} · 改动只在内存里，Ctrl+S 保存"));
             }
             Err(e) => self.toast(e),
@@ -692,6 +747,7 @@ impl PdfApp {
             .copied()
             .unwrap_or((595.0, 842.0));
         let at = self.page_index + 1;
+        let before = self.page_count;
         self.apply_page_edit(ctx, move |doc| {
             kurisupdf::pdfedit::insert_blank_page(doc, at, w, h)?;
             Ok((
@@ -699,6 +755,10 @@ impl PdfApp {
                 PageChange::Insert { at, n: 1 },
             ))
         });
+        // 插入成功后直接跳到新页，让操作结果立即可见（缩略图也能跳回去）
+        if self.page_count > before {
+            self.goto_page(at.min(self.page_count.saturating_sub(1)));
+        }
     }
 
     /// 选择图片（可多选）并解码；单张失败不影响其它图片，返回成功的 ImagePage 和错误说明。
@@ -859,9 +919,24 @@ impl PdfApp {
             let deg = kurisupdf::pdfedit::rotate_page(doc, at, 90)?;
             Ok((
                 format!("第 {} 页已旋转到 {deg}°", at + 1),
-                PageChange::None,
+                PageChange::Rotate { page: at },
             ))
         });
+    }
+
+    /// 文件 →「另存为加密 PDF」对话框（当前打开文档）。
+    pub(crate) fn save_as_encrypted_dialog(&mut self) {
+        if let Some(path) = self.doc_path.clone() {
+            self.pwd_dialog = Some(crate::PwdDialog {
+                path,
+                text: String::new(),
+                message: "给另存出来的 PDF 设一个打开密码".to_string(),
+                mode: crate::PwdMode::NewPassword,
+                batch: None,
+            });
+        } else {
+            self.toast("先打开一个 PDF");
+        }
     }
 
     /// 另存为一份加密 PDF（用内存里的工作副本，所以未保存的页面改动也会带上）。
@@ -1251,6 +1326,11 @@ impl PdfApp {
                         tab.title = Self::tab_title(&dst);
                     }
                     self.working = None;
+                    self.view_pdf_path = Some(dst.clone());
+                    let view_src = self.region_src();
+                    self.renderer.set_src(view_src.clone(), self.doc_gen);
+                    self.region_renderer.set_src(view_src.clone());
+                    self.loupe_renderer.set_src(view_src);
                     if let Some(old) = src {
                         remove_untitled_temp(&old);
                     }
@@ -1429,17 +1509,90 @@ impl PdfApp {
         }
     }
 
-    /// 把第 from 页移动到第 to 页（拖拽缩略图）。
+    /// 把第 from 页移动到第 to 页（兼容旧调用）。
+    #[allow(dead_code)]
     pub(crate) fn move_page(&mut self, from: usize, to: usize, ctx: &egui::Context) {
         if from == to || from >= self.page_count || to >= self.page_count {
             return;
         }
-        self.page_index = to;
+        let mut order: Vec<usize> = (0..self.page_count).collect();
+        let moved = order.remove(from);
+        order.insert(to, moved);
+        self.reorder_pages(order, to, ctx);
+    }
+
+    /// 按新的页序重排（缩略图多选拖曳）。`order[new_pos] = old_page`。
+    pub(crate) fn reorder_pages(
+        &mut self,
+        order: Vec<usize>,
+        focus_new: usize,
+        ctx: &egui::Context,
+    ) {
+        if order.len() != self.page_count {
+            return;
+        }
+        let mut seen = vec![false; order.len()];
+        for &p in &order {
+            if p >= order.len() || seen[p] {
+                return;
+            }
+            seen[p] = true;
+        }
+        if order.iter().enumerate().all(|(i, &p)| i == p) {
+            return;
+        }
+        let new_order = order.clone();
+        self.page_index = focus_new.min(self.page_count.saturating_sub(1));
+        self.offset = egui::Vec2::ZERO;
         self.apply_page_edit(ctx, move |doc| {
-            kurisupdf::pdfedit::move_page(doc, from, to)?;
+            kurisupdf::pdfedit::reorder_pages(doc, &new_order)?;
+            let msg = if new_order.len() == 1 {
+                String::from("已调整页面顺序")
+            } else {
+                format!("已调整页面顺序（共 {} 页）", new_order.len())
+            };
+            Ok((msg, PageChange::Reorder { new_order }))
+        });
+    }
+
+    /// 删除多页（缩略图多选删除）；至少保留一页。
+    pub(crate) fn delete_pages(&mut self, pages: &[usize], ctx: &egui::Context) {
+        let mut pages: Vec<usize> = pages
+            .iter()
+            .copied()
+            .filter(|&p| p < self.page_count)
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        if pages.is_empty() {
+            return;
+        }
+        if pages.len() >= self.page_count {
+            self.toast("至少要保留一页");
+            return;
+        }
+        // 删除后当前页落在原位置前最近的一页
+        let cur = self.page_index;
+        let removed_before_cur = pages.iter().filter(|&&p| p < cur).count();
+        // 当前页被删时落到它后面的第一张保留页（没有就落到最后一张）
+        let remaining = self.page_count - pages.len();
+        let new_cur = (cur - removed_before_cur).min(remaining.saturating_sub(1));
+        self.page_index = new_cur;
+        self.offset = egui::Vec2::ZERO;
+        let del = pages.clone();
+        self.apply_page_edit(ctx, move |doc| {
+            kurisupdf::pdfedit::delete_pages(doc, &del)?;
+            let label = if del.len() <= 4 {
+                del.iter()
+                    .map(|p| format!("{}", p + 1))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            } else {
+                format!("{} 页", del.len())
+            };
             Ok((
-                format!("已把第 {} 页移动到第 {} 页", from + 1, to + 1),
-                PageChange::Move { from, to },
+                format!("已删除第 {} 页", label),
+                PageChange::DeleteMany { pages: del },
             ))
         });
     }
@@ -1487,8 +1640,13 @@ impl PdfApp {
             .ok();
     }
 
-    /// 批量导出图片：多个 PDF 的每一页都渲成 2 倍分辨率 PNG。
+    /// 批量导出图片：优先处理当前打开的 PDF；没有打开文档时才多选其它 PDF。
     pub(crate) fn batch_export_images_dialog(&mut self) {
+        if self.doc_path.is_some() {
+            // 与「导出为图片」共用同一路径：直接导出当前打开文件的每一页
+            self.export_images();
+            return;
+        }
         let Some(files) = rfd::FileDialog::new()
             .set_title("选择要批量导出图片的 PDF")
             .add_filter("PDF 文档", &["pdf"])
@@ -1590,8 +1748,13 @@ impl PdfApp {
             .ok();
     }
 
-    /// 批量写回标注：每个 PDF 读它自己的侧车，另存 `<名字>-annotated.pdf`。
+    /// 批量写回标注：优先处理当前打开的 PDF（用当前标注）；没有打开文档时才多选其它 PDF。
     pub(crate) fn batch_writeback_dialog(&mut self) {
+        if self.doc_path.is_some() {
+            // 当前文档用内存里的标注直接写回，不依赖磁盘上可能还没落盘的侧车
+            self.write_back_pdf();
+            return;
+        }
         let Some(files) = rfd::FileDialog::new()
             .set_title("选择要批量写回标注的 PDF")
             .add_filter("PDF 文档", &["pdf"])

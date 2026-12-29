@@ -1365,6 +1365,30 @@
         assert!(app.annot.items.is_empty());
     }
 
+    #[test]
+    fn closing_dirty_tab_waits_for_confirmation() {
+        let mut app = test_app();
+        app.tabs.push(Tab {
+            title: "dirty.pdf".into(),
+            path: None,
+            state: None,
+        });
+        app.active_tab = 0;
+        app.working = Some(WorkingDoc {
+            doc: lopdf::Document::with_version("1.7"),
+            temp: None,
+            dirty: true,
+        });
+        // 有页面改动：点关闭不能静默吞掉，必须进入待确认状态
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 1, "未确认前不能直接关掉有改动的标签");
+        assert_eq!(app.pending_close, Some(0));
+        // 不保存关闭：直接清理
+        app.pending_close = None;
+        app.close_tab_now(0);
+        assert!(app.tabs.is_empty());
+    }
+
     /// 工具栏每个图标名都必须真实存在，否则画出「看不见的按钮」。
     #[test]
     fn every_toolbar_icon_exists() {
@@ -1777,3 +1801,36 @@
         let _ = kurisupdf::prefs::clear_recent_files(&conf);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+/// 缩略图跳页后，视口字段同步不能把 page_index 又覆盖回上一帧的旧值。
+
+/// 被新批次顶掉的渲染请求必须清掉自己的在途标记，否则这张图（例如插入空白页后的原首页）
+/// 之后再也发不出请求；同页若已有新宽度请求则不能被误清。
+#[test]
+fn cancelled_render_clears_its_own_requested_marker_only() {
+    let mut app = test_app();
+    app.requested.insert((0, 0), 800);
+    app.handle_render_cancelled((0, 0), 800);
+    assert!(!app.requested.contains_key(&(0, 0)), "被顶掉的旧请求必须清标记");
+
+    app.requested.insert((0, 0), 1200);
+    app.handle_render_cancelled((0, 0), 800);
+    assert_eq!(
+        app.requested.get(&(0, 0)),
+        Some(&1200),
+        "同页新宽度的在途标记不能被旧结果误删"
+    );
+}
+
+#[test]
+fn goto_page_survives_view_sync() {
+    let mut app = test_app();
+    app.page_count = 3;
+    app.page_dims = vec![(595.0, 842.0); 3];
+    app.views = vec![crate::view_state::ViewState::new()];
+    app.goto_page(2);
+    // 模拟 viewer 每帧开始/结束的同步顺序
+    app.sync_fields_to_view(app.active_view);
+    app.sync_view_to_fields(0);
+    assert_eq!(app.page_index, 2, "跳页结果不该被 views[0] 的旧状态覆盖");
+}

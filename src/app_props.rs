@@ -426,7 +426,7 @@ impl PdfApp {
                     if let Some(id) = self.annot.selected {
                         if let Some(text) = self.annot.get(id).and_then(|a| a.shape.text().cloned())
                         {
-                            self.text_editor = Some(TextEditor { id, text });
+                            self.text_editor = Some(TextEditor::new(id, text));
                         }
                     }
                 }

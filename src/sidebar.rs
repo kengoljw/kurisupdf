@@ -3,6 +3,7 @@
 use eframe::egui;
 use pdfium_render::prelude::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -10,11 +11,14 @@ struct ThumbRequest {
     page: usize,
     max_size: i32,
     doc: Arc<PdfDocument<'static>>,
+    /// 文档代号：换文档（页面增删/重新加载）后旧请求和旧结果一律作废。
+    gen: usize,
 }
 
 struct ThumbResult {
     page: usize,
     image: egui::ColorImage,
+    gen: usize,
 }
 
 pub struct Sidebar {
@@ -36,12 +40,27 @@ pub struct Sidebar {
     /// 书签还没解析（PDFium 忙时推迟，见 pdfguard）
     bookmarks_dirty: bool,
     doc_ref: Option<Arc<PdfDocument<'static>>>,
-    drag_from: Option<usize>,
-    pending_move: Option<(usize, usize)>,
+    /// 缩略图多选（PPT 式）：Ctrl 点选、Shift 连选；与当前查看页独立。
+    selected_pages: std::collections::BTreeSet<usize>,
+    select_anchor: Option<usize>,
+    /// 正在拖动的页（按下拖动那一刻的多选快照，按旧页号升序）。
+    drag_pages: Vec<usize>,
+    /// 拖曳排序请求：(新的页序 old_page 列表, 让视图停留的旧页号)。
+    pending_reorder: Option<(Vec<usize>, usize)>,
+    /// 多选删除请求。
+    pending_delete: Option<Vec<usize>>,
+    /// 缩略图在途时持续请求重绘（收到结果才上传纹理），超时后放弃以免失败页永久空转。
+    thumb_poll_until: Option<std::time::Instant>,
     thumb_requested: std::collections::HashSet<usize>,
     /// 主线程正在整页渲染的页号：缩略图直接由整页图缩出来，别再排一次 PDFium 渲染（密集图纸很慢）。
     pending_pages: std::collections::HashSet<usize>,
     gray: bool,
+    /// 当前文档代号；与缩略图线程共享，用于丢弃旧文档的在途请求/结果。
+    doc_version: Arc<AtomicUsize>,
+    doc_gen: usize,
+    /// 页面编辑后下一次 set_document 要复用的旧缩略图映射：新页号 -> 旧页号。
+    /// None 表示整份新文档，缩略图全部重来；Some 里没映射的页（新页/被旋转页）才重新生成。
+    pending_reuse_map: Option<Vec<Option<usize>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,10 +82,12 @@ impl Sidebar {
     pub fn new() -> Self {
         let (req_tx, req_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
+        let doc_version = Arc::new(AtomicUsize::new(0));
 
+        let worker_version = doc_version.clone();
         let handle = thread::Builder::new()
             .name("thumb-gen".into())
-            .spawn(move || thumb_loop(req_rx, result_tx))
+            .spawn(move || thumb_loop(req_rx, result_tx, worker_version))
             .ok();
 
         Self {
@@ -84,10 +105,17 @@ impl Sidebar {
             aspect_pending: false,
             bookmarks_dirty: false,
             doc_ref: None,
-            drag_from: None,
-            pending_move: None,
+            selected_pages: std::collections::BTreeSet::new(),
+            select_anchor: None,
+            drag_pages: Vec::new(),
+            pending_reorder: None,
+            pending_delete: None,
+            thumb_poll_until: None,
             thumb_requested: std::collections::HashSet::new(),
             pending_pages: std::collections::HashSet::new(),
+            doc_version,
+            doc_gen: 0,
+            pending_reuse_map: None,
         }
     }
 
@@ -164,6 +192,11 @@ impl Sidebar {
         self.thumb_requested.insert(page);
     }
 
+    /// 页面编辑（插入/删除/重排/旋转）后，告诉下一次 set_document 哪些旧缩略图可以直接复用。
+    pub fn set_reuse_map_for_next_document(&mut self, map: Option<Vec<Option<usize>>>) {
+        self.pending_reuse_map = map;
+    }
+
     /// page_count 由调用方持 PDFium 锁时读好传入，避免无锁调用 PDFium 或被渲染线程卡住。
     pub fn set_document(
         &mut self,
@@ -171,14 +204,41 @@ impl Sidebar {
         page_count: usize,
         _ctx: &egui::Context,
     ) {
-        self.thumb_textures.clear();
+        self.selected_pages.clear();
+        self.select_anchor = None;
+        self.drag_pages.clear();
+        self.pending_reorder = None;
+        self.pending_delete = None;
+        self.doc_gen = self.doc_version.fetch_add(1, Ordering::SeqCst) + 1;
+        self.thumb_poll_until = None;
+        let reuse = self.pending_reuse_map.take();
+        let old_tex = std::mem::take(&mut self.thumb_textures);
+        let old_aspect = std::mem::take(&mut self.page_aspect);
         self.thumb_requested.clear();
+        if let Some(map) = reuse {
+            // 页面编辑只重载视图：没改动的页纹理直接搬到新页号，不重新渲染；
+            // 新插入/被旋转的页（映射为 None）才走正常按需生成。
+            self.thumb_textures = remap_thumb_textures(&old_tex, &map);
+            for &p in self.thumb_textures.keys() {
+                self.thumb_requested.insert(p);
+            }
+            self.page_aspect = vec![None; page_count];
+            for (new_page, old_page) in map.iter().enumerate().take(page_count) {
+                if let Some(old_page) = old_page {
+                    if let Some(Some(aspect)) = old_aspect.get(*old_page) {
+                        self.page_aspect[new_page] = Some(*aspect);
+                    }
+                }
+            }
+        } else {
+            self.thumb_textures.clear();
+            self.page_aspect = vec![None; page_count];
+        }
         self.bookmarks.clear();
         self.bookmarks_dirty = true;
         self.doc_ref = Some(doc.clone());
         self.page_count = page_count;
         // 页面尺寸/书签晚点再采：此刻渲染线程已经在画首页、锁肯定不在我们手上（见 tick）
-        self.page_aspect = vec![None; self.page_count];
         self.aspect_pending = true;
         // 缩略图先攒着：等首页画出来再开始，不然会和首页渲染抢 PDFium（首屏会明显变慢）
         self.pending_doc = Some(doc.clone());
@@ -233,11 +293,18 @@ impl Sidebar {
             return;
         }
         if let Some(tx) = &self.req_tx {
-            let _ = tx.send(ThumbRequest {
-                page,
-                max_size: 160,
-                doc: doc.clone(),
-            });
+            if tx
+                .send(ThumbRequest {
+                    page,
+                    max_size: 160,
+                    doc: doc.clone(),
+                    gen: self.doc_gen,
+                })
+                .is_ok()
+            {
+                self.thumb_poll_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            }
         }
     }
 
@@ -283,14 +350,20 @@ impl Sidebar {
     }
 
     pub fn collect_thumbs(&mut self, ctx: &egui::Context) {
+        let mut latest: std::collections::HashMap<usize, egui::ColorImage> = std::collections::HashMap::new();
         while let Ok(result) = self.result_rx.try_recv() {
-            let color = result.image;
+            if result.gen != self.doc_gen {
+                continue;
+            }
+            latest.insert(result.page, result.image);
+        }
+        for (page, color) in latest {
             let tex = ctx.load_texture(
-                format!("thumb-{}", result.page),
+                format!("thumb-{}-{}", self.doc_gen, page),
                 color,
                 egui::TextureOptions::LINEAR,
             );
-            self.thumb_textures.insert(result.page, tex);
+            self.thumb_textures.insert(page, tex);
         }
     }
 
@@ -331,17 +404,22 @@ impl Sidebar {
 
     fn show_thumbnails(&mut self, ui: &mut egui::Ui) -> Option<usize> {
         let mut selected = None;
-        let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
-        let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
-        let released = ui.ctx().input(|i| i.pointer.any_released());
-        let mut dragging = self.drag_from.is_some();
-
         // 列表按页数铺，不按已生成纹张铺：否则未渲染/失败页消失、页码错位（改页序会改错页）。
         let count = self.page_count;
         if count == 0 {
             ui.weak("（无可显示的页面）");
             return None;
         }
+        self.selected_pages.retain(|&p| p < count);
+        if let Some(a) = self.select_anchor {
+            if a >= count {
+                self.select_anchor = None;
+            }
+        }
+
+        let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let released = ui.ctx().input(|i| i.pointer.any_released());
+        let count = self.page_count;
         let textures = self.thumb_textures.clone();
         // 占位框的默认比例：优先用文档自己的页尺寸，其次用已知纹张，最后猜一个 A 型横向
         let fallback_aspect = self
@@ -385,7 +463,10 @@ impl Sidebar {
                                         .sense(egui::Sense::click_and_drag()),
                                 );
                                 let resp = kurisupdf::icons::on_hover_text_lazy(resp, || {
-                                    format!("第 {} 页（拖动可调整页序）", page + 1)
+                                    format!(
+                                        "第 {} 页（点击查看，Ctrl/Shift 多选，拖动可调整页序）",
+                                        page + 1
+                                    )
                                 });
                                 resp
                             }
@@ -419,34 +500,111 @@ impl Sidebar {
                                 );
                                 let resp = kurisupdf::icons::on_hover_text_lazy(resp, || {
                                     format!(
-                                        "第 {} 页（缩略图生成中，拖动可调整页序）",
+                                        "第 {} 页（缩略图生成中，点击查看，Ctrl/Shift 多选，拖动可调整页序）",
                                         page + 1
                                     )
                                 });
                                 resp
                             }
                         };
+                        let rect = resp.rect;
 
-                        if resp.drag_started() {
-                            self.drag_from = Some(page);
-                            dragging = true;
-                        }
+                        // 单击 / Ctrl 点 / Shift 连选（PPT 式多选）
+                        let mods = ui.input(|i| i.modifiers);
+                        let toggle = mods.command || mods.ctrl;
                         if resp.clicked() {
-                            selected = Some(page);
+                            if apply_thumb_click(
+                                &mut self.selected_pages,
+                                &mut self.select_anchor,
+                                page,
+                                toggle,
+                                mods.shift,
+                            ) {
+                                selected = Some(page);
+                            }
                         }
-                        if dragging && self.drag_from != Some(page) {
-                            if let Some(p) = pointer {
-                                if resp.rect.contains(p) {
+                        // 右键：未选中的缩略图先单选它，再弹出删除菜单
+                        if resp.secondary_clicked() {
+                            if !self.selected_pages.contains(&page) {
+                                self.selected_pages.clear();
+                                self.selected_pages.insert(page);
+                                self.select_anchor = Some(page);
+                            } else if self.select_anchor.is_none() {
+                                self.select_anchor = Some(page);
+                            }
+                        }
+
+                        // 开始拖动：拖的是当前多选集合；若按在未选中页上则只拖这一页
+                        if resp.drag_started() {
+                            if !self.selected_pages.contains(&page) {
+                                self.selected_pages.clear();
+                                self.selected_pages.insert(page);
+                                self.select_anchor = Some(page);
+                            }
+                            if self.select_anchor.is_none() {
+                                self.select_anchor = Some(page);
+                            }
+                            self.drag_pages = self.selected_pages.iter().copied().collect();
+                        }
+
+                        if self.selected_pages.contains(&page) {
+                            ui.painter().rect_stroke(
+                                rect,
+                                2.0,
+                                egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        // 右键菜单：删除此页 / 删除所选多页
+                        let targets: Vec<usize> = if self.selected_pages.contains(&page) {
+                            self.selected_pages.iter().copied().collect()
+                        } else {
+                            vec![page]
+                        };
+                        let delete_label = if targets.len() > 1 {
+                            format!("删除所选 {} 页", targets.len())
+                        } else {
+                            format!("删除第 {} 页", page + 1)
+                        };
+                        let mut menu_delete = false;
+                        let _ = resp.context_menu(|ui| {
+                            if ui.button(&delete_label).clicked() {
+                                menu_delete = true;
+                                ui.close();
+                            }
+                        });
+                        if menu_delete {
+                            self.pending_delete = Some(targets);
+                        }
+
+                        rects.push((page, rect));
+                        ui.add_space(4.0);
+                    }
+
+                    // 拖曳时画插入线：指示松手后会插到哪两页之间
+                    if !self.drag_pages.is_empty() {
+                        if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                            if !rects.is_empty() {
+                                let slot = drop_slot_at(&rects, pos.y);
+                                let order = reorder_with_slot(count, &self.drag_pages, slot);
+                                let noop = order.iter().enumerate().all(|(i, &p)| i == p);
+                                if !noop {
+                                    let y = if slot == 0 {
+                                        rects[0].1.top() - 2.0
+                                    } else if slot >= rects.len() {
+                                        rects[rects.len() - 1].1.bottom() + 2.0
+                                    } else {
+                                        rects[slot].1.top() - 2.0
+                                    };
                                     ui.painter().hline(
-                                        resp.rect.x_range(),
-                                        resp.rect.top(),
+                                        rects[0].1.x_range(),
+                                        y,
                                         egui::Stroke::new(3.0, ui.visuals().selection.bg_fill),
                                     );
                                 }
                             }
                         }
-                        rects.push((page, resp.rect));
-                        ui.add_space(4.0);
                     }
                 });
             });
@@ -455,25 +613,67 @@ impl Sidebar {
             self.request_thumb(page, &doc);
         }
 
-        if dragging {
-            if let Some(p) = pointer {
+        if !self.drag_pages.is_empty() {
+            if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                if let Some((to, _)) = rects.iter().find(|(_, r)| r.contains(p)) {
-                    if self.drag_from != Some(*to) && released {
-                        self.pending_move = Some((self.drag_from.unwrap(), *to));
+                if released {
+                    let slot = drop_slot_at(&rects, pos.y);
+                    let order = reorder_with_slot(self.page_count, &self.drag_pages, slot);
+                    let changed = order.iter().enumerate().any(|(i, &p)| i != p);
+                    if changed {
+                        let focus_old = self.drag_pages[0];
+                        let focus_new = order
+                            .iter()
+                            .position(|&p| p == focus_old)
+                            .unwrap_or(0);
+                        self.pending_reorder = Some((order, focus_new));
                     }
                 }
             }
             if released {
-                self.drag_from = None;
+                self.drag_pages.clear();
             }
+        }
+
+        // 缩略图线程在后台渲，完成后结果放在通道里；UI 空闲时不会自动出帧去收，
+        // 这里在还有在途缩略图时定时催一帧，否则新页的缩略图会一直停在页号占位。
+        let pending_thumb = self
+            .thumb_requested
+            .iter()
+            .any(|p| !self.thumb_textures.contains_key(p));
+        if pending_thumb
+            && self
+                .thumb_poll_until
+                .map(|t| std::time::Instant::now() < t)
+                .unwrap_or(false)
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
         }
 
         selected
     }
 
-    pub fn take_pending_move(&mut self) -> Option<(usize, usize)> {
-        self.pending_move.take()
+    pub fn selected_pages(&self) -> Vec<usize> {
+        self.selected_pages.iter().copied().collect()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.selected_pages.is_empty()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_pages.clear();
+        self.select_anchor = None;
+        self.drag_pages.clear();
+    }
+
+    pub fn take_pending_reorder(&mut self) -> Option<(Vec<usize>, usize)> {
+        self.pending_reorder.take()
+    }
+
+    pub fn take_pending_delete(&mut self) -> Option<Vec<usize>> {
+        self.pending_delete.take()
     }
 
     fn show_bookmarks(&mut self, ui: &mut egui::Ui) -> Option<usize> {
@@ -545,11 +745,150 @@ impl Sidebar {
     }
 }
 
-fn thumb_loop(rx: mpsc::Receiver<ThumbRequest>, tx: mpsc::Sender<ThumbResult>) {
+/// 页面编辑后的缩略图复用映射：新页号 -> 旧页号（None 表示该页需要重新生成）。
+pub(crate) fn reuse_map_for_change(old_count: usize, change: &crate::PageChange) -> Vec<Option<usize>> {
+    use crate::PageChange;
+    match change {
+        PageChange::None => (0..old_count).map(Some).collect(),
+        PageChange::Rotate { page } => (0..old_count)
+            .map(|p| if p == *page { None } else { Some(p) })
+            .collect(),
+        PageChange::Insert { at, n } => {
+            let at = (*at).min(old_count);
+            let n = *n;
+            (0..old_count + n)
+                .map(|p| {
+                    if p < at {
+                        Some(p)
+                    } else if p < at + n {
+                        None
+                    } else {
+                        Some(p - n)
+                    }
+                })
+                .collect()
+        }
+        PageChange::Delete { at } => (0..old_count.saturating_sub(1))
+            .map(|p| Some(if p < *at { p } else { p + 1 }))
+            .collect(),
+        PageChange::DeleteMany { pages } => {
+            let set: std::collections::HashSet<usize> = pages.iter().copied().collect();
+            (0..old_count)
+                .filter(|p| !set.contains(p))
+                .map(Some)
+                .collect()
+        }
+        PageChange::Move { from, to } => {
+            let mut order: Vec<usize> = (0..old_count).collect();
+            if *from < old_count && *to < old_count {
+                let moved = order.remove(*from);
+                order.insert(*to, moved);
+            }
+            order.into_iter().map(Some).collect()
+        }
+        PageChange::Reorder { new_order } => new_order
+            .iter()
+            .map(|&p| if p < old_count { Some(p) } else { None })
+            .collect(),
+    }
+}
+
+/// 按 old->new 页号映射搬移已有缩略图；映射缺失或旧页不存在的页留空，交给按需生成。
+fn remap_thumb_textures(
+    old: &std::collections::HashMap<usize, egui::TextureHandle>,
+    map: &[Option<usize>],
+) -> std::collections::HashMap<usize, egui::TextureHandle> {
+    let mut out = std::collections::HashMap::new();
+    for (new_page, old_page) in map.iter().enumerate() {
+        if let Some(old_page) = old_page {
+            if let Some(tex) = old.get(old_page) {
+                out.insert(new_page, tex.clone());
+            }
+        }
+    }
+    out
+}
+
+/// 缩略图单击/多选规则（PPT 式）：普通点击单选并跳页；Ctrl 切换选中；Shift 连选范围。
+/// 返回 true 表示应跳到这一页查看。
+fn apply_thumb_click(
+    selected: &mut std::collections::BTreeSet<usize>,
+    anchor: &mut Option<usize>,
+    page: usize,
+    toggle: bool,
+    shift: bool,
+) -> bool {
+    if shift {
+        let a = anchor.unwrap_or(page);
+        if !toggle {
+            selected.clear();
+        }
+        let (lo, hi) = if a <= page { (a, page) } else { (page, a) };
+        for p in lo..=hi {
+            selected.insert(p);
+        }
+        if anchor.is_none() {
+            *anchor = Some(page);
+        }
+        true
+    } else if toggle {
+        let removed = selected.remove(&page);
+        if !removed {
+            selected.insert(page);
+        }
+        *anchor = Some(page);
+        !removed
+    } else {
+        selected.clear();
+        selected.insert(page);
+        *anchor = Some(page);
+        true
+    }
+}
+
+/// 指针在 y 处对应“插到第几页之前”；返回 0..=rects.len()（len 表示插到最后）。
+fn drop_slot_at(rects: &[(usize, egui::Rect)], y: f32) -> usize {
+    for (idx, (_, rect)) in rects.iter().enumerate() {
+        if y < rect.center().y {
+            return idx;
+        }
+    }
+    rects.len()
+}
+
+/// 计算多选拖曳后的新页序：把 `selected`（旧页号，按升序形成一个连续块）插到原始 `slot` 位置。
+fn reorder_with_slot(count: usize, selected: &[usize], slot: usize) -> Vec<usize> {
+    let mut picked: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|&p| p < count)
+        .collect();
+    picked.sort_unstable();
+    picked.dedup();
+    let set: std::collections::HashSet<usize> = picked.iter().copied().collect();
+    let remaining: Vec<usize> = (0..count).filter(|p| !set.contains(p)).collect();
+    let removed_before = picked.iter().filter(|&&p| p < slot).count();
+    let insert_at = slot.saturating_sub(removed_before).min(remaining.len());
+    let mut out = Vec::with_capacity(count);
+    out.extend_from_slice(&remaining[..insert_at]);
+    out.extend_from_slice(&picked);
+    out.extend_from_slice(&remaining[insert_at..]);
+    out
+}
+
+fn thumb_loop(
+    rx: mpsc::Receiver<ThumbRequest>,
+    tx: mpsc::Sender<ThumbResult>,
+    current_gen: Arc<AtomicUsize>,
+) {
     // 队列里是还没做的页，绝不能丢弃请求：一次 begin_thumbs 排整份文档，丢一条就有整页永远没缩略图。
     let mut queue: std::collections::VecDeque<ThumbRequest> = std::collections::VecDeque::new();
     loop {
         let Some(req) = next_request(&rx, &mut queue) else { break };
+        // 旧文档的排队任务直接跳过，别占着 PDFium 锁拖慢新文档
+        if req.gen != current_gen.load(Ordering::SeqCst) {
+            continue;
+        }
 
         // 缩略图是后台活儿：有区域图等待或用户刚缩放/平移时先让路；让路期间请求只入队、不丢弃。
         yield_to_foreground(&rx, &mut queue, || {
@@ -589,6 +928,7 @@ fn thumb_loop(rx: mpsc::Receiver<ThumbRequest>, tx: mpsc::Sender<ThumbResult>) {
         let _ = tx.send(ThumbResult {
             page: req.page,
             image: color,
+            gen: req.gen,
         });
     }
 }
@@ -680,6 +1020,22 @@ mod tests {
         assert!(queue.is_empty());
     }
 
+    /// 换文档后旧文档迟到的缩略图结果必须丢弃，不能顶到新文档的页号上。
+    #[test]
+    fn stale_thumb_results_are_discarded_after_doc_change() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel::<ThumbResult>();
+        let mut sb = Sidebar::new();
+        sb.result_rx = rx;
+        sb.doc_gen = 2;
+        let img = egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]);
+        tx.send(ThumbResult { page: 1, image: img.clone(), gen: 1 }).unwrap();
+        tx.send(ThumbResult { page: 0, image: img.clone(), gen: 2 }).unwrap();
+        sb.collect_thumbs(&ctx);
+        assert!(!sb.thumb_textures.contains_key(&1), "旧文档的缩略图不能留在新文档里");
+        assert!(sb.thumb_textures.contains_key(&0), "当前文档的结果应正常收下");
+    }
+
     /// 通道关闭且队列空了 → 线程该退出，而不是死等。
     #[test]
     fn next_request_ends_when_the_channel_closes() {
@@ -687,5 +1043,106 @@ mod tests {
         drop(tx);
         let mut queue: VecDeque<usize> = VecDeque::new();
         assert_eq!(next_request(&rx, &mut queue), None);
+    }
+
+    /// 多选拖曳：一次移动多页，且落点按原列表的插入槽换算正确。
+    #[test]
+    fn reorder_with_slot_moves_multiple_pages() {
+        // 选 1、2 两页，拖到最后一页之后（slot=4）
+        assert_eq!(reorder_with_slot(4, &[1, 2], 4), vec![0, 3, 1, 2]);
+        // 选 1、2 拖到最前（slot=0）
+        assert_eq!(reorder_with_slot(4, &[1, 2], 0), vec![1, 2, 0, 3]);
+        // 拖到自身块内 = 顺序不变
+        assert_eq!(reorder_with_slot(4, &[1, 2], 2), vec![0, 1, 2, 3]);
+        // 非连续多选（1、3）保持原相对顺序插到页 2 前（slot=2）
+        assert_eq!(reorder_with_slot(5, &[1, 3], 2), vec![0, 1, 3, 2, 4]);
+        // 单选下移一位：拖到页 2 之后（slot=3）
+        assert_eq!(reorder_with_slot(4, &[1], 3), vec![0, 2, 1, 3]);
+        // 空选择/非法页号不炸
+        assert_eq!(reorder_with_slot(3, &[], 1), vec![0, 1, 2]);
+        assert_eq!(reorder_with_slot(3, &[9], 1), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn drop_slot_uses_thumbnail_centers() {
+        let rects = vec![
+            (0usize, egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0))),
+            (1usize, egui::Rect::from_min_size(egui::pos2(0.0, 104.0), egui::vec2(100.0, 100.0))),
+            (2usize, egui::Rect::from_min_size(egui::pos2(0.0, 208.0), egui::vec2(100.0, 100.0))),
+        ];
+        assert_eq!(drop_slot_at(&rects, 10.0), 0);
+        assert_eq!(drop_slot_at(&rects, 60.0), 1, "过第一张中线后插到第 2 页前");
+        assert_eq!(drop_slot_at(&rects, 160.0), 2);
+        assert_eq!(drop_slot_at(&rects, 400.0), 3, "最后一张之后追加");
+    }
+
+    #[test]
+    fn thumbnail_click_selection_supports_ctrl_and_shift_like_ppt() {
+        use std::collections::BTreeSet;
+        let mut sel = BTreeSet::new();
+        let mut anchor = None;
+
+        // 普通点击：单选并跳页
+        assert!(apply_thumb_click(&mut sel, &mut anchor, 2, false, false));
+        assert_eq!(sel.iter().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(anchor, Some(2));
+
+        // Ctrl 加选：追加且跳页
+        assert!(apply_thumb_click(&mut sel, &mut anchor, 0, true, false));
+        assert_eq!(sel.iter().copied().collect::<Vec<_>>(), vec![0, 2]);
+        // Ctrl 再点取消：从集合移除且不跳页
+        assert!(!apply_thumb_click(&mut sel, &mut anchor, 0, true, false));
+        assert_eq!(sel.iter().copied().collect::<Vec<_>>(), vec![2]);
+
+        // Shift 连选：以锚点（2）到 4 的范围替换选择
+        let mut sel = BTreeSet::new();
+        let mut anchor = None;
+        apply_thumb_click(&mut sel, &mut anchor, 2, false, false);
+        assert!(apply_thumb_click(&mut sel, &mut anchor, 4, false, true));
+        assert_eq!(sel.iter().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
+        // 反向 Shift 连选同样覆盖范围
+        assert!(apply_thumb_click(&mut sel, &mut anchor, 0, false, true));
+        assert_eq!(sel.iter().copied().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn page_edit_reuses_unchanged_thumbnails_only() {
+        use crate::PageChange;
+        // 插入空白页：旧页全部保留并平移，只有新空白页需要生成
+        let m = reuse_map_for_change(3, &PageChange::Insert { at: 1, n: 1 });
+        assert_eq!(m, vec![Some(0), None, Some(1), Some(2)]);
+        // 删除多页：剩余页按原顺序搬过去，没有需要重新生成的
+        let m = reuse_map_for_change(4, &PageChange::DeleteMany { pages: vec![1, 3] });
+        assert_eq!(m, vec![Some(0), Some(2)]);
+        // 重排：按新顺序复用
+        let m = reuse_map_for_change(3, &PageChange::Reorder { new_order: vec![2, 0, 1] });
+        assert_eq!(m, vec![Some(2), Some(0), Some(1)]);
+        // 旋转：只有被旋转的页失效，其余页复用
+        let m = reuse_map_for_change(3, &PageChange::Rotate { page: 1 });
+        assert_eq!(m, vec![Some(0), None, Some(2)]);
+    }
+
+    #[test]
+    fn remap_thumb_textures_follows_page_mapping() {
+        use crate::PageChange;
+        let ctx = egui::Context::default();
+        let make = |name: &str| {
+            ctx.load_texture(
+                name,
+                egui::ColorImage::new([2, 2], vec![egui::Color32::WHITE; 4]),
+                egui::TextureOptions::LINEAR,
+            )
+        };
+        let mut old = std::collections::HashMap::new();
+        old.insert(0, make("old-0"));
+        old.insert(1, make("old-1"));
+        old.insert(2, make("old-2"));
+        let map = reuse_map_for_change(3, &PageChange::Insert { at: 1, n: 1 });
+        let out = remap_thumb_textures(&old, &map);
+        assert!(out.contains_key(&0));
+        assert!(!out.contains_key(&1), "新插入页不能拿旧页的缩略图充数");
+        assert!(out.contains_key(&2));
+        assert!(out.contains_key(&3));
+        assert_eq!(out.len(), 3);
     }
 }

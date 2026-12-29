@@ -657,6 +657,277 @@ fn geometry_appearance(
     Some(Object::Reference(id))
 }
 
+/// 页面显示旋转信息：把界面的“显示坐标”反变换回 PDF 页面的默认坐标系。
+#[derive(Clone, Copy, Debug)]
+struct PageRot {
+    rot: u16,
+    raw_w: f32,
+    raw_h: f32,
+}
+
+impl PageRot {
+    fn identity() -> Self {
+        Self { rot: 0, raw_w: 0.0, raw_h: 0.0 }
+    }
+
+    /// 显示坐标（点，左下原点）→ 未旋转页面坐标。与 `annotations::pdfannot` 的读入映射互逆。
+    fn to_raw(&self, x: f32, y: f32) -> (f32, f32) {
+        match self.rot % 360 {
+            90 => (self.raw_w - y, x),
+            180 => (self.raw_w - x, self.raw_h - y),
+            270 => (y, self.raw_h - x),
+            _ => (x, y),
+        }
+    }
+}
+
+fn obj_num_f32(o: &Object) -> Option<f32> {
+    match o {
+        Object::Real(f) => Some(*f),
+        Object::Integer(n) => Some(*n as f32),
+        _ => None,
+    }
+}
+
+/// 取某页的 /Rotate 与未旋转页面尺寸（MediaBox/CropBox，单位点）。
+fn page_rot_info(doc: &Document, page_id: lopdf::ObjectId) -> PageRot {
+    let mut rot = 0u16;
+    let mut raw_w = 0.0f32;
+    let mut raw_h = 0.0f32;
+    let mut cur = Some(page_id);
+    for _ in 0..8 {
+        let Some(id) = cur else { break };
+        let Ok(d) = doc.get_dictionary(id) else { break };
+        if rot == 0 {
+            if let Some(r) = d.get(b"Rotate").ok().and_then(obj_num_f32) {
+                rot = (((r as i32) % 360 + 360) % 360) as u16;
+            }
+        }
+        if raw_w <= 0.0 || raw_h <= 0.0 {
+            if let Some(arr) = d
+                .get(b"CropBox")
+                .or_else(|_| d.get(b"MediaBox"))
+                .ok()
+                .and_then(|o| o.as_array().ok())
+            {
+                if arr.len() >= 4 {
+                    if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                        obj_num_f32(&arr[0]),
+                        obj_num_f32(&arr[1]),
+                        obj_num_f32(&arr[2]),
+                        obj_num_f32(&arr[3]),
+                    ) {
+                        raw_w = (x1 - x0).abs();
+                        raw_h = (y1 - y0).abs();
+                    }
+                }
+            }
+        }
+        if raw_w > 0.0 && raw_h > 0.0 {
+            break;
+        }
+        cur = d
+            .get(b"Parent")
+            .ok()
+            .and_then(|o| o.as_reference().ok());
+    }
+    PageRot { rot, raw_w, raw_h }
+}
+
+/// 把 AP 外观流反向旋转，抵消页面的 /Rotate：
+/// 外观流内容原本按“显示方向”（水平文字）在 [0,W]×[0,H] 的本地坐标里画，
+/// 外面包一层 cm 把它映射成未旋转页面里的反旋转坐标，并把 BBox 换成转后的尺寸。
+/// 这样阅读器再按页面 /Rotate 旋转显示时，文字和框正好回到水平原位。
+fn undo_page_rotation_on_ap(doc: &mut Document, ap: &Object, rot: u16) {
+    if rot % 360 == 0 {
+        return;
+    }
+    let Ok(id) = ap.as_reference() else { return };
+    let Ok(obj) = doc.get_object_mut(id) else { return };
+    let Ok(stream) = obj.as_stream_mut() else { return };
+    let Some(bbox) = stream
+        .dict
+        .get(b"BBox")
+        .ok()
+        .and_then(|o| o.as_array().ok())
+        .map(|a| {
+            if a.len() >= 4 {
+                Some((
+                    obj_num_f32(&a[0])?,
+                    obj_num_f32(&a[1])?,
+                    obj_num_f32(&a[2])?,
+                    obj_num_f32(&a[3])?,
+                ))
+            } else {
+                None
+            }
+        })
+        .flatten()
+    else {
+        return;
+    };
+    let (bx0, by0, bx1, by1) = bbox;
+    let (w, h) = (bx1 - bx0, by1 - by0);
+    if w.abs() < 0.01 || h.abs() < 0.01 {
+        return;
+    }
+    // 单条 cm 直接给出本地 (x,y) → 未旋转页面的反旋转本地坐标；
+    // 同时抵消原 BBox 非零左下角，最终 BBox 统一从 (0,0) 开始。
+    let (mat, nw, nh) = match rot % 360 {
+        90 => (format!("0 1 -1 0 {:.4} {:.4}", h + by0, -bx0), h, w),
+        180 => (format!("-1 0 0 -1 {:.4} {:.4}", w + bx0, h + by0), w, h),
+        270 => (format!("0 -1 1 0 {:.4} {:.4}", -by0, w + bx0), h, w),
+        _ => return,
+    };
+    let mut content = Vec::with_capacity(stream.content.len() + 64);
+    content.extend_from_slice(format!("q\n{mat} cm\n").as_bytes());
+    content.extend_from_slice(&stream.content);
+    content.extend_from_slice(b"\nQ\n");
+    stream.dict.set("Length", Object::Integer(content.len() as i64));
+    stream.content = content;
+    let _ = stream.dict.remove(b"Filter");
+    stream.dict.set(
+        "BBox",
+        vec![0.into(), 0.into(), Object::Real(nw), Object::Real(nh)],
+    );
+}
+
+/// 把标注字典里所有几何坐标从显示坐标转成未旋转页面坐标，并处理它的 /AP。
+fn map_annot_dict_to_raw(doc: &mut Document, d: &mut lopdf::Dictionary, pr: &PageRot) {
+    if pr.rot % 360 == 0 {
+        return;
+    }
+    // 点数组：Vertices / L / QuadPoints，以及 InkList 的每条子数组
+    let map_flat = |arr: &[Object]| -> Vec<Object> {
+        let mut out = Vec::with_capacity(arr.len());
+        let mut i = 0;
+        while i + 1 < arr.len() {
+            if let (Some(x), Some(y)) = (obj_num_f32(&arr[i]), obj_num_f32(&arr[i + 1])) {
+                let (rx, ry) = pr.to_raw(x, y);
+                out.push(Object::Real(rx));
+                out.push(Object::Real(ry));
+            }
+            i += 2;
+        }
+        out
+    };
+    if let Ok(arr) = d.get(b"Vertices").and_then(|o| o.as_array()) {
+        let arr = arr.clone();
+        d.set("Vertices", Object::Array(map_flat(&arr)));
+    }
+    if let Ok(arr) = d.get(b"L").and_then(|o| o.as_array()) {
+        let arr = arr.clone();
+        d.set("L", Object::Array(map_flat(&arr)));
+    }
+    if let Ok(arr) = d.get(b"InkList").and_then(|o| o.as_array()) {
+        let lists: Vec<Object> = arr
+            .iter()
+            .map(|sub| match sub.as_array() {
+                Ok(a) => Object::Array(map_flat(a)),
+                Err(_) => sub.clone(),
+            })
+            .collect();
+        d.set("InkList", Object::Array(lists));
+    }
+    // QuadPoints 每 8 个数一个四边形；旋转后需要按未旋转坐标重新按 左上/右上/右下/左下 排序
+    if let Ok(arr) = d.get(b"QuadPoints").and_then(|o| o.as_array()) {
+        let arr = arr.clone();
+        let mut quads = Vec::new();
+        let mut i = 0;
+        while i + 7 < arr.len() {
+            let mut xs = [0.0f32; 4];
+            let mut ys = [0.0f32; 4];
+            let mut ok = true;
+            for k in 0..4 {
+                if let (Some(x), Some(y)) =
+                    (obj_num_f32(&arr[i + k * 2]), obj_num_f32(&arr[i + k * 2 + 1]))
+                {
+                    let (rx, ry) = pr.to_raw(x, y);
+                    xs[k] = rx;
+                    ys[k] = ry;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let (x0, x1) = (xs.iter().cloned().fold(f32::MAX, f32::min), xs.iter().cloned().fold(f32::MIN, f32::max));
+                let (y0, y1) = (ys.iter().cloned().fold(f32::MAX, f32::min), ys.iter().cloned().fold(f32::MIN, f32::max));
+                quads.extend([
+                    Object::Real(x0), Object::Real(y1),
+                    Object::Real(x1), Object::Real(y1),
+                    Object::Real(x1), Object::Real(y0),
+                    Object::Real(x0), Object::Real(y0),
+                ]);
+            }
+            i += 8;
+        }
+        d.set("QuadPoints", Object::Array(quads));
+    }
+    // Rect：两个角都反变换后重新取 min/max
+    if let Ok(arr) = d.get(b"Rect").and_then(|o| o.as_array()) {
+        if arr.len() >= 4 {
+            if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                obj_num_f32(&arr[0]),
+                obj_num_f32(&arr[1]),
+                obj_num_f32(&arr[2]),
+                obj_num_f32(&arr[3]),
+            ) {
+                let (ax, ay) = pr.to_raw(x0, y0);
+                let (bx, by) = pr.to_raw(x1, y1);
+                d.set(
+                    "Rect",
+                    Object::Array(vec![
+                        Object::Real(ax.min(bx)),
+                        Object::Real(ay.min(by)),
+                        Object::Real(ax.max(bx)),
+                        Object::Real(ay.max(by)),
+                    ]),
+                );
+            }
+        }
+    }
+    // KurisuLabel：[pos.x,pos.y, anchor.x,anchor.y, elbow.x,elbow.y, has_elbow]
+    if let Ok(arr) = d.get(b"KurisuLabel").and_then(|o| o.as_array()) {
+        if arr.len() >= 7 {
+            let mut vals = [0.0f32; 7];
+            let mut ok = true;
+            for (i, o) in arr.iter().take(7).enumerate() {
+                if let Some(v) = obj_num_f32(o) {
+                    vals[i] = v;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let (px, py) = pr.to_raw(vals[0], vals[1]);
+                let (ax, ay) = pr.to_raw(vals[2], vals[3]);
+                let (ex, ey) = pr.to_raw(vals[4], vals[5]);
+                d.set(
+                    "KurisuLabel",
+                    Object::Array(vec![
+                        Object::Real(px),
+                        Object::Real(py),
+                        Object::Real(ax),
+                        Object::Real(ay),
+                        Object::Real(ex),
+                        Object::Real(ey),
+                        Object::Real(vals[6]),
+                    ]),
+                );
+            }
+        }
+    }
+    // 外观流
+    if let Ok(ap) = d.get(b"AP").and_then(|o| o.as_dict()) {
+        if let Ok(n) = ap.get(b"N") {
+            let n = n.clone();
+            undo_page_rotation_on_ap(doc, &n, pr.rot);
+        }
+    }
+}
+
 /// 把标注写到 `dst`（源文件 `src` 只读）。
 /// 加密源需 `password`；`encrypt_with` 非空则重新加密，源文件加密但未给输出密码时报错，绝不产出明文。
 pub fn write_annotations(
@@ -1513,6 +1784,19 @@ pub fn write_annotations_opts(
             }
         }
 
+        // 页面带 /Rotate 时：界面标注坐标是旋转后的显示坐标，写入 PDF 必须反变换回页面坐标，
+        // 外观流也要反向旋转，否则其它阅读器会把水平标签转成竖排、位置也跑偏。
+        let pr = if let Some(pid) = pages.get(&page_no).copied() {
+            page_rot_info(&doc, pid)
+        } else {
+            PageRot::identity()
+        };
+        if pr.rot % 360 != 0 {
+            map_annot_dict_to_raw(&mut doc, &mut d, &pr);
+            for td in &mut extra_annots {
+                map_annot_dict_to_raw(&mut doc, td, &pr);
+            }
+        }
         if !skip_main {
             let id = doc.add_object(Object::Dictionary(d));
             per_page
@@ -1850,6 +2134,88 @@ mod tests {
         assert!((lbl[2] - 150.0).abs() < 0.01 && (lbl[6] - 1.0).abs() < 0.01);
         assert!(stream_has_embedded_font(&doc, page), "应嵌入子集字体");
         let _ = std::fs::remove_file(&dst);
+    }
+
+    /// 旋转页面（/Rotate 270）：界面显示坐标要反变换回未旋转页面坐标写入 PDF，
+    /// 外观流也要反向旋转；否则其它阅读器会把水平标签转成竖排，重新打开位置也错。
+    #[test]
+    fn rotated_page_label_is_written_in_unrotated_coords_and_counter_rotated_ap() {
+        let src = Path::new("test_bookmarks.pdf");
+        if !src.exists() {
+            return;
+        }
+        let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let rot_src = std::env::temp_dir().join(format!("kurisu-rot-src-{tag}.pdf"));
+        let dst = std::env::temp_dir().join(format!("kurisu-rot-label-{tag}.pdf"));
+        let mut base = Document::load(src).expect("读测试 PDF");
+        let pages = base.get_pages();
+        let pid = *pages.get(&1).unwrap();
+        base.get_dictionary_mut(pid).unwrap().set("Rotate", Object::Integer(270));
+        base.save(&rot_src).expect("写旋转页测试 PDF");
+
+        let item = Annotation {
+            id: 1,
+            page: 0,
+            shape: Shape::Label {
+                pos: Pt::new(400.0, 500.0),
+                anchor: Pt::new(200.0, 300.0),
+                text: "旋转页标签".into(),
+                elbow: Some(Pt::new(350.0, 480.0)),
+            },
+            style: Style::default(),
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::new(0.0, 0.0),
+            symbol_texts: vec![],
+            symbol_size_locked: false,
+        };
+        let lib = crate::symbols::SymbolLibrary::default();
+        let seq = crate::annotations::SeqConfig::default();
+        write_annotations(&rot_src, &dst, &[item], &Default::default(), None, None, &lib, &seq)
+            .expect("写旋转页标签");
+
+        // 原页面 595×842，/Rotate 270 后显示 842×595；显示坐标 (x,y) → 原始 (y, 842-x)
+        let info = crate::annotations::read_annot_info(&dst).expect("读回标注");
+        assert_eq!(info[0].rotate, 270);
+        let lbl = info[0].annots[0].label.expect("KurisuLabel");
+        assert!((lbl[0] - 500.0).abs() < 0.05 && (lbl[1] - 442.0).abs() < 0.05, "pos 应反变换回未旋转页面坐标: {lbl:?}");
+        assert!((lbl[2] - 300.0).abs() < 0.05 && (lbl[3] - 642.0).abs() < 0.05, "anchor 应反变换: {lbl:?}");
+        assert!((lbl[4] - 480.0).abs() < 0.05 && (lbl[5] - 492.0).abs() < 0.05, "elbow 应反变换: {lbl:?}");
+        // 阅读器再按 /Rotate 映射回来，应恢复原来的显示坐标
+        let back_x = 842.0 - lbl[1];
+        let back_y = lbl[0];
+        assert!((back_x - 400.0).abs() < 0.05 && (back_y - 500.0).abs() < 0.05);
+
+        let doc = Document::load(&dst).expect("打开导出 PDF");
+        let pages = doc.get_pages();
+        let page = doc.get_dictionary(*pages.get(&1).unwrap()).unwrap();
+        let annots = page.get(b"Annots").unwrap().as_array().unwrap();
+        let d = doc.get_dictionary(annots[0].as_reference().unwrap()).unwrap();
+        let rect = d.get(b"Rect").unwrap().as_array().unwrap();
+        let rw = num_f32(&rect[2]) - num_f32(&rect[0]);
+        let rh = num_f32(&rect[3]) - num_f32(&rect[1]);
+        assert!(rh > rw, "未旋转页面里的 Rect 应横竖互换（显示框是横的，原始页里应为竖的）: {rw}×{rh}");
+        let ap = d.get(b"AP").unwrap().as_dict().unwrap().get(b"N").unwrap();
+        let stream = match ap {
+            Object::Reference(r) => doc.get_object(*r).unwrap().as_stream().unwrap(),
+            Object::Stream(s) => s,
+            _ => panic!("AP 应为 Form XObject"),
+        };
+        let body = String::from_utf8_lossy(&stream.content);
+        assert!(body.starts_with("q\n0 -1 1 0 "), "AP 应包一层反向旋转矩阵: {}", &body[..body.len().min(80)]);
+        let bbox = stream.dict.get(b"BBox").unwrap().as_array().unwrap();
+        let bw = num_f32(&bbox[2]);
+        let bh = num_f32(&bbox[3]);
+        assert!(bh > bw, "旋转后的 AP BBox 应横竖互换: {bw}×{bh}");
+        let _ = std::fs::remove_file(&rot_src);
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    fn num_f32(o: &Object) -> f32 {
+        obj_num_f32(o).unwrap_or(0.0)
     }
 
     fn stream_has_embedded_font(doc: &Document, page: &lopdf::Dictionary) -> bool {

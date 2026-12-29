@@ -218,6 +218,7 @@ impl PdfApp {
             form_selected: None,
             show_help: false,
             doc_path: None,
+            view_pdf_path: None,
             save_path: None,
             save_dirty: None,
             autosave_retry_at: None,
@@ -524,7 +525,7 @@ impl PdfApp {
         );
         if std::env::var("KURISU_BENCH_EDIT").map(|v| v == "1").unwrap_or(false) {
             if let Some(text) = self.annot.get(label_id).and_then(|a| a.shape.text().cloned()) {
-                self.text_editor = Some(TextEditor { id: label_id, text });
+                self.text_editor = Some(TextEditor::new(label_id, text));
             }
         }
         let mut norm_style = cloud_style.clone();

@@ -26,12 +26,13 @@ fn cache_dir() -> Option<PathBuf> {
 /// 这一页在这个宽度下的缓存文件路径；文件读不到元信息（不存在）就返回 None。
 pub fn slot(pdf: &Path, page: usize, width_px: i32) -> Option<PathBuf> {
     let md = std::fs::metadata(pdf).ok()?;
+    // 纳秒级修改时间：页面编辑后临时镜像在同一秒内重写也不会误命中旧缓存
     let mtime = md
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
-        .as_secs();
+        .as_nanos();
     let mut h = DefaultHasher::new();
     pdf.to_string_lossy().to_lowercase().hash(&mut h);
     mtime.hash(&mut h);

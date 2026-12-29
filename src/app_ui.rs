@@ -26,6 +26,10 @@ impl PdfApp {
                 self.render_spawn_warned = true;
             }
         }
+        // 当前页的 PDF 自带标注还没读成（当时 PDFium 忙）就每帧再试，直到成功；
+        // 失败时 scan_pdf_annots 会安排下一帧重绘，不会因错过渲染完成那一刻而永久漏掉标注。
+        let cur_page = self.page_index;
+        self.scan_pdf_annots(cur_page, &ctx);
         // 自动编号每帧重算（几十条排序代价可忽略），增删/拖动时自动接号，无需「重新编号」按钮。
         self.seq_nums = self.annot.seq_numbers();
         self.sync_image_textures(&ctx);
@@ -165,11 +169,11 @@ impl PdfApp {
         // 等锁重试：打开文件 / 页面编辑后的视图重载；绝不在 UI 线程等 PDFium 锁。
         if let Some(reload) = self.pending_view_reload.take() {
             match reload {
-                crate::ViewReload::File(path, pwd) => {
-                    self.load_view_from(&path, pwd.as_deref(), &ctx);
+                crate::ViewReload::File(path, pwd, reuse) => {
+                    self.load_view_from(&path, pwd.as_deref(), &ctx, reuse);
                 }
-                crate::ViewReload::Memory(bytes) => {
-                    self.load_view_from_bytes(bytes, &ctx);
+                crate::ViewReload::Memory(bytes, reuse) => {
+                    self.load_view_from_bytes(bytes, &ctx, reuse);
                 }
             }
         }
@@ -547,6 +551,7 @@ impl PdfApp {
         self.capture_symbol_window(&ctx);
         self.settings_window(&ctx);
         self.shortcuts_window(&ctx);
+        self.tab_close_confirm_window(&ctx);
         self.close_confirm_window(&ctx);
         self.pwd_window(&ctx);
         self.page_dialog_window(&ctx);

@@ -355,6 +355,7 @@
             form_selected: None,
             show_help: false,
             doc_path: None,
+            view_pdf_path: None,
             save_path: None,
             save_dirty: None,
             autosave_retry_at: None,
@@ -1159,8 +1160,12 @@
         while app.page_count != pages + 1 {
             if let Some(r) = app.pending_view_reload.take() {
                 match r {
-                    crate::ViewReload::File(p, pw) => app.load_view_from(&p, pw.as_deref(), &ctx),
-                    crate::ViewReload::Memory(b) => app.load_view_from_bytes(b, &ctx),
+                    crate::ViewReload::File(p, pw, reuse) => {
+                        app.load_view_from(&p, pw.as_deref(), &ctx, reuse)
+                    }
+                    crate::ViewReload::Memory(b, reuse) => {
+                        app.load_view_from_bytes(b, &ctx, reuse)
+                    }
                 }
             }
             if app.page_count == pages + 1 {
@@ -1213,7 +1218,7 @@
         let ctx = egui::Context::default();
         let held = pdfguard::lock();
         let start = std::time::Instant::now();
-        app.load_view_from(std::path::Path::new("does-not-exist.pdf"), None, &ctx);
+        app.load_view_from(std::path::Path::new("does-not-exist.pdf"), None, &ctx, None);
         let took = start.elapsed();
         drop(held);
         assert!(took < std::time::Duration::from_millis(200), "不应阻塞：{took:?}");
@@ -1305,6 +1310,13 @@
         }
         let typed = app.text_editor.as_ref().map(|e| e.text.clone()).unwrap_or_default();
         assert!(typed.contains("ABC"), "键盘输入应该进到编辑框，实际 {typed:?}");
+        // 所见即所得：输入过程中标注本体也应实时跟着变，文字框/引线才不会等提交才跳
+        let live = app
+            .annot
+            .get(id)
+            .and_then(|a| a.shape.text().cloned())
+            .unwrap_or_default();
+        assert!(live.contains("ABC"), "输入时标注文字应实时更新，实际 {live:?}");
 
         app.handle_annotation_input(avail, Some(egui::pos2(700.0, 700.0)), true, false, true, false);
         assert!(app.text_editor.is_none(), "点画布后编辑框应关闭");
@@ -1346,17 +1358,18 @@
             out.textures_delta.clear();
         }
         let rect = app.editor_rect.expect("内联编辑框应有屏幕矩形");
-        let (p1, _) = app
-            .annot
-            .get(id)
-            .unwrap()
-            .shape
-            .text_box(app.annot.style.font_size)
-            .unwrap();
+        let p1 = match &app.annot.get(id).unwrap().shape {
+            kurisupdf::annotations::Shape::Text { pos, .. } => *pos,
+            other => panic!("应为文字标注: {other:?}"),
+        };
         let anchor = app.pdf_to_screen(0, p1, avail).unwrap();
         assert!(
-            (rect.min.x - anchor.x).abs() < 80.0 && (rect.min.y - anchor.y).abs() < 80.0,
-            "编辑框应贴在标注文本框附近: rect={rect:?} anchor={anchor:?}"
+            (rect.min.x - anchor.x).abs() < 2.0 && (rect.min.y - anchor.y).abs() < 2.0,
+            "编辑框应精确贴在文字原位: rect={rect:?} anchor={anchor:?}"
+        );
+        assert!(
+            rect.width() < 120.0,
+            "编辑框不应再是最小 160 宽的大白框: rect={rect:?}"
         );
 
         // 点编辑框内部不提交
@@ -1372,6 +1385,52 @@
             false,
         );
         assert!(app.text_editor.is_none(), "点画布空白处应提交");
+    }
+
+    /// 标签内联编辑框要落在标签文字框的文字起点（pos + 6,3），且大小随当前文字而不是固定 160×60。
+    #[test]
+    fn inline_label_editor_sits_exactly_on_label_text_origin() {
+        use kurisupdf::annotations::{Pt, Shape};
+        let mut app = test_app();
+        let pos = Pt::new(120.0, 420.0);
+        let anchor = Pt::new(40.0, 360.0);
+        let id = app.annot.add(
+            0,
+            Shape::Label {
+                pos,
+                anchor,
+                text: "标签".to_string(),
+                elbow: Some(Pt::new(80.0, 380.0)),
+            },
+            app.annot.style.clone(),
+        );
+        app.annot.selected = Some(id);
+        app.text_editor = Some(crate::TextEditor::new(id, "标签".to_string()));
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        app.last_viewport = avail;
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(900.0, 700.0),
+            ));
+            let mut out = ctx.run_ui(input, |ui| {
+                app.text_editor_window(ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        let rect = app.editor_rect.expect("标签编辑框应有屏幕矩形");
+        let sp = app.pdf_to_screen(0, pos, avail).unwrap();
+        let expected = sp + egui::vec2(6.0, 3.0);
+        assert!(
+            (rect.min - expected).length() < 2.0,
+            "标签编辑框应落在标签文字起点: rect={rect:?} expected={expected:?}"
+        );
+        assert!(
+            rect.width() < 120.0,
+            "标签编辑框不应是固定 160 宽的大框: rect={rect:?}"
+        );
     }
 
     /// 标签引线端点（anchor）可拖走，文字框不动。

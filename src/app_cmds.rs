@@ -17,8 +17,19 @@ impl PdfApp {
         if self.key_capture.is_some() {
             return;
         }
+        // 正在输入文字（标注内联编辑框 / 其它输入框）时，复制粘贴全选等键交给输入框本身
+        let typing = self.text_editor.is_some() || ctx.memory(|m| m.focused().is_some());
+        // 缩略图多选时按 Delete：删除所选页（与 PPT 一致）；输入框里不抢键
+        if self.text_editor.is_none()
+            && self.sidebar.has_selection()
+            && ctx.input(|i| i.key_pressed(egui::Key::Delete))
+        {
+            let pages = self.sidebar.selected_pages();
+            self.delete_pages(&pages, ctx);
+            return;
+        }
         // 复制：选了标注就复制标注本身；否则有文字选中就复制文字，再否则提示先选标注。
-        if self.shortcuts.matches(ctx, Action::Copy) {
+        if !typing && self.shortcuts.matches(ctx, Action::Copy) {
             let has_annot_sel = self.annot.selected.is_some() || !self.annot.multi.is_empty();
             if self.annot.tool == Tool::TextSelect && self.copy_text_selection() {
                 // 选字模式优先复制文字
@@ -26,13 +37,13 @@ impl PdfApp {
                 self.copy_annots();
             }
         }
-        if self.shortcuts.matches(ctx, Action::Print) {
+        if !typing && self.shortcuts.matches(ctx, Action::Print) {
             self.run_cmd(Cmd::Print, &ctx);
         }
-        if self.shortcuts.matches(ctx, Action::Paste) {
+        if !typing && self.shortcuts.matches(ctx, Action::Paste) {
             self.paste_annots();
         }
-        if self.shortcuts.matches(ctx, Action::SelectAll) {
+        if !typing && self.shortcuts.matches(ctx, Action::SelectAll) {
             self.annot.selected = None;
             self.annot.multi = self
                 .annot
@@ -69,8 +80,8 @@ impl PdfApp {
             };
             self.switch_tab(next);
         }
-        // Esc：清除文字选中 / 取消未完成的两点操作
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Esc：清除文字选中 / 取消未完成的两点操作（正在编辑标注文字时留给编辑框取消）
+        if self.text_editor.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.textsel.clear();
             self.dim_first = None;
             self.pending_pick = None;
@@ -102,7 +113,6 @@ impl PdfApp {
         }
 
         // 撤销 / 重做（输入框里让给文本框自己处理）
-        let typing = self.text_editor.is_some() || ctx.memory(|m| m.focused().is_some());
         if !typing {
             if self.shortcuts.matches(ctx, Action::Undo) {
                 let ok = self.annot.undo();
@@ -127,7 +137,7 @@ impl PdfApp {
         }
 
         // 正在输入文字（属性面板/文字编辑）时不要触发快捷键
-        if self.text_editor.is_some() || ctx.memory(|m| m.focused().is_some()) {
+        if typing {
             return;
         }
 
@@ -801,9 +811,30 @@ impl PdfApp {
                 ui.separator();
                 icons::menu_submenu(ui, "pages", "批量工具", true, |ui| {
                     item(ui, "pages", "合并多个 PDF…", Cmd::MergePdfs, true, &mut out);
-                    item(ui, "photo", "批量导出图片…（多个 PDF 每页 PNG）", Cmd::BatchExportImages, true, &mut out);
-                    item(ui, "export", "批量写回标注…（按各自侧车）", Cmd::BatchWriteBack, true, &mut out);
-                    item(ui, "lock", "批量加密 PDF…", Cmd::BatchEncrypt, true, &mut out);
+                    item(
+                        ui,
+                        "photo",
+                        if has_doc { "批量导出图片…（当前文件每页 PNG）" } else { "批量导出图片…（多个 PDF 每页 PNG）" },
+                        Cmd::BatchExportImages,
+                        true,
+                        &mut out,
+                    );
+                    item(
+                        ui,
+                        "export",
+                        if has_doc { "批量写回标注…（当前文件）" } else { "批量写回标注…（按各自侧车）" },
+                        Cmd::BatchWriteBack,
+                        true,
+                        &mut out,
+                    );
+                    item(
+                        ui,
+                        "lock",
+                        if has_doc { "批量加密 PDF…（当前文件）" } else { "批量加密 PDF…" },
+                        Cmd::BatchEncrypt,
+                        true,
+                        &mut out,
+                    );
                     item(ui, "pdf", "两版图纸对比…", Cmd::CompareVersions, true, &mut out);
                 });
                 icons::menu_submenu(ui, "theme", "文档处理", has_doc, |ui| {
@@ -1089,19 +1120,7 @@ impl PdfApp {
                 Err(e) => self.toast(format!("取消关联失败：{e}")),
             },
             Cmd::SaveAs => self.save_as_with_annots(),
-            Cmd::SaveAsEncrypted => {
-                if let Some(path) = self.doc_path.clone() {
-                    self.pwd_dialog = Some(PwdDialog {
-                        path,
-                        text: String::new(),
-                        message: "给另存出来的 PDF 设一个打开密码".to_string(),
-                        mode: PwdMode::NewPassword,
-                        batch: None,
-                    });
-                } else {
-                    self.toast("先打开一个 PDF");
-                }
-            }
+            Cmd::SaveAsEncrypted => self.save_as_encrypted_dialog(),
             Cmd::CompareVersions => {
                 if self.compare.is_none() {
                     let a = self.doc_path.clone();
@@ -1139,6 +1158,11 @@ impl PdfApp {
             Cmd::BatchExportImages => self.batch_export_images_dialog(),
             Cmd::BatchWriteBack => self.batch_writeback_dialog(),
             Cmd::BatchEncrypt => {
+                if self.doc_path.is_some() {
+                    // 已打开文档时直接加密当前文件（含未保存页面改动）
+                    self.save_as_encrypted_dialog();
+                    return;
+                }
                 let Some(files) = rfd::FileDialog::new()
                     .set_title("选择要批量加密的 PDF")
                     .add_filter("PDF 文档", &["pdf"])

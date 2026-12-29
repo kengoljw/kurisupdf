@@ -801,15 +801,12 @@ impl PdfApp {
             }
             Shape::Text { pos, text } => {
                 if let Some(sp) = conv(*pos) {
-                    if hide_text {
-                        // 正在内联编辑：文字由编辑框显示，避免重影
-                    } else {
-                        let shown = match seq {
-                            Some(n) => format!("{}{}", self.annot.seq.format.render(n), text),
-                            None => text.clone(),
-                        };
-                        self.paint_text(painter, sp, &shown, style, color);
-                    }
+                    let shown = match seq {
+                        Some(n) => format!("{}{}", self.annot.seq.format.render(n), text),
+                        None => text.clone(),
+                    };
+                    // 正在内联编辑时仍画文字框/底色（尺寸随实时文字变化），只把字形交给编辑浮层
+                    self.paint_text(painter, sp, &shown, style, color, !hide_text);
                 }
             }
             Shape::MeasureLen { points } => {
@@ -997,9 +994,13 @@ impl PdfApp {
         text: &str,
         style: &Style,
         color: egui::Color32,
+        draw_text: bool,
     ) {
         // 直排文字（竖排）：每个字符按 90° 顺时针旋转，从上向下堆叠，列从右到左。
         if style.text_vertical {
+            if !draw_text {
+                return;
+            }
             let px = self.font_px(style);
             let mut cy = pos.y;
             let mut cx = pos.x;
@@ -1042,6 +1043,9 @@ impl PdfApp {
                 (style.width * self.scale).clamp(0.5, 24.0)
             };
             painter.rect_stroke(frame, 2.0, egui::Stroke::new(w, color), egui::StrokeKind::Middle);
+        }
+        if !draw_text {
+            return;
         }
         painter.galley(p, galley.clone(), color);
         if style.text_bold {

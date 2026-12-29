@@ -377,7 +377,7 @@ impl PdfApp {
                         if double_clicked {
                             let text = self.annot.get(id).and_then(|a| a.shape.text().cloned());
                             if let Some(text) = text {
-                                self.text_editor = Some(TextEditor { id, text });
+                                self.text_editor = Some(TextEditor::new(id, text));
                                 self.annot.sub = SubSel::None;
                                 self.drag = None;
                                 return true;
@@ -422,7 +422,7 @@ impl PdfApp {
                             self.annot.sub = SubSel::None;
                             self.annot.tool = Tool::Select;
                             if let Some(t) = self.annot.get(id).and_then(|a| a.shape.text().cloned()) {
-                                self.text_editor = Some(TextEditor { id, text: t });
+                                self.text_editor = Some(TextEditor::new(id, t));
                             }
                             self.status = "标签已插入：输入文字后确定".to_string();
                         }
@@ -452,7 +452,7 @@ impl PdfApp {
                     let id = self.annot.add(page, shape, self.annot.style.clone());
                     self.annot.selected = Some(id);
                     if let Some(text) = self.annot.get(id).and_then(|a| a.shape.text().cloned()) {
-                        self.text_editor = Some(TextEditor { id, text });
+                        self.text_editor = Some(TextEditor::new(id, text));
                     }
                     return true;
                 }

@@ -506,11 +506,14 @@ impl PdfApp {
                 }
                 continue;
             }
-            // 被顶掉的结果不要动在途标记：清掉会导致每帧重发→又被顶掉→永远渲不完。
+            // 被新批次顶掉的请求：只清掉它自己那个宽度的在途标记。
+            // 不能无条件清（否则同页新宽度的标记会被旧结果误删），也不能不清：
+            // 否则被顶掉的旧页会永远留在 requested 里，之后点它缩略图都以为在渲染、
+            // 连缩略图也会因为 pending_pages 含它而永远排不上（插入空白页后首页打不开的根因）。
             if result.cancelled {
-                self.streaming_page.remove(&key);
+                self.handle_render_cancelled(key, result.width_px);
                 if region_log() {
-                    eprintln!("RES 页{} 宽{} 被顶掉（不动在途标记）", result.page + 1, result.width_px);
+                    eprintln!("RES 页{} 宽{} 被顶掉（清掉对应在途标记）", result.page + 1, result.width_px);
                 }
                 continue;
             }
@@ -750,7 +753,7 @@ impl PdfApp {
         }
         self.evict_page_textures();
         // 这一页真的画出来了：补读它的 PDF 自带标注（懒加载）
-        self.scan_pdf_annots(page);
+        self.scan_pdf_annots(page, ctx);
         let mut pending: Vec<usize> = self.requested.keys().map(|(_, p)| *p).collect();
         pending.push(vpage);
         if vpage + 1 < self.page_count {
@@ -1074,6 +1077,16 @@ impl PdfApp {
         }
     }
 
+    /// 被新批次顶掉的整页请求收尾：只清掉它自己那个宽度的在途标记；
+    /// 同页已经换了新宽度的标记不能误删。旧页若不清理会永远卡在 requested 里，
+    /// 之后跳到它不再发渲染请求（插入空白页后原首页加载不出来的根因）。
+    pub(crate) fn handle_render_cancelled(&mut self, key: (usize, usize), width_px: i32) {
+        if self.requested.get(&key) == Some(&width_px) {
+            self.requested.remove(&key);
+        }
+        self.streaming_page.remove(&key);
+    }
+
     /// 收到区域结果：清卡住计数并按实测往返放宽等待阈值（大图纸 1~2 秒正常，固定 3 秒误判）；抽方法便于单测。
     pub(crate) fn region_result_arrived(&mut self, is_current: bool, has_image: bool, round_trip_ms: u128) {
         self.region_stall = 0;
@@ -1123,7 +1136,7 @@ impl PdfApp {
     pub(crate) fn region_src(&self) -> Option<render::RegionSrc> {
         Some(render::RegionSrc {
             dll: locate_pdfium()?,
-            pdf: self.doc_path.clone()?,
+            pdf: self.view_pdf_path.clone()?,
             password: self.password.clone(),
         })
     }

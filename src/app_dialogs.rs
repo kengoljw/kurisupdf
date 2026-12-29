@@ -6,11 +6,71 @@ use crate::{
     KEYMAP, STANDARD_SCALES,
 };
 use eframe::egui;
-use kurisupdf::annotations::{fmt_value, units_to_mm, MeasureUnit, SubSel, Tool};
+use kurisupdf::annotations::{fmt_value, units_to_mm, MeasureUnit, Pt, Shape, SubSel, TextAlign, Tool};
 
 use crate::PdfApp;
 
 impl PdfApp {
+    /// 关闭有未保存页面改动的标签页前的确认：保存并关闭 / 不保存关闭 / 取消。
+    pub(crate) fn tab_close_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.pending_close else {
+            return;
+        };
+        if i >= self.tabs.len() {
+            self.pending_close = None;
+            return;
+        }
+        if !self.tab_dirty(i) {
+            self.pending_close = None;
+            self.close_tab_now(i);
+            return;
+        }
+        let title = self.tabs[i].title.clone();
+        let mut open = true;
+        let mut save_close = false;
+        let mut discard_close = false;
+        let mut cancel = false;
+        egui::Window::new("关闭标签页")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(egui::pos2(460.0, 300.0))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "「{title}」有未保存的页面改动，关闭前要保存吗？"
+                ));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存并关闭").clicked() {
+                        save_close = true;
+                    }
+                    if ui.button("不保存关闭").clicked() {
+                        discard_close = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save_close {
+            // save_all 只对当前标签页操作；关后台标签时先切过去再保存
+            if i != self.active_tab {
+                self.switch_tab(i);
+            }
+            self.save_all();
+            if i < self.tabs.len() && !self.tab_dirty(i) {
+                self.pending_close = None;
+                self.close_tab_now(i);
+            }
+            // 保存失败/另存取消：保留标签页和确认框，用户可重试或取消
+        } else if discard_close {
+            self.pending_close = None;
+            self.close_tab_now(i);
+        } else if cancel || !open {
+            self.pending_close = None;
+        }
+    }
+
     /// 叠放标注的候选列表：列出被压住的标注，弹出时属性条先收起，点画布 / Esc / 指针走开就收。
     pub(crate) fn pick_window(&mut self, ctx: &egui::Context) {
         let Some(mut pick) = self.pick_list.take() else {
@@ -331,7 +391,9 @@ impl PdfApp {
         let Some(ed) = self.text_editor.take() else {
             return;
         };
-        self.begin_edit();
+        if ed.text != ed.original && !ed.undo_pushed {
+            self.begin_edit();
+        }
         if let Some(a) = self.annot.get_mut(ed.id) {
             if let Some(t) = a.shape.text_mut() {
                 *t = ed.text;
@@ -347,43 +409,146 @@ impl PdfApp {
         let mut apply = false;
         let mut cancel = false;
 
-        // 内联：把无边框编辑浮层直接贴在标注文本框的屏幕位置（egui::Area）。
-        let fallback = egui::pos2(340.0, 180.0);
-        let screen_rect = self
-            .annot
-            .get(ed.id)
-            .and_then(|a| {
-                let (p1, p2) = a.shape.text_box(a.style.font_size)?;
-                let page = a.page;
-                let avail = self.last_viewport;
-                let s1 = self.pdf_to_screen(page, p1, avail)?;
-                let s2 = self.pdf_to_screen(page, p2, avail)?;
-                let min = egui::pos2(s1.x.min(s2.x), s1.y.min(s2.y));
-                let max = egui::pos2(s1.x.max(s2.x), s1.y.max(s2.y));
-                Some(egui::Rect::from_min_max(min, max))
-            })
-            .unwrap_or(egui::Rect::from_min_max(fallback, fallback + egui::vec2(340.0, 100.0)));
-        // 至少留出一个可编辑尺寸，避免文本框过小无法操作
-        let editor_rect = screen_rect
-            .expand(4.0)
-            .union(egui::Rect::from_min_max(screen_rect.min, screen_rect.min + egui::vec2(160.0, 60.0)));
+        // 所见即所得：边输入边把文字写进标注，让文字框/标签框和字号随内容实时调整；
+        // 撤销快照只在第一次真正改动时压一次。
+        if ed.text != ed.original && !ed.undo_pushed {
+            self.begin_edit();
+            ed.undo_pushed = true;
+        }
+        let mut changed_shape = false;
+        if let Some(a) = self.annot.get_mut(ed.id) {
+            if let Some(t) = a.shape.text_mut() {
+                if *t != ed.text {
+                    *t = ed.text.clone();
+                    changed_shape = true;
+                }
+            }
+        }
+        if changed_shape && ed.undo_pushed {
+            self.mark_annotations_dirty();
+        }
 
+        // 取当前标注的绘制参数；旋转过的标注用烘焙后的 pos，和画布画文字的位置一致。
+        let info = self.annot.get(ed.id).map(|a| {
+            let style = a.style.clone();
+            let shape = if a.rot != 0.0 {
+                let (ob0, ob1) = a.shape.bounds();
+                let spin_c = Pt::new((ob0.x + ob1.x) * 0.5, (ob0.y + ob1.y) * 0.5);
+                a.shape.rotated(spin_c, a.rot).unwrap_or_else(|| a.shape.clone())
+            } else {
+                a.shape.clone()
+            };
+            (a.page, shape, style)
+        });
+        let Some((page, shape, style)) = info else {
+            self.editor_rect = None;
+            return;
+        };
+
+        let color = self.stroke_color(&style);
+        let px = self.font_px(&style);
+        let line_height = px * style.line_spacing.clamp(0.8, 3.0);
+        let family = self.text_family(&style);
+        let font_id = egui::FontId::new(px, family);
+        let style_for_layout = style.clone();
+        let avail = self.last_viewport;
+
+        // 先按画布同一套排版规则量出当前文字尺寸，用来确定编辑框的精确位置与大小。
+        let measure = {
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = f32::INFINITY;
+            job.append(
+                &ed.text,
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color,
+                    italics: style.text_italic,
+                    line_height: Some(line_height),
+                    ..Default::default()
+                },
+            );
+            ctx.fonts_mut(|f| f.layout_job(job))
+        };
+        let galley_size = measure.size();
+
+        let fallback = egui::pos2(340.0, 180.0);
+        let origin = match &shape {
+            Shape::Text { pos, .. } => {
+                let sp = self
+                    .pdf_to_screen(page, *pos, avail)
+                    .unwrap_or(fallback);
+                let dx = match style.text_align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => -galley_size.x * 0.5,
+                    TextAlign::Right => -galley_size.x,
+                };
+                sp + egui::vec2(if style.text_vertical { 0.0 } else { dx }, 0.0)
+            }
+            Shape::Label { pos, .. } => {
+                let sp = self
+                    .pdf_to_screen(page, *pos, avail)
+                    .unwrap_or(fallback);
+                // 与画布标签文字框一致：文字起点 = pos + pad(6, 3)
+                sp + egui::vec2(6.0, 3.0)
+            }
+            _ => fallback,
+        };
+        let editor_size = egui::vec2(
+            (galley_size.x + px * 0.6 + 4.0).max(24.0),
+            (galley_size.y.max(line_height) + 2.0).max(px.max(12.0) * 1.2),
+        );
+
+        let layout_font = font_id.clone();
+        let mut layouter = move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap_width: f32| {
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = f32::INFINITY;
+            job.append(
+                buf.as_str(),
+                0.0,
+                egui::TextFormat {
+                    font_id: layout_font.clone(),
+                    color: color,
+                    italics: style_for_layout.text_italic,
+                    underline: if style_for_layout.text_underline {
+                        egui::Stroke::new(1.2, color)
+                    } else {
+                        egui::Stroke::NONE
+                    },
+                    line_height: Some(line_height),
+                    ..Default::default()
+                },
+            );
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+
+        let bold = style.text_bold;
         let area = egui::Area::new(egui::Id::unique("text_editor"))
             .order(egui::Order::Foreground)
-            .fixed_pos(editor_rect.min)
-            .constrain(true)
+            .fixed_pos(origin)
+            .constrain(false)
+            .fade_in(false)
             .show(ctx, |ui| {
-                let width = editor_rect.width().max(160.0);
-                let resp = ui.add_sized(
-                    egui::vec2(width, editor_rect.height().max(60.0)),
-                    egui::TextEdit::multiline(&mut ed.text)
-                        .desired_rows(4)
-                        .desired_width(width)
-                        .frame(egui::Frame::NONE)
-                        .hint_text("输入文字内容…"),
-                );
-                if !resp.has_focus() {
-                    resp.request_focus();
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                let out = egui::TextEdit::multiline(&mut ed.text)
+                    .desired_width(editor_size.x)
+                    .desired_rows(1)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .font(font_id.clone())
+                    .text_color(color)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                if bold {
+                    // 画布加粗是重复画一遍偏移 0.7px，这里同样处理，保持所见即所得
+                    ui.painter().galley(
+                        out.galley_pos + egui::vec2(0.7, 0.0),
+                        out.galley.clone(),
+                        color,
+                    );
+                }
+                if !out.response.has_focus() {
+                    out.response.request_focus();
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     cancel = true;
@@ -401,6 +566,15 @@ impl PdfApp {
             return;
         }
         if cancel {
+            // 取消：把实时写进标注的文字恢复成打开编辑框时的原文
+            if let Some(a) = self.annot.get_mut(ed.id) {
+                if let Some(t) = a.shape.text_mut() {
+                    *t = ed.original;
+                }
+            }
+            if ed.undo_pushed {
+                self.mark_annotations_dirty();
+            }
             self.editor_rect = None;
             return;
         }

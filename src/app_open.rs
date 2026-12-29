@@ -332,6 +332,7 @@ impl PdfApp {
         self.pending_pick = None;
         self.calib_dialog = None;
         self.doc_path = None;
+        self.view_pdf_path = None;
         self.doc_bytes = Some(bytes.clone());
         self.save_path = None;
         self.save_dirty = None;
@@ -400,7 +401,9 @@ impl PdfApp {
                 }
                 self.request_render();
                 self.toast(format!("已打开 {title}（内存文档，Ctrl+S 可另存）"));
-                self.scan_page_annots(&doc, 0);
+                if !self.scan_page_annots(&doc, 0) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
             }
             Err(e) => {
                 drop(open_guard);
@@ -439,6 +442,7 @@ impl PdfApp {
         self.pending_pick = None;
         self.calib_dialog = None;
         self.doc_path = Some(path.to_path_buf());
+        self.view_pdf_path = Some(path.to_path_buf());
         self.doc_bytes = None;
         self.save_path = None;
         self.save_dirty = None;
@@ -577,7 +581,9 @@ impl PdfApp {
                 self.request_render();
                 phase("提交首屏渲染", &mut mark);
                 self.toast(format!("已打开 {}", path.display()));
-                self.scan_page_annots(&doc, 0);
+                if !self.scan_page_annots(&doc, 0) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
                 phase("读 PDF 自带标注(首页)", &mut mark);
             }
             Err(e) => {
@@ -655,6 +661,7 @@ impl PdfApp {
 
         drop(guard);
         self.doc_path = Some(path.to_path_buf());
+        self.view_pdf_path = Some(path.to_path_buf());
         self.working = None; // 内存工作副本必须重建，否则 Ctrl+S 存的是旧页
         self.forms.clear();
         self.forms_loaded = false;
@@ -741,20 +748,27 @@ impl PdfApp {
     }
 
     /// 懒加载某页的 PDF 自带标注（真正显示这一页时做一次）。
-    pub(crate) fn scan_pdf_annots(&mut self, page: usize) {
+    /// PDFium 被后台渲染占用时没读成：两帧后再试，否则刚打开的文件会永久漏掉自带标注。
+    pub(crate) fn scan_pdf_annots(&mut self, page: usize, ctx: &egui::Context) {
         if page >= self.page_count || self.pdf_annots_scanned.contains(&page) {
             return;
         }
         let Some(doc) = self.doc.clone() else { return };
-        self.scan_page_annots(&doc, page);
+        if !self.scan_page_annots(&doc, page) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
 
-    /// 读某一页的 PDF 自带标注（含颜色）。
-    pub(crate) fn scan_page_annots(&mut self, doc: &std::sync::Arc<pdfium_render::prelude::PdfDocument<'static>>, page: usize) {
+    /// 读某一页的 PDF 自带标注（含颜色）；返回 false 表示 PDFium 正忙，调用方稍后重试。
+    pub(crate) fn scan_page_annots(
+        &mut self,
+        doc: &std::sync::Arc<pdfium_render::prelude::PdfDocument<'static>>,
+        page: usize,
+    ) -> bool {
         // 先看这一页有没有标注：没有就不必解析整份文件（A0 图纸要几百毫秒）
         let count = {
             let Some(_guard) = pdfguard::try_lock() else {
-                return;
+                return false;
             };
             doc.pages()
                 .get(page as i32)
@@ -763,7 +777,7 @@ impl PdfApp {
         };
         if count == 0 {
             self.pdf_annots_scanned.insert(page);
-            return;
+            return true;
         }
         let colors = self.annot_colors_for(page);
         let disp = self.page_dims.get(page).copied().unwrap_or((0.0, 0.0));
@@ -772,6 +786,9 @@ impl PdfApp {
             .load_page_from_pdf(doc, page, colors.as_ref(), disp)
         {
             self.pdf_annots_scanned.insert(page);
+            true
+        } else {
+            false
         }
     }
 

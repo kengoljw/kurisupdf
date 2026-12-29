@@ -30,7 +30,8 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         visuals_light()
     };
     v.text_cursor.stroke.color = v.selection.bg_fill;
-    v.selection.stroke.color = v.selection.bg_fill;
+    // 注意：egui 用 selection.stroke.color 画选中文字的前景色，
+    // 所以它必须在 visuals_light/dark 里设成与选区底色反差足够的颜色，不能跟着底色走。
 
     ctx.set_visuals(v);
     let mut style = (*ctx.style_of(egui::Theme::from_dark_mode(dark))).clone();
@@ -85,7 +86,8 @@ fn visuals_light() -> egui::Visuals {
     v.widgets.open.fg_stroke = egui::Stroke::new(1.0, CHESTNUT_DEEP);
 
     v.selection.bg_fill = CHESTNUT_DEEP;
-    v.selection.stroke = egui::Stroke::new(1.0, CHESTNUT_DEEP);
+    // 深底选区配浅色文字（选中文字反色），否则同色文字会看不清
+    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0xFF, 0xF8, 0xF2));
     v.window_stroke = egui::Stroke::new(1.0, paler(egui::Color32::from_rgb(0xBD, 0xA1, 0x84), PALE));
     v.menu_corner_radius = 6.into();
     v.window_corner_radius = 8.into();
@@ -132,7 +134,8 @@ fn visuals_dark() -> egui::Visuals {
     v.widgets.open.fg_stroke = egui::Stroke::new(1.0, CHESTNUT_BRIGHT);
 
     v.selection.bg_fill = CHESTNUT_BRIGHT;
-    v.selection.stroke = egui::Stroke::new(1.0, CHESTNUT_BRIGHT);
+    // 浅亮底选区配深色文字（选中文字反色）
+    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1F, 0x14, 0x0D));
     v.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x45, 0x33, 0x27));
     v.menu_corner_radius = 6.into();
     v.window_corner_radius = 8.into();
@@ -268,6 +271,18 @@ mod tests {
         };
         assert!(contrast(text_color(&dark), dark.panel_fill) > 7.0);
         assert!(contrast(text_color(&light), light.panel_fill) > 7.0);
+    }
+
+    /// 选中文字颜色必须与选区底色有足够对比（egui 用 selection.stroke.color 画选中文字）。
+    #[test]
+    fn selected_text_has_contrast_against_selection_background() {
+        for (name, v) in [("light", visuals_light()), ("dark", visuals_dark())] {
+            let c = contrast(v.selection.stroke.color, v.selection.bg_fill);
+            assert!(
+                c >= 4.5,
+                "{name} 主题选中文字对比度只有 {c:.2}，应 >= 4.5"
+            );
+        }
     }
 
     /// 两套都是"栗色系"：色相集中在暖褐（20°–35°），不能偏回红色或灰色。

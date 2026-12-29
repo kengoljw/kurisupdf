@@ -408,6 +408,21 @@ pub(crate) struct CaptureSymbolDialog {
 pub(crate) struct TextEditor {
     id: u64,
     text: String,
+    /// 打开编辑框时的原文；Esc 取消时恢复。
+    original: String,
+    /// 是否已为这次编辑压入撤销快照（只在第一次改动时压一次）。
+    undo_pushed: bool,
+}
+
+impl TextEditor {
+    pub(crate) fn new(id: u64, text: String) -> Self {
+        Self {
+            id,
+            original: text.clone(),
+            text,
+            undo_pushed: false,
+        }
+    }
 }
 
 /// 默认样式与自定义快捷键配置都放 exe 同目录（绿色版不写 APPDATA/注册表）。
@@ -1088,12 +1103,15 @@ pub(crate) fn pack_groups(groups: Vec<Vec<TKind>>, max_w: f32) -> Vec<Vec<TKind>
 
 
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PageChange {
     None,
     Insert { at: usize, n: usize },
     Delete { at: usize },
+    DeleteMany { pages: Vec<usize> },
     Move { from: usize, to: usize },
+    Reorder { new_order: Vec<usize> },
+    Rotate { page: usize },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1129,8 +1147,8 @@ pub(crate) use doc_state::{DocState, LoupeTex, PageTex, RegionTex, Tab, WorkingD
 
 /// 后台视图重载请求（等 PDFium 锁时暂存）：文件镜像或纯内存字节。
 pub(crate) enum ViewReload {
-    File(PathBuf, Option<String>),
-    Memory(Vec<u8>),
+    File(PathBuf, Option<String>, Option<Vec<Option<usize>>>),
+    Memory(Vec<u8>, Option<Vec<Option<usize>>>),
 }
 
 /// 标注剪贴板条目：复制完整标注属性，粘贴后不只是几何，符号文字/旋转/内容也都保留。
@@ -1230,6 +1248,9 @@ struct PdfApp {
     session_at: Option<std::time::Instant>,
     calib_dialog: Option<(usize, Pt, Pt, String)>,
     doc_path: Option<std::path::PathBuf>,
+    /// 当前视图实际加载的 PDF 路径：原件，或页面编辑后的临时镜像。
+    /// 渲染线程/区域渲染必须读它，不能读 doc_path（否则页面增删后还按原件页码渲染）。
+    view_pdf_path: Option<std::path::PathBuf>,
     save_path: Option<std::path::PathBuf>,
     save_dirty: Option<std::time::Instant>,
     /// 自动保存失败状态：指数退避的下一时刻 + 连续失败次数 + 常驻提示文字

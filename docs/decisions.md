@@ -237,6 +237,7 @@
 ## 51. 批量处理（12.5）
 - `pdfedit::merge_files(paths)` 用 `load_with_password` 读第一个、`insert_pages_from(..., None)` 追加，加密输入直接报错。
 - 四个批量入口在文件菜单，后台线程结果走 `export_rx` 回 toast；批量导出逐页拿 `pdfguard` 锁（文件名 `序号-文件名-页号`）。
+- 批量导出图片 / 批量写回标注 / 批量加密在已有打开文档时直接针对当前文件（分别复用单文件导出、写回、加密流程），不再先弹多选目标 PDF 的文件框；只有未打开文档时才走多选批量。
 - 批量写回读 `.kurisu.json`（旧 `.scrib.json` 兜底），无侧车/无可见标注跳过计数；批量加密复用 `PwdDialog`（`NewPassword` + `batch`）调 `pdfcrypt::save_encrypted`。
 
 ## 52. 图章与签名（12.4）

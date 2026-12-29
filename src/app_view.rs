@@ -46,8 +46,13 @@ impl PdfApp {
                     if let Some(page) = self.sidebar.show(ui, ctx) {
                         self.goto_page(page);
                     }
-                    if let Some((from, to)) = self.sidebar.take_pending_move() {
-                        self.move_page(from, to, ctx);
+                    if let Some((order, focus_new)) = self.sidebar.take_pending_reorder() {
+                        self.sidebar.clear_selection();
+                        self.reorder_pages(order, focus_new, ctx);
+                    }
+                    if let Some(pages) = self.sidebar.take_pending_delete() {
+                        self.sidebar.clear_selection();
+                        self.delete_pages(&pages, ctx);
                     }
                 });
         }
@@ -66,7 +71,14 @@ impl PdfApp {
             let n_views = self.views.len().max(1);
             let rects = crate::view_state::view_rects(total, n_views);
             let hover = ctx.input(|i| i.pointer.hover_pos());
-            self.active_view = crate::view_state::hovered_view(self.active_view, &rects, hover);
+            // 本帧绘制前的命令（缩略图跳页/工具栏缩放等）已改过平铺字段：
+            // 先把它们存回当前活动视口，再决定是否因悬停切换活动视口。
+            self.sync_fields_to_view(self.active_view);
+            let want_active = crate::view_state::hovered_view(self.active_view, &rects, hover);
+            if want_active != self.active_view {
+                self.active_view = want_active;
+                self.sync_view_to_fields(self.active_view);
+            }
             for (view_idx, avail) in rects.into_iter().enumerate() {
                 self.paint_viewport_body(ui, ctx, avail, view_idx, self.active_view == view_idx);
             }
@@ -79,12 +91,12 @@ impl PdfApp {
     /// 单个视口的完整绘制+交互体。active=false 时先把 views[view_idx] 切到字段、画完切回 views[0]；
     /// 交互函数（handle_keys/handle_annotation_input）只在 active=true 时调用。
     fn paint_viewport_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, avail: egui::Rect, view_idx: usize, active: bool) {
-        self.sync_view_to_fields(view_idx);
         self.last_viewport = avail;
         self.draw_view = view_idx;
 
         // 非活动视口只画不交互：跳过输入处理，但仍按自己的视口补发渲染/区域请求。
         if !active {
+            self.sync_view_to_fields(view_idx);
             // 非活动视口：views[view_idx] 已切到字段，先补请求再画（缓存按 (视口, 页) 隔离）
             self.request_render();
             let painter = ui.painter_at(avail);
@@ -173,6 +185,10 @@ impl PdfApp {
             }
 
             let response = ui.allocate_rect(avail, egui::Sense::click_and_drag());
+            // 点画布 = 离开缩略图多选，避免 Delete 键误删页面
+            if active && response.clicked() {
+                self.sidebar.clear_selection();
+            }
 
             // 中键平移、手型模式拖动：先更新偏移，再做本帧的指针坐标换算与绘制，
             // 否则标注/草稿会用上一帧的页面位置换算，拖动时看起来在漂。

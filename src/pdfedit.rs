@@ -613,18 +613,38 @@ pub fn split_to_files(
 
 /// 删除第 `index` 页（至少保留一页）。
 pub fn delete_page(doc: &mut Document, index: usize) -> Res<()> {
+    delete_pages(doc, &[index]).map(|_| ())
+}
+
+/// 删除多页（缩略图多选删除）；`pages` 是旧页号，顺序任意、可重复。至少保留一页。
+/// 返回实际删除的页数。
+pub fn delete_pages(doc: &mut Document, pages: &[usize]) -> Res<usize> {
     let mut ids = page_ids(doc);
     if ids.len() <= 1 {
         return Err("至少要保留一页".into());
     }
-    if index >= ids.len() {
+    let mut sorted: Vec<usize> = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return Err("没有选中要删除的页面".into());
+    }
+    if sorted.last().copied().unwrap_or(0) >= ids.len() {
         return Err("页码超范围".into());
     }
-    let removed = ids.remove(index);
-    rewrite_page_tree(doc, &ids)?;
+    if sorted.len() >= ids.len() {
+        return Err("至少要保留一页".into());
+    }
+    let set: std::collections::HashSet<usize> = sorted.iter().copied().collect();
+    let kept: Vec<ObjectId> = ids
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !set.contains(i))
+        .map(|(_, &id)| id)
+        .collect();
+    rewrite_page_tree(doc, &kept)?;
     // 页面对象本身留着（可能有别的对象引用它），只是不再在页面树里
-    let _ = removed;
-    Ok(())
+    Ok(sorted.len())
 }
 
 /// 页面额外旋转 `delta` 度（加在 PDF 自己的 `/Rotate` 上，是真正的文件改动）。
@@ -656,6 +676,24 @@ pub fn move_page(doc: &mut Document, from: usize, to: usize) -> Res<()> {
     let id = ids.remove(from);
     ids.insert(to, id);
     rewrite_page_tree(doc, &ids)?;
+    Ok(())
+}
+
+/// 按给定顺序重排页面：`new_order[new_pos] = old_page_index`，必须是 0..len 的排列。
+pub fn reorder_pages(doc: &mut Document, new_order: &[usize]) -> Res<()> {
+    let ids = page_ids(doc);
+    if new_order.len() != ids.len() {
+        return Err("页面顺序与页数不一致".into());
+    }
+    let mut seen = vec![false; ids.len()];
+    for &p in new_order {
+        if p >= ids.len() || seen[p] {
+            return Err("页面顺序无效".into());
+        }
+        seen[p] = true;
+    }
+    let ordered: Vec<ObjectId> = new_order.iter().map(|&p| ids[p]).collect();
+    rewrite_page_tree(doc, &ordered)?;
     Ok(())
 }
 
@@ -999,5 +1037,30 @@ mod tests {
         let page = loaded.get_object(page_id).unwrap().as_dict().unwrap();
         assert!(page.get(b"Resources").is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_pages_removes_multiple_and_keeps_rest_order() {
+        let mut doc = tiny_doc(4);
+        let n = delete_pages(&mut doc, &[2, 0]).unwrap();
+        assert_eq!(n, 2);
+        let ids = page_ids(&doc);
+        assert_eq!(ids.len(), 2);
+        // 删掉旧第 1、3 页后，剩下旧第 2、4 页（宽度 201, 203）
+        assert_eq!(page_size(&doc, 0).0, 201.0);
+        assert_eq!(page_size(&doc, 1).0, 203.0);
+        // 不允许把页删光
+        assert!(delete_pages(&mut doc, &[0, 1]).is_err());
+    }
+
+    #[test]
+    fn reorder_pages_applies_arbitrary_permutation() {
+        let mut doc = tiny_doc(4);
+        reorder_pages(&mut doc, &[2, 0, 3, 1]).unwrap();
+        let widths: Vec<f32> = (0..4).map(|i| page_size(&doc, i).0).collect();
+        assert_eq!(widths, vec![202.0, 200.0, 203.0, 201.0]);
+        // 非排列必须拒绝
+        assert!(reorder_pages(&mut doc, &[0, 0, 1, 2]).is_err());
+        assert!(reorder_pages(&mut doc, &[0, 1]).is_err());
     }
 }
