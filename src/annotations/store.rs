@@ -84,6 +84,10 @@ impl LayerMove {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnnotStore {
     pub items: Vec<Annotation>,
+    /// 已按图幅尺寸做过一次规范化（GB/T 50001 推荐字高）。置位后打开不再自动调整，
+    /// 保留用户手动调整的大小；随项目文件持久化。
+    #[serde(default)]
+    pub auto_sized: bool,
     #[serde(default = "default_tool")]
     pub tool: Tool,
     /// 跟随选中标注编辑的样式。
@@ -156,6 +160,7 @@ impl AnnotStore {
     fn state_clone(&self) -> AnnotStore {
         AnnotStore {
             items: self.items.clone(),
+            auto_sized: self.auto_sized,
             tool: self.tool,
             style: self.style.clone(),
             default_style: self.default_style.clone(),
@@ -272,6 +277,7 @@ impl AnnotStore {
     pub fn new() -> Self {
         Self {
             items: Vec::new(),
+            auto_sized: false,
             tool: Tool::Select,
             style: Style::default(),
             default_style: Style::default(),

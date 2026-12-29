@@ -64,19 +64,16 @@ pub(crate) static POLY_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::a
 pub(crate) static ANNOT_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 属性面板高度估算（像素）：必须用常数，否则尺寸↔位置互相影响会每帧抖动、背景框画到外面；每加一行控件要同步。
-pub(crate) fn props_panel_height(has_text_row: bool, is_poly: bool, more: bool, extra_line: bool) -> f32 {
-    let mut h = if more { 198.0 } else { 168.0 };
+pub(crate) fn props_panel_height(has_text_row: bool, extra_line: bool) -> f32 {
+    // 基础行：颜色/线型、线宽、不透明、字号、旋转、图层、底部命令按钮
+    // （节点操作浮条在画布节点旁，不算进主面板高度）
+    let mut h = 230.0;
     if has_text_row {
-        h += 26.0;
-        if more {
-            h += 44.0;
-        }
+        // 加粗/倾斜/对齐行 + 字体行 + 行距行
+        h += 76.0;
     }
     if extra_line {
         h += 20.0;
-    }
-    if is_poly {
-        h += 30.0;
     }
     h
 }
@@ -533,28 +530,68 @@ fn hsv_to_color32(h: egui::ecolor::Hsva) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
 }
 
-/// 紧凑取色器（预设色块+色相条+SV方块，约 150×170）；返回颜色是否改动。
-pub(crate) fn compact_color_button(ui: &mut egui::Ui, id: egui::Id, color: &mut egui::Color32) -> bool {
+/// 紧凑取色按钮的结果：没动 / 改了颜色 / 点了“无填充”。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorPick {
+    None,
+    Changed,
+    Cleared,
+}
+
+/// 紧凑取色器（预设色块+色相条+SV方块，约 150×170）。
+/// `empty`：色块画斜线表示“无填充”；`clearable`：弹窗给“无填充”按钮。
+pub(crate) fn compact_color_button(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    color: &mut egui::Color32,
+    empty: bool,
+    clearable: bool,
+    eyedrop: impl FnOnce(&mut egui::Ui),
+) -> ColorPick {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), egui::Sense::click());
     let painter = ui.painter();
-    painter.rect_filled(rect.shrink(1.0), 3.0, *color);
+    let inner = rect.shrink(1.0);
+    if empty {
+        painter.rect_filled(inner, 3.0, egui::Color32::from_gray(250));
+        let p = inner.shrink(2.5);
+        painter.line_segment(
+            [p.left_bottom(), p.right_top()],
+            egui::Stroke::new(1.2, egui::Color32::from_gray(160)),
+        );
+    } else {
+        painter.rect_filled(inner, 3.0, *color);
+    }
     painter.rect_stroke(
-        rect.shrink(1.0),
+        inner,
         3.0,
         egui::Stroke::new(1.0, egui::Color32::from_gray(140)),
         egui::StrokeKind::Inside,
     );
     let _ = id;
     let mut changed = false;
+    let mut cleared = false;
     egui::Popup::from_toggle_button_response(&resp)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_max_width(152.0);
             ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+            if clearable {
+                if ui
+                    .add_sized(
+                        egui::vec2(146.0, 18.0),
+                        egui::Button::new(egui::RichText::new("无填充").small()),
+                    )
+                    .on_hover_text("去掉填充，只保留边框")
+                    .clicked()
+                {
+                    cleared = true;
+                    egui::Popup::close_all(ui.ctx());
+                }
+            }
             for row in 0..2 {
                 ui.horizontal(|ui| {
                     for i in 0..12 {
-                        let c = PRESET_COLORS[row * 12 + i];
+                        let (c, name) = PRESET_COLORS[row * 12 + i];
                         let col = egui::Color32::from_rgb(c[0], c[1], c[2]);
                         let (r, resp) =
                             ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::click());
@@ -567,6 +604,7 @@ pub(crate) fn compact_color_button(ui: &mut egui::Ui, id: egui::Id, color: &mut 
                                 egui::StrokeKind::Outside,
                             );
                         }
+                        resp.clone().on_hover_text(name);
                         if resp.clicked() {
                             *color = col;
                             changed = true;
@@ -582,23 +620,33 @@ pub(crate) fn compact_color_button(ui: &mut egui::Ui, id: egui::Id, color: &mut 
             {
                 let p = ui.painter_at(sv_rect);
                 let hue = hsva.h;
-                let white = egui::Color32::WHITE;
-                let hue_col = hsv_to_color32(egui::ecolor::Hsva::new(hue, 1.0, 1.0, 1.0));
-                let black = egui::Color32::BLACK;
                 let mut mesh = egui::Mesh::default();
-                let v = |p: egui::Pos2, c: egui::Color32| egui::epaint::Vertex {
-                    pos: p,
-                    uv: egui::epaint::WHITE_UV,
-                    color: c,
-                };
                 let (x0, y0, x1, y1) = (sv_rect.min.x, sv_rect.min.y, sv_rect.max.x, sv_rect.max.y);
-                mesh.vertices = vec![
-                    v(egui::pos2(x0, y0), white),
-                    v(egui::pos2(x1, y0), hue_col),
-                    v(egui::pos2(x1, y1), black),
-                    v(egui::pos2(x0, y1), black),
-                ];
-                mesh.indices = vec![0, 1, 2, 0, 2, 3];
+                // 用细分网格采样真实 HSV 公式，避免四角三角形插值把左下角整片画成灰。
+                let (cols, rows) = (10usize, 8usize);
+                for j in 0..=rows {
+                    let tv = j as f32 / rows as f32;
+                    let value = 1.0 - tv;
+                    for i in 0..=cols {
+                        let s = i as f32 / cols as f32;
+                        let c = hsv_to_color32(egui::ecolor::Hsva::new(hue, s, value, 1.0));
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: egui::pos2(x0 + s * (x1 - x0), y0 + tv * (y1 - y0)),
+                            uv: egui::epaint::WHITE_UV,
+                            color: c,
+                        });
+                    }
+                }
+                let stride = cols + 1;
+                for j in 0..rows {
+                    for i in 0..cols {
+                        let a = (j * stride + i) as u32;
+                        let b = a + 1;
+                        let c = a + stride as u32;
+                        let d = c + 1;
+                        mesh.indices.extend_from_slice(&[a, b, d, a, d, c]);
+                    }
+                }
                 p.add(egui::Shape::mesh(mesh));
                 let cur = egui::pos2(
                     x0 + hsva.s * (x1 - x0),
@@ -655,8 +703,20 @@ pub(crate) fn compact_color_button(ui: &mut egui::Ui, id: egui::Id, color: &mut 
                     .small()
                     .weak(),
             );
+            // 吸管放在取色弹窗最底部、右对齐，作为「从图纸取色」的入口，不打断上面的色块/色域。
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    eyedrop(ui);
+                });
+            });
         });
-    changed
+    if cleared {
+        ColorPick::Cleared
+    } else if changed {
+        ColorPick::Changed
+    } else {
+        ColorPick::None
+    }
 }
 
 /// 全部功能与快捷键表（设置面板渲染）；只列实际绑定，无绑定写 "—"。
@@ -767,31 +827,34 @@ pub(crate) enum PickTarget {
     Fill,
 }
 
-const PRESET_COLORS: [[u8; 3]; 24] = [
-    [0, 0, 0],
-    [64, 64, 64],
-    [128, 128, 128],
-    [192, 192, 192],
-    [255, 255, 255],
-    [255, 0, 0],
-    [255, 102, 0],
-    [255, 204, 0],
-    [255, 255, 0],
-    [153, 204, 0],
-    [0, 204, 0],
-    [0, 153, 102],
-    [0, 204, 204],
-    [0, 153, 255],
-    [0, 0, 255],
-    [102, 0, 204],
-    [204, 0, 204],
-    [255, 0, 102],
-    [153, 51, 0],
-    [222, 184, 135],
-    [255, 230, 204],
-    [204, 232, 255],
-    [217, 255, 204],
-    [255, 221, 221],
+/// 常用索引色：DIC 色卡 24 色（公开近似 sRGB，元组第二项为悬停说明文字）。
+const PRESET_COLORS: [([u8; 3], &str); 24] = [
+    // 中性 + 暖色
+    ([239, 235, 232], "DIC 583s 米白"),
+    ([201, 204, 206], "DIC 621s 浅灰"),
+    ([151, 154, 156], "DIC 652s 中灰"),
+    ([115, 117, 120], "DIC 654s 深灰"),
+    ([79, 74, 70], "DIC 582s 墨黑"),
+    ([250, 210, 186], "DIC 1s 浅桃"),
+    ([255, 174, 176], "DIC 4s 珊瑚粉"),
+    ([255, 108, 70], "DIC 2511s 橘红"),
+    ([255, 190, 60], "DIC 124s 琥珀"),
+    ([251, 228, 0], "DIC 568s 明黄"),
+    ([193, 134, 109], "DIC 2267s 驼棕"),
+    ([111, 83, 72], "DIC 310s 深棕"),
+    // 红/紫/蓝/绿
+    ([200, 76, 69], "DIC 2490s 砖红"),
+    ([211, 43, 146], "DIC 648s 洋红"),
+    ([247, 166, 209], "DIC 2237s 粉"),
+    ([133, 67, 139], "DIC 148s 紫"),
+    ([135, 146, 187], "DIC 436s 蓝紫"),
+    ([54, 114, 183], "DIC 221s 蓝"),
+    ([0, 178, 220], "DIC 99s 青"),
+    ([0, 120, 145], "DIC 253s 蓝绿"),
+    ([0, 182, 129], "DIC 174s 碧绿"),
+    ([16, 156, 77], "DIC 2555s 绿"),
+    ([126, 173, 73], "DIC 2547s 橄榄绿"),
+    ([80, 150, 123], "DIC 395s 灰绿"),
 ];
 
 /// 1 毫米 = 多少 PDF pt（PDF 单位就是 1/72 英寸）。
@@ -1345,7 +1408,6 @@ struct PdfApp {
     pick_hover: Option<u64>,
     cursors: HandCursors,
     status_time: Option<std::time::Instant>,
-    props_more: bool,
     props_slot: usize,
     textsel: textsel::TextSel,
     chars_cache: HashMap<usize, std::sync::Arc<Vec<textsel::CharBox>>>,

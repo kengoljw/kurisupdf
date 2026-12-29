@@ -425,7 +425,7 @@ impl PdfApp {
         let cy = pts.iter().map(|p| p.y).sum::<f32>() / n;
         let off = egui::vec2(a.label_off.x, a.label_off.y);
         let sp = self.pdf_to_screen(a.page, Pt::new(cx + off.x, cy + off.y), avail)?;
-        Some((sp, (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0)))
+        Some((sp, self.sheet_text_px(a.page)))
     }
 
     pub(crate) fn stroke_color(&self, style: &Style) -> egui::Color32 {
@@ -1255,7 +1255,7 @@ impl PdfApp {
         };
         let stroke = egui::Stroke::new(w, color);
         let thin = egui::Stroke::new((w * 0.6).max(0.6), color);
-        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        let px = self.sheet_text_px(page);
         let font = egui::FontId::new(px, self.text_family(style));
 
         for i in 0..points.len().saturating_sub(1) {
@@ -1273,13 +1273,12 @@ impl PdfApp {
             let (Some(sa), Some(sb)) = (conv(a), conv(b)) else {
                 continue;
             };
-            let mut dir = (sb - sa) / (sb - sa).length().max(1e-6);
-            if dir.x < -1e-6 || (dir.x.abs() <= 1e-6 && dir.y > 0.0) {
-                dir = -dir;
-            }
-            // 水平段尺寸线在上、竖向段在左（屏幕坐标下方为 y 正，所以法线取右上方向）
+            // 沿绘图行进方向取左侧法线：整条折线所有分段尺寸线在同一侧（同一 offset 方向），
+            // 不随“向右/向上”规范化翻转而内外跳。数字仍由 paint_dim_core 统一横竖取向。
+            let dir = (sb - sa) / (sb - sa).length().max(1e-6);
             let nrm = egui::vec2(dir.y, -dir.x);
-            let value = self.length_number(len_pt, style);
+            // 长度显示用“L”前缀（与半径“R=”一致），数值随单位（毫米取整 / 米一位小数 + m）
+            let value = format!("L {}", self.length_number(len_pt, style));
             self.paint_standard_dim(
                 painter,
                 sa,
@@ -1350,7 +1349,7 @@ impl PdfApp {
         let centroid = csum / pts.len() as f32;
         let area_pt2 = self.measure_area_screen(&pts);
         let centroid = egui::pos2(centroid.x, centroid.y);
-        self.paint_measure_area_text(painter, centroid, area_pt2, label_off, style, color);
+        self.paint_measure_area_text(painter, page, centroid, area_pt2, label_off, style, color);
         painter.add(egui::Shape::closed_line(pts, stroke));
     }
 
@@ -1359,6 +1358,7 @@ impl PdfApp {
     pub(crate) fn paint_measure_area_text(
         &self,
         painter: &egui::Painter,
+        page: usize,
         centroid: egui::Pos2,
         area_pt2: f32,
         label_off: Pt,
@@ -1367,7 +1367,7 @@ impl PdfApp {
     ) {
         let t = annotations::area_text(area_pt2, self.annot.scale.mm_per_pt, style.decimals);
         let text_color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 255);
-        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        let px = self.sheet_text_px(page);
         // label_off 存 PDF 坐标（y 向上），屏幕 y 向下，纵向取反。
         let centroid = centroid + egui::vec2(label_off.x * self.scale, -label_off.y * self.scale);
         painter.text(
@@ -1435,7 +1435,7 @@ impl PdfApp {
         } else {
             pdf_n
         };
-        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        let px = self.sheet_text_px(page);
         let font = egui::FontId::new(px, self.text_family(style));
         let value = self.dimension_text(a.dist(&b), style);
         self.paint_dim_core(
@@ -1538,7 +1538,7 @@ impl PdfApp {
         let mid = ang1 + d * 0.5;
         let lr = r + 16.0;
         let pos = sb + egui::vec2(mid.cos(), mid.sin()) * lr;
-        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        let px = self.sheet_text_px(page);
         painter.text(
             pos,
             egui::Align2::CENTER_CENTER,
@@ -1577,7 +1577,7 @@ impl PdfApp {
         let dir = (so - sc) / (so - sc).length().max(1e-6);
         let nrm = egui::vec2(-dir.y, dir.x);
         let mid = sc.lerp(so, 0.5) + nrm * 14.0;
-        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        let px = self.sheet_text_px(page);
         painter.text(
             mid,
             egui::Align2::CENTER_CENTER,
@@ -1605,7 +1605,7 @@ impl PdfApp {
         painter.line_segment([sp - egui::vec2(0.0, arm), sp + egui::vec2(0.0, arm)], stroke);
         let x = self.length_number(p.x, style);
         let y = self.length_number(p.y, style);
-        let px = (dimstd::TEXT_MM * MM_TO_PT * self.scale).clamp(7.0, 96.0);
+        let px = self.sheet_text_px(page);
         painter.text(
             sp + egui::vec2(9.0, -9.0),
             egui::Align2::LEFT_BOTTOM,
@@ -1691,6 +1691,19 @@ impl PdfApp {
             second.pos += egui::vec2(0.6, 0.0);
             painter.add(second);
         }
+    }
+
+    /// 当前图幅按 GB/T 50001 推荐的标注字高（毫米）：A4/A3=3.5，A2/A1=5，A0=7。
+    pub(crate) fn sheet_text_mm(&self, page: usize) -> f32 {
+        self.page_dims
+            .get(page)
+            .map(|&(w, h)| kurisupdf::symbols::SymbolDef::gb_text_mm_for_page(w, h))
+            .unwrap_or(dimstd::TEXT_MM)
+    }
+
+    /// 图幅推荐字高换算成屏幕像素（含缩放，夹在 7..96px）。
+    pub(crate) fn sheet_text_px(&self, page: usize) -> f32 {
+        (self.sheet_text_mm(page) * MM_TO_PT * self.scale).clamp(7.0, 96.0)
     }
 
     pub(crate) fn font_px(&self, style: &Style) -> f32 {

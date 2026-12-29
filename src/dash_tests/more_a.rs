@@ -29,7 +29,6 @@
             Style::default(),
         );
         app.annot.selected = Some(id);
-        app.props_more = true;
 
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(egui::Rect::from_min_size(
@@ -57,7 +56,7 @@
             );
         }
         let h = app.props_rect.expect("面板应该显示出来了").height();
-        let est = props_panel_height(true, false, true, false);
+        let est = props_panel_height(true, false);
         assert!(h <= est + 2.0, "实际 {h} 超过估算 {est}（会画到框外）");
     }
 
@@ -218,64 +217,93 @@
         app
     }
 
-    /// 面板矩形中「内容最靠下的一行」（比较两种面板高度）。
-    fn content_bottom(img: &image::RgbaImage, rect: egui::Rect) -> u32 {
-        let (x0, y0) = (rect.left().max(0.0) as u32, rect.top().max(0.0) as u32);
-        let (x1, y1) = (
-            (rect.right() as u32).min(img.width()),
-            (rect.bottom() as u32).min(img.height()),
-        );
-        let base = img.get_pixel(x0 + 6, y0 + 6);
-        let mut bottom = y0;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let p = img.get_pixel(x, y);
-                let d = (p[0] as i32 - base[0] as i32).abs()
-                    + (p[1] as i32 - base[1] as i32).abs()
-                    + (p[2] as i32 - base[2] as i32).abs();
-                if d > 24 {
-                    bottom = bottom.max(y);
-                    break;
-                }
-            }
-        }
-        bottom
-    }
-
-    /// 折线选中时属性面板须多画出「节点 插点 删点 成弧」一行（CPU 离屏）。
+    /// 节点命令浮条：选中边后在节点旁离屏画出浮条（CPU 离屏），主属性面板不再含节点行。
     #[test]
-    fn offscreen_node_row_is_really_painted() {
-        let mut poly_app = props_demo_app(Shape::polyline(vec![
+    fn offscreen_node_bar_floats_near_node() {
+        let shape = Shape::polyline(vec![
             Pt::new(150.0, 220.0),
             Pt::new(360.0, 260.0),
             Pt::new(250.0, 320.0),
-        ]));
-        let mut rect_app = props_demo_app(Shape::Rect {
-            a: Pt::new(160.0, 220.0),
-            b: Pt::new(300.0, 300.0),
-        });
-        let poly = offscreen([440.0, 460.0], |ui| poly_app.props_window(ui.ctx())).image();
-        let rect = offscreen([440.0, 460.0], |ui| rect_app.props_window(ui.ctx())).image();
-
-        let distinct = poly
-            .pixels()
-            .map(|p| [p[0], p[1], p[2]])
-            .collect::<std::collections::HashSet<_>>();
-        assert!(distinct.len() > 60, "面板几乎没画东西：{} 种颜色", distinct.len());
-
-        let poly_rect = poly_app.props_rect.expect("折线面板没显示");
-        let rect_rect = rect_app.props_rect.expect("矩形面板没显示");
-        let pb = content_bottom(&poly, poly_rect);
-        let rb = content_bottom(&rect, rect_rect);
+        ]);
+        let mut bar_app = props_demo_app(shape.clone());
+        bar_app.annot.sub = kurisupdf::annotations::SubSel::Edge(0);
+        let mut no_app = props_demo_app(shape);
+        let img_bar = offscreen([440.0, 460.0], |ui| {
+            bar_app.props_window(ui.ctx());
+            bar_app.node_bar_window(ui.ctx());
+        })
+        .image();
+        let img_no = offscreen([440.0, 460.0], |ui| {
+            no_app.props_window(ui.ctx());
+            no_app.node_bar_window(ui.ctx());
+        })
+        .image();
+        let mut diff = 0usize;
+        let mut lo = (u32::MAX, u32::MAX);
+        let mut hi = (0u32, 0u32);
+        for (x, y, p) in img_bar.enumerate_pixels() {
+            let q = img_no.get_pixel(x, y);
+            let d = (p[0] as i32 - q[0] as i32).abs()
+                + (p[1] as i32 - q[1] as i32).abs()
+                + (p[2] as i32 - q[2] as i32).abs();
+            if d > 24 {
+                diff += 1;
+                lo = (lo.0.min(x), lo.1.min(y));
+                hi = (hi.0.max(x), hi.1.max(y));
+            }
+        }
+        assert!(diff > 80, "节点命令浮条没画出来（diff={diff} 像素）");
+        let id = bar_app.annot.selected.unwrap();
+        let a = bar_app.annot.get(id).unwrap();
+        let sp = bar_app
+            .pdf_to_screen(
+                0,
+                a.rot_pt(a.shape.edge_midpoint(0).unwrap()),
+                bar_app.last_viewport,
+            )
+            .unwrap();
+        let cx = (lo.0 + hi.0) as f32 * 0.5;
+        let cy = (lo.1 + hi.1) as f32 * 0.5;
         assert!(
-            pb >= rb + 15,
-            "折线面板应该多出节点编辑那一行：垫底 {pb} vs 矩形 {rb}"
+            (cx - sp.x).abs() < 200.0 && (cy - sp.y).abs() < 90.0,
+            "节点命令浮条应画在节点 {sp:?} 旁，实际差异区中心 ({cx}, {cy})"
         );
         if std::env::var("KURISU_KITTEST_OUT").is_ok() {
             std::fs::create_dir_all("target/offscreen").ok();
-            poly.save("target/offscreen/props_polyline.png").ok();
-            rect.save("target/offscreen/props_rect.png").ok();
+            img_bar.save("target/offscreen/node_bar.png").ok();
+            img_no.save("target/offscreen/no_node_bar.png").ok();
         }
+    }
+
+    /// 多边形属性面板预览：填充色块窗格 + 底栏“A”命令按钮（CPU 离屏）。
+    #[test]
+    fn offscreen_polygon_props_panel_preview() {
+        let mut app = props_demo_app(Shape::polygon(vec![
+            Pt::new(120.0, 120.0),
+            Pt::new(320.0, 140.0),
+            Pt::new(280.0, 300.0),
+            Pt::new(130.0, 280.0),
+        ]));
+        let id = app.annot.selected.unwrap();
+        let a = app.annot.get_mut(id).unwrap();
+        a.style.fill = Some([40, 60, 200]);
+        app.annot.style.fill = Some([40, 60, 200]);
+        app.annot.style.show_measure = true;
+        app.annot.sub = kurisupdf::annotations::SubSel::Vertex(0);
+        let img = offscreen([440.0, 460.0], |ui| {
+            app.props_window(ui.ctx());
+            app.node_bar_window(ui.ctx());
+        })
+        .image();
+        if std::env::var("KURISU_KITTEST_OUT").is_ok() {
+            std::fs::create_dir_all("target/offscreen").ok();
+            img.save("target/offscreen/polygon_panel.png").ok();
+        }
+        let distinct = img
+            .pixels()
+            .map(|p| [p[0], p[1], p[2]])
+            .collect::<std::collections::HashSet<_>>();
+        assert!(distinct.len() > 40, "面板/浮条几乎没画东西：{} 种颜色", distinct.len());
     }
 
     /// 整个界面（工具栏+画布+面板）都能离屏渲染。
@@ -1834,3 +1862,67 @@ fn goto_page_survives_view_sync() {
     app.sync_view_to_fields(0);
     assert_eq!(app.page_index, 2, "跳页结果不该被 views[0] 的旧状态覆盖");
 }
+
+    /// 折线长度标注：数值用“L”前缀，且各分段尺寸线都在同一侧（沿行进方向左侧）。
+    #[test]
+    fn polyline_len_uses_L_and_same_offset_side() {
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 400.0)];
+        app.scale = 1.0;
+        app.last_viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(440.0, 460.0));
+        let pts = vec![
+            Pt::new(80.0, 300.0),
+            Pt::new(300.0, 300.0),
+            Pt::new(300.0, 120.0),
+            Pt::new(120.0, 120.0),
+        ];
+        let bulges = vec![0.0f32; pts.len().saturating_sub(1)];
+        let style = Style::default();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            app.paint_measure_len(painter, 0, app.last_viewport, &pts, &bulges, &style, Pt::default());
+        });
+        // 收集尺寸文字（分段顺序）
+        let mut labels: Vec<(String, egui::Pos2)> = Vec::new();
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.job.text.clone(), t.pos)),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            texts(&c.shape, &mut labels);
+        }
+        out.textures_delta.clear();
+        assert_eq!(labels.len(), pts.len() - 1, "每段一个长度标签：{labels:?}");
+        for (i, (txt, pos)) in labels.iter().enumerate() {
+            assert!(txt.starts_with("L "), "第{i}段长度标签应为 L 前缀：{txt:?}");
+            // 同一侧：标签应在该段“行进方向左侧”法线一侧
+            let a = pts[i];
+            let b = pts[i + 1];
+            let sa = app.pdf_to_screen(0, a, app.last_viewport).unwrap();
+            let sb = app.pdf_to_screen(0, b, app.last_viewport).unwrap();
+            let dir = (sb - sa) / (sb - sa).length().max(1e-6);
+            let nrm = egui::vec2(dir.y, -dir.x);
+            let mid = sa + (sb - sa) * 0.5;
+            let d = (*pos - mid).dot(nrm);
+            assert!(d > 0.0, "第{i}段标签 {pos:?} 应在行进方向左侧（{nrm:?}），偏差 {d}");
+        }
+        if std::env::var("KURISU_KITTEST_OUT").is_ok() {
+            let img = offscreen([440.0, 460.0], |ui| {
+                let painter = ui.painter();
+                app.paint_measure_len(
+                    painter, 0, app.last_viewport, &pts, &bulges, &style, Pt::default(),
+                );
+            })
+            .image();
+            std::fs::create_dir_all("target/offscreen").ok();
+            img.save("target/offscreen/polyline_len.png").ok();
+        }
+    }

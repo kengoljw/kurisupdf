@@ -572,6 +572,8 @@ impl PdfApp {
                 // 只清掉旧的 PDF 自带标注，保留侧车恢复出来的用户标注。
                 self.annot.items.retain(|a| !a.from_pdf);
                 self.pdf_annots_scanned.clear();
+                // 打开后按图幅尺寸规范化标注与图库符号的显示大小（GB/T 50001 推荐字高）。
+                self.auto_size_annotations_to_sheet();
 
                 // 先把首屏渲染丢给后台线程：它和下面的标注扫描各占一条路径，
                 // 旧顺序是「先扫标注再渲染」，两者串行，标注多的大图纸要多等一次整页渲染。
@@ -729,6 +731,54 @@ impl PdfApp {
     }
 
     /// 取某页准确尺寸（懒加载；全量查询会让 pdfium 逐页解析内容流，拖慢打开）。
+    /// 打开文件后按图幅尺寸规范化所有标注与图库符号的显示大小。
+    /// 文字/标签字号 = 国标推荐字高（A4/A3=3.5mm，A2/A1=5mm，A0=7mm）换算成点；
+    /// 图库符号按 GB/T 50001 自动放置框；锁定尺寸的符号不动。
+    pub(crate) fn auto_size_annotations_to_sheet(&mut self) {
+        use kurisupdf::annotations::{Pt, Shape};
+        use kurisupdf::symbols::SymbolDef;
+        // 只在首次打开时规范化一次；之后保留用户手动调整的大小。
+        if self.annot.auto_sized {
+            return;
+        }
+        let dims = &self.page_dims;
+        let symbols = &self.symbols;
+        let items = &mut self.annot.items;
+        let mut touched = false;
+        for a in items.iter_mut() {
+            let (pw, ph) = dims.get(a.page).copied().unwrap_or((595.0, 842.0));
+            let text_pt = SymbolDef::gb_text_mm_for_page(pw, ph) * 72.0 / 25.4;
+            // 文字/标签：字号按规范
+            if matches!(a.shape, Shape::Text { .. } | Shape::Label { .. })
+                && (a.style.font_size - text_pt).abs() > 0.05
+            {
+                a.style.font_size = text_pt;
+                touched = true;
+            }
+            // 图库符号：按图幅自动尺寸（锁定尺寸的不动）
+            if let Shape::Symbol { id, a: sa, b: sb, .. } = &mut a.shape {
+                if !a.symbol_size_locked {
+                    if let Some((w, h)) = symbols.get(id).and_then(|d| d.auto_size_box(pw, ph)) {
+                        let c = Pt::new((sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5);
+                        *sa = Pt::new(c.x - w * 0.5, c.y - h * 0.5);
+                        *sb = Pt::new(c.x + w * 0.5, c.y + h * 0.5);
+                        touched = true;
+                    }
+                }
+            }
+        }
+        // 新建标注的默认字号也随图幅
+        if let Some(&(w, h)) = dims.first() {
+            self.annot.default_style.font_size =
+                SymbolDef::gb_text_mm_for_page(w, h) * 72.0 / 25.4;
+        }
+        // 记录已规范化，随项目文件持久化；下次打开不再自动调整。
+        self.annot.auto_sized = true;
+        if touched {
+            self.annot.touch();
+        }
+    }
+
     pub(crate) fn ensure_page_dims(&mut self, page: usize) {
         if page >= self.page_count || self.dims_known.get(page).copied().unwrap_or(false) {
             return;

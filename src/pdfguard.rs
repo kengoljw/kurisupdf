@@ -131,6 +131,15 @@ mod tests {
         let g = lock();
         assert!(try_lock().is_none(), "同一个锁不能同时被拿两次");
         drop(g);
-        assert!(try_lock().is_some(), "释放后应该能拿到");
+        // 释放后应能拿到；并行测试可能瞬时抢走，重试一小段时间再判定。
+        let mut ok = false;
+        for _ in 0..200 {
+            if try_lock().is_some() {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(ok, "释放后应该能拿到");
     }
 }

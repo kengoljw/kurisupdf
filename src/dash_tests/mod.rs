@@ -368,7 +368,6 @@
             pick_hover: None,
             cursors: HandCursors::load(),
             status_time: None,
-            props_more: false,
             props_slot: 0,
             text_editor: None,
             snap_frames: 0,
@@ -1716,7 +1715,10 @@
         }
         walk(&out.shapes, &mut texts);
         out.textures_delta.clear();
-        assert!(texts.iter().any(|t| t == "71"), "应画出长度数字 71，实际 {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "L 71"),
+            "应画出长度数字 L 71，实际 {texts:?}"
+        );
     }
 
     /// 旋转 90° 后方向键仍按屏幕方向移动。
@@ -2078,29 +2080,18 @@
     /// 属性面板高度估算须随行数增长，避免控件画到框外。
     #[test]
     fn props_panel_height_tracks_extra_rows() {
-        let base = props_panel_height(false, false, false, false);
-        assert_eq!(base, 168.0, "3 行样式 + 图层行 + 底部图标行");
-        assert_eq!(props_panel_height(false, false, true, false), 198.0, "更多");
-        // 文字+更多多两行（细体/边框、行距）
-        assert_eq!(
-            props_panel_height(true, false, true, false),
-            198.0 + 26.0 + 44.0,
-            "文字/标签行 + 更多两行"
-        );
-        assert_eq!(props_panel_height(true, false, false, false) - base, 26.0, "文字/标签行");
-        assert_eq!(props_panel_height(false, false, false, true) - base, 20.0, "只读/多选小字");
-        assert_eq!(props_panel_height(false, true, false, false) - base, 30.0, "节点编辑行");
-        // 折线选中时最高：三行样式+显示长度+节点编辑+底部图标
-        let poly = props_panel_height(false, true, false, false);
-        assert!(poly > base, "折线要更高：{poly} vs {base}");
+        let base = props_panel_height(false, false);
+        assert_eq!(base, 230.0, "颜色/线宽/不透明/字号/旋转/图层/底部命令按钮");
+        assert_eq!(props_panel_height(true, false) - base, 76.0, "文字/标签行");
+        assert_eq!(props_panel_height(false, true) - base, 20.0, "只读/多选小字");
     }
 
-    /// 端到端：折线选中时属性面板须显示节点编辑命令，实际高度不超过估算值。
+    /// 节点操作浮在节点旁（不占主属性面板）；折线/多边形底栏有“A”命令按钮开关显示面积/长度。
     #[test]
-    fn props_panel_shows_node_editing_commands() {
-        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+    fn node_commands_float_near_node_and_panel_has_no_node_row() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
             match shape {
-                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Text(t) => out.push((t.galley.job.text.clone(), t.pos)),
                 egui::Shape::Vec(v) => {
                     for s in v {
                         texts(s, out);
@@ -2134,10 +2125,12 @@
         ));
         raw.events.push(egui::Event::PointerMoved(egui::pos2(400.0, 420.0)));
 
-        let mut found: Vec<String> = Vec::new();
+        // 1) 未选节点：主面板不含节点命令，但有底栏 “A” 命令按钮，且高度不超估算
+        let mut found: Vec<(String, egui::Pos2)> = Vec::new();
         for _ in 0..2 {
             let mut out = ctx.run_ui(raw.clone(), |ui| {
                 app.props_window(ui.ctx());
+                app.node_bar_window(ui.ctx());
             });
             let mut v = Vec::new();
             for c in &out.shapes {
@@ -2146,15 +2139,57 @@
             found = v;
             out.textures_delta.clear();
         }
-        for want in ["节点", "插点", "删点", "成弧"] {
+        assert!(
+            !found
+                .iter()
+                .any(|(t, _)| t == "插点" || t == "删点" || t == "成弧"),
+            "未选节点时不该出现节点命令浮条：{found:?}"
+        );
+        assert!(
+            found.iter().any(|(t, _)| t == "L"),
+            "折线底栏应有显示长度的 L 命令按钮：{found:?}"
+        );
+        let h = app.props_rect.expect("面板应该显示出来了").height();
+        assert!(
+            h <= props_panel_height(false, false) + 2.0,
+            "实际 {h} 超过估算（会画到框外）"
+        );
+
+        // 2) 选中一条边：节点命令浮条出现在节点旁边
+        app.annot.sub = kurisupdf::annotations::SubSel::Edge(0);
+        let a = app.annot.get(id).unwrap();
+        let node_sp = app
+            .pdf_to_screen(
+                0,
+                a.rot_pt(a.shape.edge_midpoint(0).unwrap()),
+                app.last_viewport,
+            )
+            .unwrap();
+        let mut bar: Vec<(String, egui::Pos2)> = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                app.props_window(ui.ctx());
+                app.node_bar_window(ui.ctx());
+            });
+            let mut v = Vec::new();
+            for c in &out.shapes {
+                texts(&c.shape, &mut v);
+            }
+            bar = v;
+            out.textures_delta.clear();
+        }
+        for want in ["插点", "删点", "成弧"] {
+            let hit = bar.iter().find(|(t, _)| t == want);
             assert!(
-                found.iter().any(|t| t == want),
-                "属性面板里没有「{want}」，实际有：{found:?}"
+                hit.is_some(),
+                "选中边后节点旁浮条里没有「{want}」：{bar:?}"
+            );
+            let pos = hit.unwrap().1;
+            assert!(
+                (pos.x - node_sp.x).abs() < 260.0 && (pos.y - node_sp.y).abs() < 80.0,
+                "「{want}」浮条应在节点 {node_sp:?} 附近，实际文字在 {pos:?}"
             );
         }
-        let h = app.props_rect.expect("面板应该显示出来了").height();
-        let est = props_panel_height(false, true, false, false);
-        assert!(h <= est + 2.0, "实际 {h} 超过估算 {est}（会画到框外）");
     }
 
     /// R4-2/R4-11：页面局部网格跨视图旋转命中；旋转+平移后顶点与 `pdf_to_screen` 对齐。
@@ -2269,6 +2304,63 @@
         style.fill = Some([1, 2, 3]);
         style.fill_blend = kurisupdf::annotations::BlendMode::Multiply;
         assert!(!crate::app_mesh_cache::cacheable_shape(&poly, &style));
+    }
+
+    /// 打开文件后按图幅规范化标注/符号显示大小（GB/T 50001 推荐字高）。
+    #[test]
+    fn open_auto_sizes_annotations_to_sheet_format() {
+        use kurisupdf::annotations::{Pt, Shape, Style};
+        let mut app = test_app();
+        // A3 图幅（297×210mm ≈ 842×595pt）：推荐字高 3.5mm
+        app.page_dims = vec![(842.0, 595.0)];
+        let tid = app.annot.add(
+            0,
+            Shape::Text {
+                pos: Pt::new(100.0, 100.0),
+                text: "注释".into(),
+            },
+            Style::default(),
+        );
+        let sid = app.annot.add(
+            0,
+            Shape::Symbol {
+                id: "yq-elevation".into(),
+                a: Pt::new(80.0, 80.0),
+                b: Pt::new(120.0, 110.0),
+            },
+            Style::default(),
+        );
+        app.auto_size_annotations_to_sheet();
+
+        let t = app.annot.get(tid).unwrap();
+        let expect_pt = 3.5 * 72.0 / 25.4;
+        assert!(
+            (t.style.font_size - expect_pt).abs() < 0.1,
+            "A3 字高 {} 期望 {expect_pt}",
+            t.style.font_size
+        );
+        let s = app.annot.get(sid).unwrap();
+        let (_, bmax) = s.shape.bounds();
+        let (bmin, _) = s.shape.bounds();
+        let h = bmax.y - bmin.y;
+        assert!(
+            (h - 7.25 * 72.0 / 25.4).abs() < 0.3,
+            "A3 标高符号高 {h}（期望 7.25mm）"
+        );
+
+        // 手动调整后再次打开（首次已规范化）：保留手动大小，不再自动改。
+        {
+            let t = app.annot.get_mut(tid).unwrap();
+            t.style.font_size = 22.0;
+        }
+        app.page_dims = vec![(2384.0, 1684.0)]; // A1 图幅：推荐 5mm
+        app.auto_size_annotations_to_sheet();
+        let t = app.annot.get(tid).unwrap();
+        assert!(
+            (t.style.font_size - 22.0).abs() < 0.01,
+            "第二次打开不应再改字号：{}",
+            t.style.font_size
+        );
     }
 
     mod more_a;

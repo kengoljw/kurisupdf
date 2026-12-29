@@ -452,7 +452,6 @@ impl PdfApp {
                             );
                             self.annot.select_only(id);
                             self.sync_image_textures(&ctx);
-                            self.props_more = true;
                         }
                     }
                 }
@@ -539,6 +538,7 @@ impl PdfApp {
         self.viewer(ui, &ctx);
         self.handle_search_keys(&ctx);
         self.props_window(&ctx);
+        self.node_bar_window(&ctx);
         self.pick_window(&ctx);
         self.text_editor_window(&ctx);
         self.calib_window(&ctx);

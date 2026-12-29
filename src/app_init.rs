@@ -231,7 +231,6 @@ impl PdfApp {
             pick_hover: None,
             cursors: HandCursors::load(),
             status_time: None,
-            props_more: false,
             props_slot: 0,
             textsel: textsel::TextSel::default(),
             chars_cache: HashMap::new(),

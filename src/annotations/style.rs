@@ -639,7 +639,7 @@ pub fn pt2_to_units(mm_per_pt: f32, unit: MeasureUnit, pt2: f32) -> f32 {
     lin * lin
 }
 
-/// 面积文字：`面积 12.34 sqm`。
+/// 面积文字：`12.34 sqm`（只显示数值，不带“面积”前缀）。
 pub fn area_text(pt2: f32, mm_per_pt: f32, decimals: u8) -> String {
     let mm2 = pt2 * mm_per_pt * mm_per_pt;
     let sqm = mm2 / 1_000_000.0;
@@ -649,7 +649,7 @@ pub fn area_text(pt2: f32, mm_per_pt: f32, decimals: u8) -> String {
     } else {
         decimals.max(2)
     } as usize;
-    format!("面积 {sqm:.d$} sqm")
+    format!("{sqm:.d$} sqm")
 }
 
 pub fn fmt_value(v: f32, decimals: u8, unit: MeasureUnit) -> String {

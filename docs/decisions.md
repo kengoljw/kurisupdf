@@ -336,3 +336,23 @@
 - 失效：缓存项比对 page/页尺寸/缩放/像素密度/羽化参数/烘焙后形状/样式，变了才重建；删除标注在 `draw_annotations` 清理；平移与标准 90° 视图旋转不重建。
 - 取舍：文字/标签/图章/尺寸/角度/半径/坐标/符号/图片/正片叠底填充仍走原路径；缓存的三角化关闭了像素网格对齐（`round_line_segments_to_pixels=false`、`round_rects_to_pixels=false`，否则结果依赖绝对屏幕坐标、平移会跳），保留羽化；视觉差异需真机确认。
 - 验证：新增 `mesh_cache_reuses_geometry_and_tracks_view_rotation`（0/90/180/270° 顶点与 `pdf_to_screen` 对齐、只建 1 次、改缩放/样式重建）、`mesh_cache_only_covers_vector_only_shapes`、`offscreen_cached_annotation_really_paints`（CPU 离屏渲染确实画出填充、多帧只建 1 次）；`cargo test` 全绿（lib 177 + bin 134，9 ignored）。
+
+## 69. 打开文件按图幅自动规范化标注/符号大小（只做一次）
+
+- 打开 PDF（含侧车恢复）后调用 `PdfApp::auto_size_annotations_to_sheet`：按第一页/各页图幅用 `SymbolDef::gb_text_mm_for_page`（A4/A3=3.5mm，A2/A1=5mm，A0=7mm，超 A0 等比放大）把 Text/Label 的 `style.font_size` 设为推荐字高换算点数；带国标规则的图库符号按 `auto_size_box` 重设放置框（锁定尺寸的符号不动）；`default_style.font_size` 同步。
+- 尺寸/测量类文字改用 `PdfApp::sheet_text_mm(page)`/`sheet_text_px(page)`（`sheet_text_mm` 回退 `dimstd::TEXT_MM`），随图幅变化。
+- 只在首次打开规范化：`AnnotStore.auto_sized`（`#[serde(default)]`，随 `.kurisu.json` 持久化）置位后跳过，保留用户手动调整的大小；旧项目文件缺字段时会补做一次。
+
+## 70. 填充窗格、节点命令浮条、面积命令按钮
+
+- 属性面板填充不再有 `■/□` 开关按钮：和边框一样的色块窗格（`compact_color_button` 新增 `empty`/`clearable` 参数，返回 `ColorPick::{None,Changed,Cleared}`）；未填充时画斜线空态，弹窗内「无填充」清除。
+- 折线/多边形的节点操作（插点/删点/成弧|直线/重排）移出主属性面板：`PdfApp::node_bar_window` 在选中顶点/边后用 `egui::Area` 浮在最近节点（或边中点）旁；`props_body` 不再画节点行。
+- 显示面积/长度复选框改为底栏命令按钮（艺术字斜体「A」，与保存/锁定/删除同一行，仅折线/多边形）；画布面积文字去掉“面积”前缀（`area_text` 输出 `12.34 sqm`）。
+- `props_panel_height` 去掉 `is_poly` 的 +30 节点行高度（签名改为 `(has_text_row, extra_line)`）；测试同步更新并在 `node_commands_float_near_node_and_panel_has_no_node_row` / `offscreen_node_bar_floats_near_node` 验证浮条位置与绘制。
+
+## 71. 折线长度：L 前缀 + 各段尺寸线同一侧
+
+- 折线/测长/线段「标记尺寸」的长度数值加 `L` 前缀（`L 78` / `L 12.5m`，与半径 `R=` 一致）；折线底栏命令按钮长度用「L」、面积用「A」。
+- 折线各段尺寸线改为沿**绘图行进方向左侧法线**偏移（不再把方向规范化成“向右/向上”再取法线）：整条折线所有分段在同一侧（同一 offset 方向），不会因横竖规范化在图形内外跳；数字取向仍由 `paint_dim_core` 统一（横平竖直）。
+- 回归测试 `polyline_len_uses_L_and_same_offset_side`：断言每段标签 `L ` 前缀且在行进方向左侧；`line_show_measure_draws_dimension_value` 改断言 `L 71`。
+- 顺带把 flaky 的 `pdfguard::tests::lock_is_exclusive` 改为释放后短时重试再判定（并行测试瞬时抢锁导致偶发失败）。

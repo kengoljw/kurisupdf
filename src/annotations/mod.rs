@@ -517,7 +517,7 @@ mod standard_tests {
         // 1m 比例尺（mm_per_pt = 25.4/72*100）：100pt² ≈ 0.124 m²
         let mm_per_pt = 25.4 / 72.0 * 100.0; // 1:100
         let t = area_text(100.0, mm_per_pt, 1);
-        assert!(t.starts_with("面积 "), "{t}");
+        assert!(!t.contains("面积"), "面积文字不再带“面积”前缀：{t}");
         assert!(t.ends_with(" sqm"), "{t}");
         assert!(t.contains("0.12"), "{t}");
     }
@@ -526,7 +526,7 @@ mod standard_tests {
     fn area_text_gives_small_areas_more_decimals() {
         let t = area_text(17_000.0, 25.4 / 72.0, 2);
         assert!(!t.contains("0.00 sqm"), "{t}");
-        assert!(t.contains("面积"), "{t}");
+        assert!(t.ends_with(" sqm") && t.starts_with(char::is_numeric), "{t}");
     }
 
     #[test]

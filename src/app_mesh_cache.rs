@@ -427,6 +427,7 @@ impl PdfApp {
             let centroid = origin + crate::rot_in_page(size, self.rotation, c_local).to_vec2();
             self.paint_measure_area_text(
                 painter,
+                self.page_index,
                 centroid,
                 area_pt2,
                 label_off,
