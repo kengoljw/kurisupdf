@@ -1,6 +1,6 @@
 # 路线图
 
-状态：✅ 完成 / 🟡 部分 / ⬜ 未开始。历史推进过程见 `docs/decisions.md`。
+状态：✅ 完成 / 🟡 部分 / ⬜ 未开始。历史推进过程见 `docs/decisions.md`。设计文件（PSD/AI/SVG/EPS）导入路线见 [roadmap-vector-import.md](roadmap-vector-import.md)。
 
 ## 已完成
 
