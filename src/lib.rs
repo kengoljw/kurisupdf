@@ -25,5 +25,7 @@ pub mod snap;
 pub mod softrender;
 pub mod symbols;
 mod symbols_yq;
+pub mod docimport;
+pub mod textexport;
 pub mod textlayer;
 pub mod theme;
