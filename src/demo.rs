@@ -141,6 +141,8 @@ fn legend(app: &mut PdfApp, page: usize, pw: f32, ph: f32) {
                     a: p(x0, bot - 4.0),
                     b: p(x1, top + 4.0),
                     bulge: 0.0,
+                    start_anchor: kurisupdf::annotations::AnchorStyle::None,
+                    end_anchor: kurisupdf::annotations::AnchorStyle::Arrow,
                 },
                 ink.clone(),
             ),
@@ -351,6 +353,8 @@ fn plan(app: &mut PdfApp, page: usize, _pw: f32, ph: f32) {
             a: p(1160.0, 1180.0),
             b: p(1235.0, 920.0),
             bulge: 0.0,
+            start_anchor: kurisupdf::annotations::AnchorStyle::None,
+            end_anchor: kurisupdf::annotations::AnchorStyle::Arrow,
         },
         arrow,
     );

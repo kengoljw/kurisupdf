@@ -172,8 +172,8 @@ pub fn insert_blank_page(
         Object::Array(vec![
             0.into(),
             0.into(),
-            Object::Real(width_pt.max(1.0)),
-            Object::Real(height_pt.max(1.0)),
+            Object::from(width_pt.max(1.0)),
+            Object::from(height_pt.max(1.0)),
         ]),
     );
     page.set("Resources", Object::Dictionary(Dictionary::new()));
@@ -358,8 +358,8 @@ pub fn insert_image_page(doc: &mut Document, at: usize, img: &ImagePage) -> Res<
         Object::Array(vec![
             0.into(),
             0.into(),
-            Object::Real(img.page_w.max(1.0)),
-            Object::Real(img.page_h.max(1.0)),
+            Object::from(img.page_w.max(1.0)),
+            Object::from(img.page_h.max(1.0)),
         ]),
     );
     page.set("Resources", Object::Dictionary(resources));

@@ -217,6 +217,16 @@ fn safe_temp_stem(name: &str) -> String {
     if t.is_empty() { String::from("图片") } else { t.to_string() }
 }
 
+/// 生成单页空白 PDF 的字节（指定页面宽高，PDF 点）。
+pub(crate) fn build_blank_pdf_bytes(width_pt: f32, height_pt: f32) -> Result<Vec<u8>, String> {
+    let mut doc = lopdf::Document::with_version("1.7");
+    kurisupdf::pdfedit::insert_blank_page(&mut doc, 0, width_pt, height_pt)
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 impl PdfApp {
 
     /// 保存：内存里的页面改动写回原 PDF（先备份一次），再存标注侧车。
@@ -819,22 +829,36 @@ impl PdfApp {
         self.toast(format!("已用 {} 张图片新建标签页：{title}（未写磁盘，Ctrl+S 可另存）", pages.len()));
     }
 
-    /// 新建空白 PDF：内存里生成一页空白 PDF，作为新标签页打开（不写磁盘，Ctrl+S 另存）。
-    pub(crate) fn new_blank_pdf(&mut self, ctx: &egui::Context) {
-        let mut doc = lopdf::Document::with_version("1.7");
-        // A4 竖版 595×842pt
-        if let Err(e) = kurisupdf::pdfedit::insert_blank_page(&mut doc, 0, 595.0, 842.0) {
-            self.toast(format!("生成空白 PDF 失败：{e}"));
-            return;
-        }
-        let mut bytes = Vec::new();
-        if let Err(e) = doc.save_to(&mut bytes) {
-            self.toast(format!("生成内存 PDF 失败：{e}"));
-            return;
-        }
-        let title = "空白.pdf".to_string();
+    /// 新建空白 PDF：先弹出图幅/方向选择框；确认后内存生成一页空白 PDF 作为新标签页打开。
+    pub(crate) fn new_blank_pdf(&mut self, _ctx: &egui::Context) {
+        self.blank_pdf_dialog = Some(crate::BlankPdfDialog::default());
+    }
+
+    /// 按选定图幅/方向生成空白 PDF 并在新标签页打开（不写磁盘，Ctrl+S 另存）。
+    pub(crate) fn create_blank_pdf(
+        &mut self,
+        ctx: &egui::Context,
+        paper: crate::PaperSize,
+        landscape: bool,
+    ) {
+        let (w, h) = paper.size_pt(landscape);
+        let bytes = match build_blank_pdf_bytes(w, h) {
+            Ok(b) => b,
+            Err(e) => {
+                self.toast(format!("生成空白 PDF 失败：{e}"));
+                return;
+            }
+        };
+        let orient = if landscape { "横向" } else { "纵向" };
+        let title = format!("空白-{}-{orient}.pdf", paper.label());
         self.open_in_memory_tab(bytes, title.clone(), ctx);
-        self.toast(format!("已新建空白 PDF 标签页：{title}（未写磁盘，Ctrl+S 可另存）"));
+        self.toast(format!(
+            "已新建空白 PDF 标签页：{title}（{}×{}mm，{}×{}pt，未写磁盘，Ctrl+S 可另存）",
+            if landscape { paper.portrait_mm().1 } else { paper.portrait_mm().0 },
+            if landscape { paper.portrait_mm().0 } else { paper.portrait_mm().1 },
+            w.round(),
+            h.round()
+        ));
     }
 
     /// 新建 PDF（模板）：Word/PPT/Excel/DWG 模板转换为 PDF —— 当前为占位实现。

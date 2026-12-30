@@ -307,6 +307,13 @@ impl PdfApp {
             if annot_busy || self.annot.draft.is_some() || self.drag.is_some() {
                 ctx.request_repaint();
             }
+            let hover_len_allow = self.annot.tool == Tool::Select
+                && !over_ui
+                && self.annot.draft.is_none()
+                && self.drag.is_none()
+                && self.pick_list.is_none()
+                && self.text_editor.is_none();
+            self.update_hover_len(ctx, avail, interact_pos, hover_len_allow);
 
             if pan_delta.is_none()
                 && response.dragged_by(egui::PointerButton::Primary)
@@ -364,18 +371,14 @@ impl PdfApp {
             });
 
             self.draw_annotations(&painter, avail, mouse_pdf);
+            self.paint_hover_len_hint(&painter, avail);
             self.paint_pick_marks(&painter, avail);
 
             if let (Some((pg, a)), Some((hpage, hpt))) = (self.dim_first, mouse_pdf) {
                 if pg == hpage {
                     let style = self.annot.style.clone();
-                    let w = if style.screen_fixed {
-                        style.width
-                    } else {
-                        (style.width * self.scale).clamp(0.5, 24.0)
-                    };
                     self.paint_dimension_draft(
-                        &painter, pg, avail, a, hpt, &style, w,
+                        &painter, pg, avail, a, hpt, &style,
                         self.stroke_color(&style),
                     );
                 }

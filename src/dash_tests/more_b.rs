@@ -55,6 +55,16 @@
         }
     }
 
+    /// 属性悬浮窗默认贴在标注对象右上角（有空间时首选右上）。
+    #[test]
+    fn panel_defaults_to_shape_top_right() {
+        let shape = egui::Rect::from_min_size(egui::pos2(300.0, 120.0), egui::vec2(200.0, 100.0));
+        let (slot, p) = place_panel(vp(), shape, size(), 0);
+        assert_eq!(slot, 0);
+        assert!((p.x - (shape.right() + 10.0)).abs() < 0.01, "应贴对象右侧: {p:?}");
+        assert!((p.y - shape.top()).abs() < 0.01, "上沿应与对象对齐: {p:?}");
+    }
+
     /// 图形在窗口上方时优先放在下面（给拾色器留空间）。
     #[test]
     fn panel_leaves_room_for_color_picker() {

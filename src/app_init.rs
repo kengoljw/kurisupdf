@@ -21,6 +21,9 @@ impl PdfApp {
         }
         fonts::setup_chinese_fonts(&_cc.egui_ctx);
         // 记下显卡/驱动，卡顿日志里能看到。
+        if _cc.gl.is_some() {
+            crate::multiply_gl::set_gpu_enabled(true);
+        }
         if let Some(gl) = &_cc.gl {
             use eframe::glow::HasContext as _;
             let (r, v, ver) = unsafe {
@@ -145,6 +148,8 @@ impl PdfApp {
             props_rect: None,
             editor_rect: None,
             menu_rect: None,
+            hover_len_hint: None,
+            hover_len_hovered: None,
             show_pdf_annots: true,
             calib_first: None,
             scale_ref: None,
@@ -207,6 +212,7 @@ impl PdfApp {
             close_allowed: false,
             pwd_dialog: None,
             page_dialog: None,
+            blank_pdf_dialog: None,
             theme_applied: None,
             ui_scale: 1.0,
             ppp: 1.0,

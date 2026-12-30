@@ -3,7 +3,7 @@
 
 use crate::annotations;
 use crate::dash_param;
-use crate::paint_arrow_head;
+use crate::{paint_endpoint_marker, paint_line_endpoints};
 use crate::paint_dashed;
 use crate::cloud_bump;
 use crate::cloud_path;
@@ -18,10 +18,12 @@ use crate::fonts;
 use crate::label_leader;
 use crate::MM_TO_PT;
 use kurisupdf::annotations::{
-    pt_to_units, AnchorStyle, BlendMode, LineStyle,
+    pt_to_units, BlendMode, LineStyle,
     MeasureUnit, Pt, Shape, Style, SubSel, TextAlign, TextFont,
 };
 use kurisupdf::geometry;
+use crate::HoverLenHint;
+use crate::theme;
 
 impl PdfApp {
 
@@ -47,7 +49,7 @@ impl PdfApp {
                 add(annotations::dimension_line_mid(*p0, *p1, *gap));
             }
             // 控制点即页面坐标；二次曲线在控制多边形内，故包围盒安全
-            Shape::Polyline { points, bulges }
+            Shape::Polyline { points, bulges, .. }
             | Shape::Polygon { points, bulges }
             | Shape::MeasureArea { points, bulges } => {
                 for p in points {
@@ -78,7 +80,7 @@ impl PdfApp {
             }
             // 弧线边：控制点在外侧，弧线在控制多边形内，两者都要纳入
             Shape::Line { a: p0, b: p1, bulge }
-            | Shape::Arrow { a: p0, b: p1, bulge } => {
+            | Shape::Arrow { a: p0, b: p1, bulge, .. } => {
                 add(*p0);
                 add(*p1);
                 add(Shape::arc_ctrl(*p0, *p1, *bulge));
@@ -467,6 +469,14 @@ impl PdfApp {
         })
     }
 
+    /// 在描边色基础上取一个固定的附加透明度（面积预览底色/文字高亮），并与整体不透明度相乘。
+    /// 不能直接拿 `stroke_color` 的预乘通道再 from_rgba_unmultiplied，否则会二次压暗/丢失透明度。
+    pub(crate) fn color_with_base_alpha(&self, style: &Style, base_alpha: u8) -> egui::Color32 {
+        let [r, g, b, _] = self.stroke_color(style).to_srgba_unmultiplied();
+        let a = ((base_alpha as u16 * style.opacity as u16) / 255) as u8;
+        egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+    }
+
     pub(crate) fn paint_shape(
         &self,
         painter: &egui::Painter,
@@ -601,7 +611,7 @@ impl PdfApp {
                     }
                 }
             }
-            Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+            Shape::Line { a, b, bulge } => {
                 let mut pts: Vec<egui::Pos2> = Vec::with_capacity(Shape::ARC_SAMPLES + 1);
                 Shape::for_each_arc_pt(*a, *b, *bulge, |p| {
                     if let Some(sp) = conv(p) {
@@ -609,12 +619,7 @@ impl PdfApp {
                     }
                 });
                 paint_path(pts, false);
-                if matches!(shape, Shape::Arrow { .. }) {
-                    if let (Some(sa), Some(sb)) = (conv(*a), conv(*b)) {
-                        paint_arrow_head(painter, sa, sb, stroke);
-                    }
-                }
-                if style.show_measure && matches!(shape, Shape::Line { .. }) {
+                if style.show_measure {
                     self.paint_measure_len(
                         painter,
                         page,
@@ -626,7 +631,18 @@ impl PdfApp {
                     );
                 }
             }
-            Shape::Polyline { .. } => {
+            Shape::Arrow { a, b, bulge, start_anchor, end_anchor } => {
+                let mut pts: Vec<egui::Pos2> = Vec::with_capacity(Shape::ARC_SAMPLES + 1);
+                Shape::for_each_arc_pt(*a, *b, *bulge, |p| {
+                    if let Some(sp) = conv(p) {
+                        pts.push(sp);
+                    }
+                });
+                let pts = dedup_pos(pts);
+                paint_path(pts.clone(), false);
+                paint_line_endpoints(painter, &pts, *start_anchor, *end_anchor, stroke);
+            }
+            Shape::Polyline { start_anchor, end_anchor, .. } => {
                 let mut screen: Vec<egui::Pos2> = Vec::new();
                 for i in 0..shape.edge_count() {
                     if let Some((a, b, bulge)) = shape.edge(i) {
@@ -637,9 +653,11 @@ impl PdfApp {
                         });
                     }
                 }
-                paint_path(dedup_pos(screen), false);
+                let screen = dedup_pos(screen);
+                paint_path(screen.clone(), false);
+                paint_line_endpoints(painter, &screen, *start_anchor, *end_anchor, stroke);
                 if style.show_measure {
-                    if let Shape::Polyline { points, bulges } = shape {
+                    if let Shape::Polyline { points, bulges, .. } = shape {
                         if points.len() >= 2 {
                             self.paint_measure_len(
                                 painter, page, avail, points, bulges, style, label_off,
@@ -709,21 +727,7 @@ impl PdfApp {
                     };
                     let elbow = leader[leader.len() - 2];
                     paint_path(leader, false);
-                    match style.label_anchor {
-                        AnchorStyle::None => {}
-                        AnchorStyle::Dot => {
-                            painter.circle_filled(sa, (w * 1.6).max(2.5), color);
-                        }
-                        AnchorStyle::Square => {
-                            let r = (w * 1.6).max(2.5);
-                            painter.rect_filled(
-                                egui::Rect::from_center_size(sa, egui::vec2(r * 2.0, r * 2.0)),
-                                0.0,
-                                color,
-                            );
-                        }
-                        AnchorStyle::Arrow => paint_arrow_head(painter, elbow, sa, stroke),
-                    }
+                    paint_endpoint_marker(painter, elbow, sa, style.label_anchor, stroke);
                     let box_fill = self
                         .fill_color(style)
                         .unwrap_or(egui::Color32::from_white_alpha(235));
@@ -816,7 +820,7 @@ impl PdfApp {
                 self.paint_measure_area(painter, page, avail, points, bulges, style, label_off);
             }
             Shape::Dimension { a, b, gap } => {
-                self.paint_dimension(painter, page, avail, *a, *b, *gap, style, w, color);
+                self.paint_dimension(painter, page, avail, *a, *b, *gap, style, color);
             }
             Shape::Angle { a, b, c } => {
                 self.paint_angle(painter, page, avail, *a, *b, *c, style, w, color);
@@ -838,12 +842,7 @@ impl PdfApp {
                     let r = egui::Rect::from_two_pos(sa, sb);
                     match kind {
                         annotations::TextMarkKind::Highlight => {
-                            let c = egui::Color32::from_rgba_unmultiplied(
-                                color.r(),
-                                color.g(),
-                                color.b(),
-                                (style.opacity as u32 * 110 / 255) as u8,
-                            );
+                            let c = self.color_with_base_alpha(style, 110);
                             painter.rect_filled(r, 0.0, c);
                         }
                         annotations::TextMarkKind::Strikeout => {
@@ -1066,29 +1065,38 @@ impl PdfApp {
     ) {
         let Some(fc) = self.fill_color(style) else { return };
 
-        // 正片叠底：填充网格 UV 贴到页面位图，epaint 用「纹理 × 顶点色」实现逐像素相乘。
-        if style.fill_blend == BlendMode::Multiply {
+        // 正片叠底：整体叠加或填充叠加为多重时，填充网格 UV 贴到页面位图，
+        // epaint 用「纹理 × 顶点色」实现逐像素相乘。
+        if style.blend == BlendMode::Multiply || style.fill_blend == BlendMode::Multiply {
+            // 真实窗口走 GL 回调：正片叠底直接作用于当前帧缓冲，页面内容与之前的标注都参与相乘。
+            if crate::multiply_gl::gpu_enabled() {
+                if let Some(shape) = crate::multiply_gl::multiply_fill_shape(
+                    painter,
+                    poly,
+                    fc,
+                    style.fill_even_odd,
+                ) {
+                    painter.add(shape);
+                    return;
+                }
+            }
+            // 无 GL 的离屏渲染/测试：用页面纹理采样近似（只能乘页面位图）。
             if let (Some(page_rect), Some(tex)) =
                 (
                     self.page_screen_rect(page, avail),
                     self.page_textures.get(&(self.draw_view, page)),
                 )
             {
-                if tex.width_px == self.page_width_px(page) {
-                    if let Some(id) = tex.single_tex_id() {
-                    let size = page_rect.size().max(egui::vec2(1.0, 1.0));
-                    if let Some(mesh) =
-                        geometry::fill_mesh_uv(poly, fc, style.fill_even_odd, id, |p| {
-                            egui::pos2(
-                                (p.x - page_rect.left()) / size.x,
-                                (p.y - page_rect.top()) / size.y,
-                            )
-                        })
-                    {
-                        painter.add(egui::Shape::mesh(mesh));
-                        return;
-                    }
-                    }
+                if self.paint_fill_multiply(
+                    painter,
+                    page,
+                    page_rect,
+                    tex,
+                    poly,
+                    fc,
+                    style.fill_even_odd,
+                ) {
+                    return;
                 }
             }
         }
@@ -1096,6 +1104,76 @@ impl PdfApp {
         if let Some(mesh) = geometry::fill_mesh(poly, fc, style.fill_even_odd) {
             painter.add(egui::Shape::mesh(mesh));
         }
+    }
+
+    /// 正片叠底填充：页面纹理可能是流式渲染的多条横条（或单张整页），按横条分别贴图并裁剪；
+    /// UV 用未旋转页面坐标计算，90°/270° 视图旋转时也能对齐。
+    #[allow(clippy::too_many_arguments)]
+    fn paint_fill_multiply(
+        &self,
+        painter: &egui::Painter,
+        page: usize,
+        page_rect: egui::Rect,
+        tex: &crate::doc_state::PageTex,
+        poly: &[egui::Pos2],
+        color: egui::Color32,
+        even_odd: bool,
+    ) -> bool {
+        let Some(base) = geometry::fill_mesh(poly, color, even_odd) else {
+            return false;
+        };
+        if base.vertices.is_empty() || tex.strips.is_empty() {
+            return false;
+        }
+        let Some((w_pt, h_pt)) = self.page_dims.get(page).copied() else {
+            return false;
+        };
+        let unrot = egui::vec2(w_pt * self.scale, h_pt * self.scale).max(egui::vec2(1.0, 1.0));
+        let total_h = tex.height_px.max(1) as f32;
+        let clip_outer = painter.clip_rect();
+        let mut drew = false;
+        for s in &tex.strips {
+            let sv0 = (s.y as f32 / total_h).clamp(0.0, 1.0);
+            let sv1 = ((s.y + s.h) as f32 / total_h).clamp(0.0, 1.0);
+            if sv1 <= sv0 {
+                continue;
+            }
+            // 横条在未旋转页面里是 y 方向的一段，旋转后仍是轴对齐矩形（0/180 横向、90/270 竖向）。
+            let y0 = sv0 * unrot.y;
+            let y1 = sv1 * unrot.y;
+            let mut rmin = egui::pos2(f32::INFINITY, f32::INFINITY);
+            let mut rmax = egui::pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for c in [
+                egui::pos2(0.0, y0),
+                egui::pos2(unrot.x, y0),
+                egui::pos2(unrot.x, y1),
+                egui::pos2(0.0, y1),
+            ] {
+                let p = page_rect.min + crate::rot_in_page(unrot, self.rotation, c).to_vec2();
+                rmin = rmin.min(p);
+                rmax = rmax.max(p);
+            }
+            let clip = clip_outer.intersect(egui::Rect::from_min_max(rmin, rmax));
+            if clip.width() <= 0.0 || clip.height() <= 0.0 {
+                continue;
+            }
+            let mut mesh = base.clone();
+            mesh.texture_id = s.tex.id();
+            for v in &mut mesh.vertices {
+                let local_unrot = crate::unrot_in_page(
+                    unrot,
+                    self.rotation,
+                    v.pos - page_rect.min.to_vec2(),
+                );
+                let u = (local_unrot.x / unrot.x).clamp(0.0, 1.0);
+                let v_full = (local_unrot.y / unrot.y).clamp(0.0, 1.0);
+                let v_local = ((v_full - sv0) / (sv1 - sv0)).clamp(0.0, 1.0);
+                v.uv = egui::pos2(u, v_local);
+            }
+            painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+            drew = true;
+        }
+        drew
     }
 
     /// 长度数字：毫米取整不带单位，或米一位小数带 m（建筑制图尺寸数字不带 L= 前缀）。
@@ -1118,6 +1196,7 @@ impl PdfApp {
         sa: egui::Pos2,
         sb: egui::Pos2,
         side_n: egui::Vec2,
+        offset_mm: f32,
         value: &str,
         color: egui::Color32,
         stroke: egui::Stroke,
@@ -1130,7 +1209,8 @@ impl PdfApp {
         } else {
             egui::vec2(0.0, -1.0)
         };
-        let dist = mm(dimstd::DIM_LINE_GAP_MM);
+        // 按规范：尺寸线距被标注线段不小于 10mm；旧项目里的 8mm 也按规范渲染。
+        let dist = mm(offset_mm.clamp(dimstd::DIM_LINE_MIN_MM, dimstd::DIM_LINE_MAX_MM));
         let da = sa + side * dist;
         let db = sb + side * dist;
         self.paint_dim_core(
@@ -1231,6 +1311,158 @@ impl PdfApp {
         });
     }
 
+    /// 鼠标悬停在折线/线段上时更新总长浮签（3 秒后自动消失；离开线段立即收起）。
+    pub(crate) fn update_hover_len(
+        &mut self,
+        ctx: &egui::Context,
+        avail: egui::Rect,
+        pointer: Option<egui::Pos2>,
+        allow: bool,
+    ) {
+        let now = std::time::Instant::now();
+        self.update_hover_len_at(avail, pointer, now, allow);
+        if let Some(h) = &self.hover_len_hint {
+            let ttl = std::time::Duration::from_secs(3);
+            let elapsed = now.saturating_duration_since(h.entered);
+            if elapsed < ttl {
+                ctx.request_repaint_after(ttl - elapsed);
+            }
+        }
+    }
+
+    pub(crate) fn update_hover_len_at(
+        &mut self,
+        avail: egui::Rect,
+        pointer: Option<egui::Pos2>,
+        now: std::time::Instant,
+        allow: bool,
+    ) {
+        fn pt_seg_dist(a: Pt, b: Pt, p: Pt) -> f32 {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let len2 = dx * dx + dy * dy;
+            if len2 < 1e-12 {
+                return a.dist(&p);
+            }
+            let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+            a.lerp(&b, t).dist(&p)
+        }
+        if !allow {
+            self.hover_len_hint = None;
+            self.hover_len_hovered = None;
+            return;
+        }
+        let Some(pos) = pointer.filter(|p| avail.contains(*p)) else {
+            self.hover_len_hint = None;
+            self.hover_len_hovered = None;
+            return;
+        };
+        let Some(page) = self.page_at_screen(pos, avail) else {
+            self.hover_len_hint = None;
+            self.hover_len_hovered = None;
+            return;
+        };
+        let Some(pt) = self.screen_to_pdf(page, pos, avail) else {
+            self.hover_len_hint = None;
+            self.hover_len_hovered = None;
+            return;
+        };
+        let tol = 6.0 / self.scale.max(0.05);
+        let mut hit: Option<(u64, String)> = None;
+        for a in self.annot.items.iter().rev() {
+            if a.page != page || !a.visible || (a.from_pdf && !self.show_pdf_annots) {
+                continue;
+            }
+            let has_len = matches!(
+                a.shape,
+                Shape::Polyline { .. }
+                    | Shape::MeasureLen { .. }
+                    | Shape::Line { .. }
+                    | Shape::Arrow { .. }
+            );
+            if !has_len {
+                continue;
+            }
+            let local = if a.rot != 0.0 {
+                annotations::rotate_pt(pt, a.center(), -a.rot)
+            } else {
+                pt
+            };
+            let near = match &a.shape {
+                Shape::Polyline { .. } => (0..a.shape.edge_count()).any(|i| {
+                    a.shape
+                        .dist_to_edge(i, local)
+                        .map(|d| d <= tol)
+                        .unwrap_or(false)
+                }),
+                Shape::MeasureLen { points } => points
+                    .windows(2)
+                    .any(|w| pt_seg_dist(w[0], w[1], local) <= tol),
+                Shape::Line { a: p0, b: p1, bulge }
+                | Shape::Arrow { a: p0, b: p1, bulge, .. } => Shape::sample_arc(*p0, *p1, *bulge)
+                    .windows(2)
+                    .any(|w| pt_seg_dist(w[0], w[1], local) <= tol),
+                _ => false,
+            };
+            if near {
+                if let Some(total) = annotations::shape_length_pt(&a.shape) {
+                    hit = Some((a.id, self.length_number(total, &a.style)));
+                }
+                break;
+            }
+        }
+        match hit {
+            Some((id, text)) => {
+                if self.hover_len_hovered != Some(id) {
+                    self.hover_len_hovered = Some(id);
+                    self.hover_len_hint = Some(HoverLenHint {
+                        text,
+                        pos,
+                        entered: now,
+                    });
+                } else if let Some(h) = self.hover_len_hint.as_mut() {
+                    if now.saturating_duration_since(h.entered) < std::time::Duration::from_secs(3) {
+                        h.pos = pos;
+                        h.text = text;
+                    } else {
+                        self.hover_len_hint = None;
+                    }
+                }
+            }
+            None => {
+                self.hover_len_hint = None;
+                self.hover_len_hovered = None;
+            }
+        }
+    }
+
+    /// 总长浮签：画在鼠标旁，3 秒后不画（状态由 update_hover_len 清掉）。
+    pub(crate) fn paint_hover_len_hint(&self, painter: &egui::Painter, avail: egui::Rect) {
+        let Some(h) = &self.hover_len_hint else {
+            return;
+        };
+        if h.entered.elapsed() >= std::time::Duration::from_secs(3) {
+            return;
+        }
+        let dark = self.theme_dark;
+        let text = format!("总长 {}", h.text);
+        let font = egui::FontId::proportional(12.0);
+        let galley = painter.layout_no_wrap(text, font, theme::hint_text(dark));
+        let pad = egui::vec2(8.0, 4.0);
+        let size = galley.size() + pad * 2.0;
+        let mut pos = h.pos + egui::vec2(14.0, 16.0);
+        pos.x = pos.x.min(avail.right() - size.x - 6.0).max(avail.left() + 6.0);
+        pos.y = pos.y.min(avail.bottom() - size.y - 6.0).max(avail.top() + 6.0);
+        let rect = egui::Rect::from_min_size(pos, size);
+        painter.rect_filled(rect, 5.0, theme::hint_bg(dark));
+        painter.rect_stroke(
+            rect,
+            5.0,
+            egui::Stroke::new(1.0, theme::hint_border(dark)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.min + pad, galley, theme::hint_text(dark));
+    }
+
     /// 折线/测长长度标注按建筑制图标准画成分段尺寸：每段尺寸线（界线+45°斜线+数字），总长不上图。
     pub(crate) fn paint_measure_len(
         &self,
@@ -1248,15 +1480,15 @@ impl PdfApp {
             return;
         }
         let color = self.stroke_color(style);
-        let w = if style.screen_fixed {
-            style.width
-        } else {
-            (style.width * self.scale).clamp(0.5, 24.0)
-        };
-        let stroke = egui::Stroke::new(w, color);
-        let thin = egui::Stroke::new((w * 0.6).max(0.6), color);
+        // 尺寸标注的比例只服从图幅（按图幅推荐字高取线宽），不随被标注折线自身的线宽变化。
+        let (dim_w, thin_w) = self.dim_stroke_widths(page);
+        let stroke = egui::Stroke::new(dim_w, color);
+        let thin = egui::Stroke::new(thin_w, color);
         let px = self.sheet_text_px(page);
         let font = egui::FontId::new(px, self.text_family(style));
+        // 整条折线统一选“等距偏移后长度变长的一侧”（折线弯道外侧）画尺寸线，
+        // 避免按行进方向固定的左侧法线在某些绘制方向下落到内侧。
+        let side = longer_offset_side(&pts);
 
         for i in 0..points.len().saturating_sub(1) {
             let a = points[i];
@@ -1273,17 +1505,17 @@ impl PdfApp {
             let (Some(sa), Some(sb)) = (conv(a), conv(b)) else {
                 continue;
             };
-            // 沿绘图行进方向取左侧法线：整条折线所有分段尺寸线在同一侧（同一 offset 方向），
-            // 不随“向右/向上”规范化翻转而内外跳。数字仍由 paint_dim_core 统一横竖取向。
+            // 取整条折线选定那一侧的法线（以屏幕左侧法线为基准，乘以 side 正负）。
             let dir = (sb - sa) / (sb - sa).length().max(1e-6);
-            let nrm = egui::vec2(dir.y, -dir.x);
-            // 长度显示用“L”前缀（与半径“R=”一致），数值随单位（毫米取整 / 米一位小数 + m）
-            let value = format!("L {}", self.length_number(len_pt, style));
+            let nrm = egui::vec2(dir.y, -dir.x) * side;
+            // 尺寸数字不带前缀；数值随单位（毫米取整 / 米一位小数 + m）
+            let value = self.length_number(len_pt, style);
             self.paint_standard_dim(
                 painter,
                 sa,
                 sb,
                 nrm,
+                style.dim_offset_mm,
                 &value,
                 color,
                 stroke,
@@ -1338,7 +1570,7 @@ impl PdfApp {
             (style.width * self.scale).clamp(0.5, 24.0),
             color,
         );
-        let fill_color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40);
+        let fill_color = self.color_with_base_alpha(style, 40);
         if let Some(mesh) = geometry::fill_mesh(&pts, fill_color, false) {
             painter.add(egui::Shape::mesh(mesh));
         }
@@ -1366,7 +1598,7 @@ impl PdfApp {
         color: egui::Color32,
     ) {
         let t = annotations::area_text(area_pt2, self.annot.scale.mm_per_pt, style.decimals);
-        let text_color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 255);
+        let text_color = color;
         let px = self.sheet_text_px(page);
         // label_off 存 PDF 坐标（y 向上），屏幕 y 向下，纵向取反。
         let centroid = centroid + egui::vec2(label_off.x * self.scale, -label_off.y * self.scale);
@@ -1408,7 +1640,6 @@ impl PdfApp {
         b: Pt,
         gap: f32,
         style: &Style,
-        w: f32,
         color: egui::Color32,
     ) {
         let (Some(sa), Some(sb)) = (
@@ -1417,8 +1648,9 @@ impl PdfApp {
         ) else {
             return;
         };
-        let stroke = egui::Stroke::new(w, color);
-        let thin = egui::Stroke::new((w * 0.6).max(0.6), color);
+        let (dim_w, thin_w) = self.dim_stroke_widths(page);
+        let stroke = egui::Stroke::new(dim_w, color);
+        let thin = egui::Stroke::new(thin_w, color);
         let raw = sb - sa;
         let len = raw.length();
         if len < 1e-4 {
@@ -1427,6 +1659,13 @@ impl PdfApp {
         let rdir = raw / len;
         // PDF 坐标 y 向上：(-dy, dx) 转到屏幕坐标（y 向下）为 (dir.y, -dir.x)
         let pdf_n = egui::vec2(rdir.y, -rdir.x);
+        // 独立尺寸标注也遵守 GB/T 50001：尺寸线距被标注线段不小于 10mm（保持原侧向）。
+        let min_gap = dimstd::DIM_LINE_MIN_MM * MM_TO_PT;
+        let gap = if gap.abs() < min_gap {
+            min_gap.copysign(gap)
+        } else {
+            gap
+        };
         let off = gap * self.scale;
         let da = sa + pdf_n * off;
         let db = sb + pdf_n * off;
@@ -1472,7 +1711,6 @@ impl PdfApp {
         a: Pt,
         b: Pt,
         style: &Style,
-        w: f32,
         color: egui::Color32,
     ) {
         self.paint_dimension(
@@ -1483,7 +1721,6 @@ impl PdfApp {
             b,
             dimstd::DIM_LINE_GAP_MM * MM_TO_PT,
             style,
-            w,
             color,
         );
     }
@@ -1706,11 +1943,74 @@ impl PdfApp {
         (self.sheet_text_mm(page) * MM_TO_PT * self.scale).clamp(7.0, 96.0)
     }
 
+    /// 尺寸标注线宽（中粗线, 细线），按图幅推荐字高的 GB 比例取屏幕像素：
+    /// 只服从图幅/缩放，不随被标注图形自身的“线宽”滑竿变化。
+    pub(crate) fn dim_stroke_widths(&self, page: usize) -> (f32, f32) {
+        let px = self.sheet_text_px(page);
+        let thick = (px * 0.14).clamp(0.9, 8.0);
+        let thin = (px * 0.07).clamp(0.6, 6.0);
+        (thick, thin)
+    }
+
     pub(crate) fn font_px(&self, style: &Style) -> f32 {
         if style.screen_fixed {
             style.font_size
         } else {
             (style.font_size * self.scale).clamp(6.0, 72.0)
         }
+    }
+}
+
+/// 折线沿某侧法线等距偏移 d=1 后的总长（屏幕坐标；长度与偏移距离成正比）。
+fn offset_polyline_len(pts: &[egui::Pos2], side: f32) -> f32 {
+    let d = 1.0f32;
+    let mut segs: Vec<(egui::Pos2, egui::Pos2, egui::Vec2)> = Vec::new();
+    for w in pts.windows(2) {
+        let v = w[1] - w[0];
+        let len = v.length();
+        if len < 1e-6 {
+            continue;
+        }
+        let dir = v / len;
+        let n = egui::vec2(dir.y, -dir.x) * side;
+        segs.push((w[0], w[1], n));
+    }
+    if segs.is_empty() {
+        return 0.0;
+    }
+    let start = segs[0].0 + segs[0].2 * d;
+    let end = segs[segs.len() - 1].1 + segs[segs.len() - 1].2 * d;
+    let mut total = 0.0f32;
+    let mut prev = start;
+    for i in 0..segs.len().saturating_sub(1) {
+        let (p0, p1, n0) = segs[i];
+        let (q0, q1, n1) = segs[i + 1];
+        let a = p0 + n0 * d;
+        let b = q0 + n1 * d;
+        let dir0 = p1 - p0;
+        let dir1 = q1 - q0;
+        let denom = dir0.x * dir1.y - dir0.y * dir1.x;
+        let joint = if denom.abs() < 1e-4 {
+            b
+        } else {
+            let diff = b - a;
+            let t = (diff.x * dir1.y - diff.y * dir1.x) / denom;
+            a + dir0 * t
+        };
+        total += prev.distance(joint);
+        prev = joint;
+    }
+    total += prev.distance(end);
+    total
+}
+
+/// 比较折线向两侧等距偏移后的总长，返回更长一侧（+1=屏幕左侧法线，-1=右侧）；并列时取左侧。
+fn longer_offset_side(pts: &[egui::Pos2]) -> f32 {
+    let left = offset_polyline_len(pts, 1.0);
+    let right = offset_polyline_len(pts, -1.0);
+    if right > left + 1e-4 {
+        -1.0
+    } else {
+        1.0
     }
 }

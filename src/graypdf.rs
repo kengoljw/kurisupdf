@@ -149,7 +149,7 @@ fn gray_operator(op: &Operation) -> Option<Operation> {
         .operands
         .iter()
         .map(|o| match o {
-            Object::Real(v) => Some(*v),
+            Object::Real(v) => Some(*v as f32),
             Object::Integer(v) => Some(*v as f32),
             _ => None,
         })
@@ -157,7 +157,7 @@ fn gray_operator(op: &Operation) -> Option<Operation> {
     let make = |name: &str, v: f32| {
         Some(Operation::new(
             name,
-            vec![Object::Real((v.clamp(0.0, 1.0) * 10000.0).round() / 10000.0)],
+            vec![Object::from((v.clamp(0.0, 1.0) * 10000.0).round() / 10000.0)],
         ))
     };
     match op.operator.as_str() {
@@ -492,7 +492,7 @@ mod tests {
 
     fn num(o: &Object) -> f32 {
         match o {
-            Object::Real(v) => *v,
+            Object::Real(v) => *v as f32,
             Object::Integer(v) => *v as f32,
             _ => panic!("不是数字：{o:?}"),
         }

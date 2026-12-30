@@ -304,6 +304,8 @@
             props_rect: None,
             editor_rect: None,
             menu_rect: None,
+            hover_len_hint: None,
+            hover_len_hovered: None,
             show_pdf_annots: true,
             calib_first: None,
             scale_ref: None,
@@ -344,6 +346,7 @@
             close_allowed: false,
             pwd_dialog: None,
             page_dialog: None,
+            blank_pdf_dialog: None,
             theme_applied: None,
             ui_scale: 1.0,
             ppp: 1.0,
@@ -522,7 +525,7 @@
         app.finish_multi_point();
         let poly = app.annot.items.last().expect("应生成一条折线");
         match &poly.shape {
-            Shape::Polyline { points, bulges } => {
+            Shape::Polyline { points, bulges, .. } => {
                 assert_eq!(points.len(), 2, "末尾重合点应被去掉: {points:?}");
                 assert!(bulges.len() <= points.len());
             }
@@ -1716,8 +1719,8 @@
         walk(&out.shapes, &mut texts);
         out.textures_delta.clear();
         assert!(
-            texts.iter().any(|t| t == "L 71"),
-            "应画出长度数字 L 71，实际 {texts:?}"
+            texts.iter().any(|t| t == "71"),
+            "应画出长度数字 71（不带 L 前缀），实际 {texts:?}"
         );
     }
 
@@ -2081,7 +2084,7 @@
     #[test]
     fn props_panel_height_tracks_extra_rows() {
         let base = props_panel_height(false, false);
-        assert_eq!(base, 230.0, "颜色/线宽/不透明/字号/旋转/图层/底部命令按钮");
+        assert_eq!(base, 230.0, "线宽/不透明/旋转/底部命令按钮（含图层图标）");
         assert_eq!(props_panel_height(true, false) - base, 76.0, "文字/标签行");
         assert_eq!(props_panel_height(false, true) - base, 20.0, "只读/多选小字");
     }
@@ -2304,6 +2307,12 @@
         style.fill = Some([1, 2, 3]);
         style.fill_blend = kurisupdf::annotations::BlendMode::Multiply;
         assert!(!crate::app_mesh_cache::cacheable_shape(&poly, &style));
+        style.fill_blend = kurisupdf::annotations::BlendMode::Normal;
+        style.blend = kurisupdf::annotations::BlendMode::Multiply;
+        assert!(
+            !crate::app_mesh_cache::cacheable_shape(&poly, &style),
+            "通用叠加=多重时填充也要走页面纹理真混合，不能走纯色缓存"
+        );
     }
 
     /// 打开文件后按图幅规范化标注/符号显示大小（GB/T 50001 推荐字高）。

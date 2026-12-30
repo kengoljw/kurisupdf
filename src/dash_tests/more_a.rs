@@ -183,6 +183,152 @@
         assert_eq!(app.mesh_cache.borrow().len(), 1);
     }
 
+    /// 叠加模式“多重”：流式渲染的页面会有多条纹理横条，必须逐条贴图并裁剪，
+    /// 不能因为不是单张纹理就退回普通纯色填充。
+    #[test]
+    fn multiply_fill_samples_multi_strip_page_texture() {
+        let ctx = egui::Context::default();
+        crate::fonts::setup_chinese_fonts(&ctx);
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 400.0)];
+        app.dims_known = vec![true];
+        app.scale = 1.0;
+        app.offset = egui::Vec2::ZERO;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 400.0));
+        let top_tex = ctx.load_texture(
+            "strip-top",
+            egui::ColorImage::filled([400, 200], egui::Color32::from_rgb(255, 0, 0)),
+            egui::TextureOptions::LINEAR,
+        );
+        let bottom_tex = ctx.load_texture(
+            "strip-bottom",
+            egui::ColorImage::filled([400, 200], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        app.page_textures.insert(
+            (0, 0),
+            crate::doc_state::PageTex {
+                width_px: 400,
+                height_px: 400,
+                strips: vec![
+                    crate::doc_state::StripTex {
+                        tex: top_tex,
+                        y: 0,
+                        h: 200,
+                    },
+                    crate::doc_state::StripTex {
+                        tex: bottom_tex,
+                        y: 200,
+                        h: 200,
+                    },
+                ],
+                color: None,
+            },
+        );
+        let mut style = Style::default();
+        style.fill = Some([128, 128, 128]);
+        style.fill_alpha = 255;
+        style.set_blend(kurisupdf::annotations::BlendMode::Multiply);
+        app.annot.add(
+            0,
+            Shape::polygon(vec![
+                Pt::new(10.0, 390.0),
+                Pt::new(390.0, 390.0),
+                Pt::new(390.0, 10.0),
+                Pt::new(10.0, 10.0),
+            ]),
+            style,
+        );
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 400.0));
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(avail);
+        let mut soft = kurisupdf::softrender::Textures::new();
+        let mut canvas = None;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let p = ui.painter().with_clip_rect(avail);
+                app.draw_annotations(&p, avail, None);
+            });
+            canvas = Some(kurisupdf::softrender::render(&ctx, &out, &mut soft, 2));
+            out.textures_delta.clear();
+        }
+        let img = canvas.unwrap().image();
+        let top = img.get_pixel(200, 100);
+        let bottom = img.get_pixel(200, 300);
+        // 上半页红底 × 灰色填充 = 暗红；若退回普通填充会是纯灰。
+        assert!(
+            top[0] > 100 && top[1] < 40 && top[2] < 40,
+            "多重填充没有与页面纹理相乘（上半页应为暗红）：{top:?}"
+        );
+        // 下半页白底 × 灰色填充 = 灰。
+        assert!(
+            (bottom[0] as i32 - 128).abs() <= 12
+                && (bottom[1] as i32 - 128).abs() <= 12
+                && (bottom[2] as i32 - 128).abs() <= 12,
+            "下半页白底多重后应保持灰色：{bottom:?}"
+        );
+    }
+
+    /// 不透明度必须覆盖整个面积显示：opacity=0 时面积文字和淡填充都要消失（多边形与测面积都测）。
+    #[test]
+    fn opacity_zero_hides_area_overlay_and_text() {
+        let pts = vec![
+            Pt::new(100.0, 100.0),
+            Pt::new(300.0, 100.0),
+            Pt::new(300.0, 300.0),
+            Pt::new(100.0, 300.0),
+        ];
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 400.0));
+        let shapes = [
+            (
+                "多边形显示面积",
+                Shape::Polygon {
+                    points: pts.clone(),
+                    bulges: vec![0.0; 4],
+                },
+                true,
+            ),
+            ("测面积对象", Shape::measure_area(pts), false),
+        ];
+        for (name, shape, show_measure) in shapes {
+            let mut center_pixels = Vec::new();
+            for opacity in [0u8, 255u8] {
+                let mut app = test_app();
+                app.page_dims = vec![(400.0, 400.0)];
+                app.dims_known = vec![true];
+                app.scale = 1.0;
+                let mut style = Style::default();
+                style.fill = Some([40, 60, 200]);
+                style.fill_alpha = 255;
+                style.show_measure = show_measure;
+                style.opacity = opacity;
+                app.annot.add(0, shape.clone(), style);
+                let img = offscreen([400.0, 400.0], |ui| {
+                    let p = ui.painter().with_clip_rect(avail);
+                    app.draw_annotations(&p, avail, None);
+                })
+                .image();
+                // 选一个落在面积文字/填充里的中心像素，并和空白角落比较。
+                let corner = img.get_pixel(2, 2);
+                let center = img.get_pixel(200, 200);
+                if opacity == 0 {
+                    assert_eq!(
+                        *center, *corner,
+                        "{name}: 不透明度 0% 时面积文字/填充不应还显示：center={center:?}, bg={corner:?}"
+                    );
+                } else {
+                    assert_ne!(
+                        *center, *corner,
+                        "{name}: 不透明度 100% 时应画出面积文字/填充"
+                    );
+                }
+                center_pixels.push(*center);
+            }
+            assert_ne!(center_pixels[0], center_pixels[1]);
+        }
+    }
+
     // 离屏光栅化：纯 CPU，不开窗口、不依赖显卡驱动
 
     /// 跑 3 帧后用 softrender（纯 CPU）光栅化最后一帧，字体/主题/面板位置才稳定。
@@ -304,6 +450,545 @@
             .map(|p| [p[0], p[1], p[2]])
             .collect::<std::collections::HashSet<_>>();
         assert!(distinct.len() > 40, "面板/浮条几乎没画东西：{} 种颜色", distinct.len());
+    }
+
+    /// 属性面板各行“说明 / 数字框 / 滑竿”三列对齐；叠加/填充规则/端点都做成底栏图标；总长不在面板里。
+    #[test]
+    fn props_numeric_rows_align_columns_and_layer_is_icon() {
+        for name in ["layer", "blend"] {
+            assert!(icons::exists(name), "底栏命令图标 {name} 应能解析");
+        }
+        let mut app = props_demo_app(Shape::polyline(vec![
+            Pt::new(100.0, 220.0),
+            Pt::new(300.0, 260.0),
+            Pt::new(240.0, 320.0),
+        ]));
+        app.page_dims = vec![(400.0, 400.0)];
+        app.scale = 1.0;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 60.0), egui::vec2(900.0, 600.0));
+        app.pointer_pos = Some(egui::pos2(450.0, 300.0));
+        app.annot.style.show_measure = true;
+        let ctx = egui::Context::default();
+        crate::fonts::setup_chinese_fonts(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect =
+            Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)));
+        raw.events.push(egui::Event::PointerMoved(app.pointer_pos.unwrap()));
+        let mut labels: Vec<(String, egui::Pos2)> = Vec::new();
+        let mut boxes: Vec<egui::Rect> = Vec::new();
+        let mut rails: Vec<egui::Rect> = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                app.props_window(ui.ctx());
+            });
+            fn go(
+                shape: &egui::Shape,
+                labels: &mut Vec<(String, egui::Pos2)>,
+                boxes: &mut Vec<egui::Rect>,
+                rails: &mut Vec<egui::Rect>,
+            ) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        labels.push((t.galley.job.text.clone(), t.pos));
+                    }
+                    egui::Shape::Rect(r) if (r.rect.height() - 20.0).abs() < 2.0 => {
+                        boxes.push(r.rect);
+                    }
+                    egui::Shape::Rect(r) if r.rect.height() <= 8.0 && r.rect.width() > 20.0 => {
+                        rails.push(r.rect);
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            go(s, labels, boxes, rails);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            labels.clear();
+            boxes.clear();
+            rails.clear();
+            for c in &out.shapes {
+                go(&c.shape, &mut labels, &mut boxes, &mut rails);
+            }
+            out.textures_delta.clear();
+        }
+        let label_x: Vec<f32> = ["线宽", "不透明", "旋转", "标注偏移"]
+            .iter()
+            .map(|want| {
+                let xs: Vec<f32> = labels
+                    .iter()
+                    .filter(|(t, _)| t == want)
+                    .map(|(_, p)| p.x)
+                    .collect();
+                assert!(!xs.is_empty(), "属性面板缺少说明「{want}」：{labels:?}");
+                xs[0]
+            })
+            .collect();
+        for x in &label_x {
+            assert!((x - label_x[0]).abs() < 0.5, "说明列未对齐：{label_x:?}");
+        }
+        assert!(
+            !labels.iter().any(|(t, _)| t == "字号"),
+            "折线没有文字时不应显示无效的「字号」：{labels:?}"
+        );
+        for gone in ["叠加", "常规", "多重", "总长", "实线", "非零", "奇偶"] {
+            assert!(
+                !labels.iter().any(|(t, _)| t.contains(gone)),
+                "底栏图标化后正文不应再出现「{gone}」：{labels:?}"
+            );
+        }
+        // 数字框列（线宽/不透明/旋转/标注偏移）左边与宽度一致。
+        let num_boxes: Vec<egui::Rect> = boxes
+            .iter()
+            .copied()
+            .filter(|r| (r.width() - 66.0).abs() < 0.8)
+            .collect();
+        assert!(num_boxes.len() >= 4, "数字框数量不足：{num_boxes:?}");
+        let x0 = num_boxes[0].min.x;
+        assert!(
+            num_boxes.iter().all(|r| (r.min.x - x0).abs() < 0.5),
+            "数字框未对齐：{num_boxes:?}"
+        );
+        // 滑竿长度必须真正吃掉行内剩余宽度（egui Slider 认 spacing.slider_width，不是 add_sized）。
+        assert!(!rails.is_empty(), "应能检测到滑竿轨道矩形：{rails:?}");
+        let max_rail = rails.iter().map(|r| r.width()).fold(0.0f32, f32::max);
+        assert!(
+            max_rail > 64.0 && max_rail <= 82.0,
+            "滑竿应随剩余宽度变长但仍截在约 80px（截图黄线处）：rails={rails:?}"
+        );
+        // 各行滑竿宽度一致（说明/数字列固定，剩余空间全给滑竿）。
+        let rail_w0 = rails[0].width();
+        assert!(
+            rails.iter().all(|r| (r.width() - rail_w0).abs() < 1.0),
+            "各行滑竿宽度应一致：{rails:?}"
+        );
+        // 底栏命令变长（端点/长度/单位）时面板自动加宽，给滑竿留出更多剩余宽度。
+        let rect = app.props_rect.expect("面板应显示");
+        assert!(
+            rect.width() > PROPS_W + 10.0,
+            "折线带长度命令时底栏较长，面板应加宽以容纳并让滑竿自适应：{rect:?}"
+        );
+        assert!(
+            max_rail <= 82.0,
+            "底栏变长后滑竿不应无限拉长，应停在约 80px：max_rail={max_rail}"
+        );
+        // 面板默认贴在标注对象右上角（此视口右侧有空间）。
+        let id = app.annot.selected.unwrap();
+        let bbox = app
+            .annot
+            .get(id)
+            .map(|a| a.shape.bounds())
+            .unwrap();
+        let p0 = app.pdf_to_screen(0, bbox.0, app.last_viewport).unwrap();
+        let p1 = app.pdf_to_screen(0, bbox.1, app.last_viewport).unwrap();
+        let shape_rect = egui::Rect::from_two_pos(p0, p1).expand(8.0);
+        assert!(
+            (rect.min.x - (shape_rect.right() + 10.0)).abs() < 1.5
+                && (rect.min.y - shape_rect.top()).abs() < 1.5,
+            "属性面板默认应在对象右上角：panel={rect:?}, shape={shape_rect:?}"
+        );
+        if std::env::var("KURISU_KITTEST_OUT").is_ok() {
+            let img = offscreen([1000.0, 700.0], |ui| {
+                app.props_window(ui.ctx());
+            })
+            .image();
+            std::fs::create_dir_all("target/offscreen").ok();
+            img.save("target/offscreen/props_align.png").ok();
+        }
+    }
+
+    /// 文字/标签保留有效的「字号」；叠加/端点/填充规则图标渲染互不相同。
+    #[test]
+    fn text_panel_keeps_font_size_and_bottom_line_style_icon() {
+        let mut app = props_demo_app(Shape::Text {
+            pos: Pt::new(180.0, 300.0),
+            text: "标注".into(),
+        });
+        app.annot.style.font_size = 18.0;
+        let ctx = egui::Context::default();
+        crate::fonts::setup_chinese_fonts(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect =
+            Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 460.0)));
+        raw.events.push(egui::Event::PointerMoved(app.pointer_pos.unwrap()));
+        let mut labels: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                app.props_window(ui.ctx());
+            });
+            fn go(shape: &egui::Shape, labels: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => labels.push(t.galley.job.text.clone()),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            go(s, labels);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            labels.clear();
+            for c in &out.shapes {
+                go(&c.shape, &mut labels);
+            }
+            out.textures_delta.clear();
+        }
+        assert!(labels.iter().any(|t| t == "字号"), "文字对象应有字号：{labels:?}");
+        for gone in ["叠加", "常规", "多重", "总长"] {
+            assert!(
+                !labels.iter().any(|t| t.contains(gone)),
+                "文字面板正文不应再出现「{gone}」：{labels:?}"
+            );
+        }
+        assert!(icons::exists("blend"), "应有叠加模式图标");
+
+        // 字号确实生效：12pt 与 24pt 的绘制字高应明显不同。
+        let size_ctx = egui::Context::default();
+        crate::fonts::setup_chinese_fonts(&size_ctx);
+        let paint_font_px = |fs: f32| -> f32 {
+            let mut st = Style::default();
+            st.font_size = fs;
+            let color = app.stroke_color(&st);
+            let mut out = size_ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.paint_text(ui.painter(), egui::pos2(10.0, 10.0), "尺", &st, color, true);
+            });
+            let mut px = 0.0;
+            fn go(shape: &egui::Shape, px: &mut f32) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        if let Some(sec) = t.galley.job.sections.first() {
+                            *px = sec.format.font_id.size;
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            go(s, px);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                go(&c.shape, &mut px);
+            }
+            out.textures_delta.clear();
+            px
+        };
+        let px12 = paint_font_px(12.0);
+        let px24 = paint_font_px(24.0);
+        assert!(px12 > 5.0 && px24 > px12 * 1.8, "字号 12→24 应放大绘制文字：{px12} → {px24}");
+    }
+
+    /// 叠加模式、填充规则、始末端点图标都用同一套 20×20 图标样式绘制，且各类型可区分。
+    #[test]
+    fn bottom_icon_samples_distinguish_modes_and_endpoints() {
+        let images = |name: &str, render: &mut dyn FnMut(&mut egui::Ui)| -> Vec<[u8; 4]> {
+            let img = offscreen([20.0, 20.0], |ui| render(ui)).image();
+            if std::env::var("KURISU_KITTEST_OUT").is_ok() {
+                std::fs::create_dir_all("target/offscreen").ok();
+                img.save(format!("target/offscreen/{name}.png")).ok();
+            }
+            img.pixels().map(|p| p.0).collect()
+        };
+        let mut r_norm = |ui: &mut egui::Ui| {
+            let _ = crate::app_props::fill_rule_button(ui, false, "");
+        };
+        let mut r_even = |ui: &mut egui::Ui| {
+            let _ = crate::app_props::fill_rule_button(ui, true, "");
+        };
+        let img_norm = images("fill_rule_nonzero", &mut r_norm);
+        let img_even = images("fill_rule_evenodd", &mut r_even);
+        assert_ne!(img_norm, img_even, "非零环绕与奇偶规则的图标应不同");
+
+        let mut endpoint_imgs = Vec::new();
+        for kind in kurisupdf::annotations::AnchorStyle::ALL {
+            let mut r = |ui: &mut egui::Ui| {
+                let _ = crate::app_props::endpoint_style_button(ui, kind, true, "");
+            };
+            let img = images(&format!("endpoint_{kind:?}"), &mut r);
+            endpoint_imgs.push((kind, img));
+        }
+        for i in 0..endpoint_imgs.len() {
+            for j in (i + 1)..endpoint_imgs.len() {
+                assert_ne!(
+                    endpoint_imgs[i].1, endpoint_imgs[j].1,
+                    "端点 {:?} 与 {:?} 的图标不应相同",
+                    endpoint_imgs[i].0, endpoint_imgs[j].0
+                );
+            }
+        }
+        // 同一端点形状在“起点/终点”两个位置上也应能看出左右区别（即使都是“无”）。
+        for kind in kurisupdf::annotations::AnchorStyle::ALL {
+            let mut r_start = |ui: &mut egui::Ui| {
+                let _ = crate::app_props::endpoint_style_button(ui, kind, true, "");
+            };
+            let mut r_end = |ui: &mut egui::Ui| {
+                let _ = crate::app_props::endpoint_style_button(ui, kind, false, "");
+            };
+            assert_ne!(
+                images(&format!("endpoint_{kind:?}_start"), &mut r_start),
+                images(&format!("endpoint_{kind:?}_end"), &mut r_end),
+                "{kind:?} 的起点/终点图标应有左右区别"
+            );
+        }
+    }
+
+    /// 箭头/折线端点形状：旧项目 JSON 默认兼容；画布上端点形状可见。
+    #[test]
+    fn endpoint_shapes_paint_and_old_json_defaults() {
+        let old_arrow: Shape = serde_json::from_str(
+            r#"{"Arrow":{"a":{"x":0.0,"y":0.0},"b":{"x":40.0,"y":0.0},"bulge":0.0}}"#,
+        )
+        .expect("旧箭头 JSON 应兼容");
+        match old_arrow {
+            Shape::Arrow { start_anchor, end_anchor, .. } => {
+                assert_eq!(start_anchor, kurisupdf::annotations::AnchorStyle::None);
+                assert_eq!(end_anchor, kurisupdf::annotations::AnchorStyle::Arrow);
+            }
+            other => panic!("解析成了 {other:?}"),
+        }
+        let old_poly: Shape = serde_json::from_str(
+            r#"{"Polyline":{"points":[{"x":0.0,"y":0.0},{"x":40.0,"y":0.0}],"bulges":[0.0,0.0]}}"#,
+        )
+        .expect("旧折线 JSON 应兼容");
+        match old_poly {
+            Shape::Polyline { start_anchor, end_anchor, .. } => {
+                assert_eq!(start_anchor, kurisupdf::annotations::AnchorStyle::None);
+                assert_eq!(end_anchor, kurisupdf::annotations::AnchorStyle::None);
+            }
+            other => panic!("解析成了 {other:?}"),
+        }
+
+        let render = |start: kurisupdf::annotations::AnchorStyle,
+                      end: kurisupdf::annotations::AnchorStyle|
+         -> Vec<[u8; 4]> {
+            let mut app = test_app();
+            app.page_dims = vec![(200.0, 100.0)];
+            app.dims_known = vec![true];
+            app.scale = 1.0;
+            app.annot.add(
+                0,
+                Shape::Polyline {
+                    points: vec![Pt::new(20.0, 50.0), Pt::new(180.0, 50.0)],
+                    bulges: vec![0.0, 0.0],
+                    start_anchor: start,
+                    end_anchor: end,
+                },
+                Style::default(),
+            );
+            let img = offscreen([220.0, 120.0], |ui| {
+                let avail = ui.max_rect();
+                let painter = ui.painter_at(avail);
+                app.draw_annotations(&painter, avail, None);
+            })
+            .image();
+            img.pixels().map(|p| p.0).collect()
+        };
+        use kurisupdf::annotations::AnchorStyle;
+        let none = render(AnchorStyle::None, AnchorStyle::None);
+        let arrow = render(AnchorStyle::None, AnchorStyle::Arrow);
+        let dot = render(AnchorStyle::Dot, AnchorStyle::Square);
+        let diff = |a: &[[u8; 4]], b: &[[u8; 4]]| -> usize {
+            a.iter()
+                .zip(b)
+                .filter(|(p, q)| {
+                    (p[0] as i32 - q[0] as i32).abs()
+                        + (p[1] as i32 - q[1] as i32).abs()
+                        + (p[2] as i32 - q[2] as i32).abs()
+                        > 24
+                })
+                .count()
+        };
+        assert!(diff(&none, &arrow) > 20, "终点箭头应画出来");
+        assert!(diff(&none, &dot) > 20, "起点圆点/终点方块应画出来");
+        assert!(diff(&arrow, &dot) > 20, "不同端点形状应可区分");
+    }
+
+    /// 悬停在线段上显示总长，3 秒后消失，离开再悬停可重新显示。
+    #[test]
+    fn hover_over_segment_shows_total_then_expires_after_three_seconds() {
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 400.0)];
+        app.dims_known = vec![true];
+        app.scale = 1.0;
+        let avail = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(440.0, 460.0));
+        app.last_viewport = avail;
+        app.annot.scale.mm_per_pt = 1.0;
+        app.annot.add(
+            0,
+            Shape::polyline(vec![
+                Pt::new(80.0, 300.0),
+                Pt::new(200.0, 300.0),
+                Pt::new(200.0, 180.0),
+            ]),
+            Style::default(),
+        );
+        let on_line = app
+            .pdf_to_screen(0, Pt::new(140.0, 300.0), avail)
+            .expect("线段中点应在屏幕上");
+        let t0 = std::time::Instant::now();
+        app.update_hover_len_at(avail, Some(on_line), t0, true);
+        let hint = app.hover_len_hint.as_ref().expect("悬停线段应显示总长");
+        assert!(hint.text.contains("240"), "总长应约 240：{}", hint.text);
+        app.update_hover_len_at(avail, Some(on_line), t0 + std::time::Duration::from_millis(2500), true);
+        assert!(app.hover_len_hint.is_some(), "未到 3 秒应还显示");
+        // 浮签文字画在鼠标旁
+        let ctx = egui::Context::default();
+        crate::fonts::setup_chinese_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.paint_hover_len_hint(ui.painter(), avail);
+        });
+        let mut painted = Vec::new();
+        fn go(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        go(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            go(&c.shape, &mut painted);
+        }
+        out.textures_delta.clear();
+        assert!(painted.iter().any(|t| t.starts_with("总长")), "应画出「总长 …」：{painted:?}");
+
+        app.update_hover_len_at(avail, Some(on_line), t0 + std::time::Duration::from_millis(3100), true);
+        assert!(app.hover_len_hint.is_none(), "过 3 秒应消失");
+        app.update_hover_len_at(avail, Some(on_line), t0 + std::time::Duration::from_millis(3300), true);
+        assert!(app.hover_len_hint.is_none(), "一直停在同一线段上不应重新弹出");
+        let away = app.pdf_to_screen(0, Pt::new(10.0, 10.0), avail).unwrap();
+        app.update_hover_len_at(avail, Some(away), t0 + std::time::Duration::from_millis(3400), true);
+        assert!(app.hover_len_hovered.is_none());
+        app.update_hover_len_at(avail, Some(away), t0 + std::time::Duration::from_millis(3500), true);
+        app.update_hover_len_at(avail, Some(on_line), t0 + std::time::Duration::from_millis(3600), true);
+        assert!(app.hover_len_hint.is_some(), "离开后重新悬停应再次显示");
+    }
+
+    /// 新建空白 PDF：A0~A4 图幅与横向/纵向尺寸换算正确，生成的 PDF 页面尺寸一致。
+    #[test]
+    fn blank_pdf_paper_sizes_and_orientation() {
+        let (w, h) = crate::PaperSize::A3.size_pt(false);
+        assert!((w - 297.0 * 72.0 / 25.4).abs() < 0.01);
+        assert!((h - 420.0 * 72.0 / 25.4).abs() < 0.01);
+        let (lw, lh) = crate::PaperSize::A3.size_pt(true);
+        assert!((lw - h).abs() < 0.01 && (lh - w).abs() < 0.01, "横向应交换宽高");
+        let bytes = crate::app_files::build_blank_pdf_bytes(lw, lh).expect("生成空白 PDF");
+        let doc = lopdf::Document::load_mem(&bytes).expect("应能重新载入空白 PDF");
+        let (pw, ph) = kurisupdf::pdfedit::page_size(&doc, 0);
+        assert!((pw - lw).abs() < 0.1 && (ph - lh).abs() < 0.1, "页面尺寸应一致：{pw}×{ph}");
+
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.new_blank_pdf(&ctx);
+        let d = app.blank_pdf_dialog.as_ref().expect("应打开新建空白 PDF 对话框");
+        assert_eq!(d.paper, crate::PaperSize::A4);
+        assert!(!d.landscape);
+        // 弹出界面含图幅与方向选项
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let mut labels = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| app.blank_pdf_dialog_window(ui.ctx()));
+            fn go(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                    egui::Shape::Vec(v) => for s in v { go(s, out) },
+                    _ => {}
+                }
+            }
+            labels.clear();
+            for c in &out.shapes { go(&c.shape, &mut labels); }
+            out.textures_delta.clear();
+        }
+        for want in ["图幅", "A0", "A1", "A2", "A3", "A4", "方向", "纵向", "横向"] {
+            assert!(labels.iter().any(|t| t == want), "新建空白 PDF 对话框缺少「{want}」：{labels:?}");
+        }
+    }
+
+    /// 底栏线型图标直接用当前线型画样线：五种线型渲染结果应各不相同。
+    #[test]
+    fn line_style_icons_render_each_current_style() {
+        let mut images = Vec::new();
+        for ls in LineStyle::ALL {
+            let img = offscreen([20.0, 20.0], |ui| {
+                let _ = crate::app_props::line_style_button(ui, ls, "");
+            })
+            .image();
+            let px: Vec<[u8; 4]> = img.pixels().map(|p| p.0).collect();
+            images.push((ls, px));
+        }
+        for i in 0..images.len() {
+            for j in (i + 1)..images.len() {
+                assert_ne!(
+                    images[i].1, images[j].1,
+                    "{:?} 与 {:?} 的线型图标不应一样",
+                    images[i].0, images[j].0
+                );
+            }
+        }
+    }
+
+    /// 尺寸线偏移按 GB/T 50001 不小于 10mm 渲染（旧项目里的 0/8mm 也夹到 10mm）。
+    #[test]
+    fn dimension_offset_clamped_to_standard_minimum() {
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 400.0)];
+        app.scale = 1.0;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(440.0, 460.0));
+        let pts = vec![Pt::new(80.0, 300.0), Pt::new(300.0, 300.0)];
+        let bulges = vec![0.0f32];
+        fn dim_line_y(app: &PdfApp, pts: &[Pt], bulges: &[f32], offset_mm: f32) -> f32 {
+            let mut style = Style::default();
+            style.dim_offset_mm = offset_mm;
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.paint_measure_len(
+                    ui.painter(),
+                    0,
+                    app.last_viewport,
+                    pts,
+                    bulges,
+                    &style,
+                    Pt::default(),
+                );
+            });
+            let mut ys = Vec::new();
+            fn go(shape: &egui::Shape, ys: &mut Vec<f32>) {
+                if let egui::Shape::LineSegment { points, .. } = shape {
+                    // 尺寸线是横向细实线，取所有水平线段中偏离被测线段最远的那条（不含界线/斜线）
+                    if (points[0].y - points[1].y).abs() < 0.01 && (points[0].x - points[1].x).abs() > 100.0 {
+                        ys.push(points[0].y);
+                    }
+                } else if let egui::Shape::Vec(v) = shape {
+                    for s in v {
+                        go(s, ys);
+                    }
+                }
+            }
+            for c in &out.shapes {
+                go(&c.shape, &mut ys);
+            }
+            out.textures_delta.clear();
+            ys.into_iter()
+                .fold(f32::NAN, |a, b| if a.is_nan() { b } else { a.max(b) })
+        }
+        let base_y = app.pdf_to_screen(0, pts[0], app.last_viewport).unwrap().y;
+        for off in [0.0f32, 8.0, 10.0] {
+            let y = dim_line_y(&app, &pts, &bulges, off);
+            let dist = (y - base_y).abs();
+            let want = 10.0 * crate::MM_TO_PT;
+            assert!(
+                (dist - want).abs() < 0.6,
+                "offset={off}mm 时尺寸线应离线段 10mm（{want}px），实际 {dist}px"
+            );
+        }
     }
 
     /// 整个界面（工具栏+画布+面板）都能离屏渲染。
@@ -1630,7 +2315,7 @@
             Shape::Rect { a: Pt::new(10.0, 10.0), b: Pt::new(30.0, 20.0) },
             Shape::Ellipse { a: Pt::new(10.0, 10.0), b: Pt::new(30.0, 20.0) },
             Shape::Line { a: Pt::new(10.0, 10.0), b: Pt::new(30.0, 20.0), bulge: 0.0 },
-            Shape::Arrow { a: Pt::new(10.0, 10.0), b: Pt::new(30.0, 20.0), bulge: 0.0 },
+            Shape::Arrow { a: Pt::new(10.0, 10.0), b: Pt::new(30.0, 20.0), bulge: 0.0, start_anchor: kurisupdf::annotations::AnchorStyle::None, end_anchor: kurisupdf::annotations::AnchorStyle::Arrow },
             Shape::polyline(vec![Pt::new(10.0, 10.0), Pt::new(20.0, 30.0)]),
             Shape::polygon(vec![Pt::new(10.0, 10.0), Pt::new(30.0, 10.0), Pt::new(20.0, 30.0)]),
             Shape::Label {
@@ -1863,9 +2548,82 @@ fn goto_page_survives_view_sync() {
     assert_eq!(app.page_index, 2, "跳页结果不该被 views[0] 的旧状态覆盖");
 }
 
-    /// 折线长度标注：数值用“L”前缀，且各分段尺寸线都在同一侧（沿行进方向左侧）。
+/// 尺寸标注的字高/线宽/起止符只按图幅比例取尺度，不随被标注折线的“线宽”变化。
+#[test]
+fn length_dimension_scale_follows_sheet_not_shape_width() {
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 400.0)];
+        app.scale = 1.0;
+        app.last_viewport =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(440.0, 460.0));
+        let pts = vec![Pt::new(80.0, 300.0), Pt::new(300.0, 300.0), Pt::new(300.0, 120.0)];
+        let bulges = vec![0.0f32; pts.len() - 1];
+
+        fn paint_widths(
+            app: &PdfApp,
+            pts: &[Pt],
+            bulges: &[f32],
+            shape_width: f32,
+        ) -> (Vec<f32>, Vec<(String, f32)>) {
+            let mut style = Style::default();
+            style.width = shape_width;
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.paint_measure_len(
+                    ui.painter(),
+                    0,
+                    app.last_viewport,
+                    pts,
+                    bulges,
+                    &style,
+                    Pt::default(),
+                );
+            });
+            let mut widths = Vec::new();
+            let mut texts = Vec::new();
+            fn go(
+                shape: &egui::Shape,
+                widths: &mut Vec<f32>,
+                texts: &mut Vec<(String, f32)>,
+            ) {
+                match shape {
+                    egui::Shape::LineSegment { stroke, .. } => widths.push(stroke.width),
+                    egui::Shape::Text(t) => texts.push((
+                        t.galley.job.text.clone(),
+                        t.galley.job.sections[0].format.font_id.size,
+                    )),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            go(s, widths, texts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                go(&c.shape, &mut widths, &mut texts);
+            }
+            out.textures_delta.clear();
+            (widths, texts)
+        }
+
+        let (w_thin, t_thin) = paint_widths(&app, &pts, &bulges, 0.5);
+        let (w_thick, t_thick) = paint_widths(&app, &pts, &bulges, 15.0);
+        assert!(!w_thin.is_empty() && !t_thin.is_empty());
+        assert_eq!(w_thin, w_thick, "改折线线宽不应改变尺寸标注线宽");
+        assert_eq!(t_thin, t_thick, "改折线线宽不应改变尺寸标注字高");
+        let sheet_px = app.sheet_text_px(0);
+    assert!(
+        t_thin.iter().all(|(_, px)| (*px - sheet_px).abs() < 0.01),
+        "尺寸数字应等于图幅推荐字高：{t_thin:?} vs {sheet_px}"
+    );
+    assert_eq!(Style::default().dim_offset_mm, 10.0, "默认尺寸线偏移应符合 GB/T 50001 不小于 10mm");
+    assert_eq!(crate::dimstd::DIM_LINE_GAP_MM, 10.0);
+}
+
+    /// 折线长度标注：数值不带 L 前缀，且各分段尺寸线都在同一侧（偏移后长度变长的一侧）。
     #[test]
-    fn polyline_len_uses_L_and_same_offset_side() {
+    fn polyline_len_uses_longer_offset_side() {
         let mut app = test_app();
         app.page_dims = vec![(400.0, 400.0)];
         app.scale = 1.0;
@@ -1902,7 +2660,10 @@ fn goto_page_survives_view_sync() {
         out.textures_delta.clear();
         assert_eq!(labels.len(), pts.len() - 1, "每段一个长度标签：{labels:?}");
         for (i, (txt, pos)) in labels.iter().enumerate() {
-            assert!(txt.starts_with("L "), "第{i}段长度标签应为 L 前缀：{txt:?}");
+            assert!(
+                !txt.starts_with("L ") && txt.chars().all(|c| c.is_ascii_digit()),
+                "第{i}段长度标签应为纯数字（无 L 前缀）：{txt:?}"
+            );
             // 同一侧：标签应在该段“行进方向左侧”法线一侧
             let a = pts[i];
             let b = pts[i + 1];
@@ -1924,5 +2685,84 @@ fn goto_page_survives_view_sync() {
             .image();
             std::fs::create_dir_all("target/offscreen").ok();
             img.save("target/offscreen/polyline_len.png").ok();
+        }
+    }
+
+    /// 折线反向绘制时，尺寸标注仍应选在“等距偏移后长度变长的一侧”（弯道外侧）。
+    #[test]
+    fn polyline_len_dimension_uses_longer_offset_side_regardless_of_direction() {
+        assert!(icons::exists("unit_mm") && icons::exists("unit_m"), "单位图标应能解析");
+        let mut app = test_app();
+        app.page_dims = vec![(400.0, 400.0)];
+        app.scale = 1.0;
+        app.last_viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(440.0, 460.0));
+        let fwd = vec![
+            Pt::new(80.0, 300.0),
+            Pt::new(300.0, 300.0),
+            Pt::new(300.0, 120.0),
+            Pt::new(120.0, 120.0),
+        ];
+        let rev: Vec<Pt> = fwd.iter().rev().cloned().collect();
+        let style = Style::default();
+        let ctx = egui::Context::default();
+        fn collect_labels(
+            app: &PdfApp,
+            pts: &[Pt],
+            style: &Style,
+            ctx: &egui::Context,
+        ) -> Vec<(String, egui::Pos2)> {
+            let bulges = vec![0.0f32; pts.len().saturating_sub(1)];
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter();
+                app.paint_measure_len(
+                    painter,
+                    0,
+                    app.last_viewport,
+                    pts,
+                    &bulges,
+                    style,
+                    Pt::default(),
+                );
+            });
+            let mut labels = Vec::new();
+            fn go(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((t.galley.job.text.clone(), t.pos)),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            go(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                go(&c.shape, &mut labels);
+            }
+            out.textures_delta.clear();
+            labels
+        }
+        for (pts, is_rev) in [(&fwd, false), (&rev, true)] {
+            let labels = collect_labels(&app, pts, &style, &ctx);
+            assert_eq!(labels.len(), pts.len() - 1);
+            for (i, (txt, pos)) in labels.iter().enumerate() {
+                assert!(
+                    !txt.starts_with("L ") && txt.chars().all(|c| c.is_ascii_digit()),
+                    "标签应为纯数字：{txt:?}"
+                );
+                let sa = app.pdf_to_screen(0, pts[i], app.last_viewport).unwrap();
+                let sb = app.pdf_to_screen(0, pts[i + 1], app.last_viewport).unwrap();
+                let dir = (sb - sa) / (sb - sa).length().max(1e-6);
+                // 屏幕左侧法线；原折线顺时针画，外侧=左侧；反向画时外侧=右侧
+                let left = egui::vec2(dir.y, -dir.x);
+                let outer = if is_rev { -left } else { left };
+                let mid = sa + (sb - sa) * 0.5;
+                let d = (*pos - mid).dot(outer);
+                assert!(
+                    d > 0.0,
+                    "{}第{i}段标签 {pos:?} 应在偏移变长的外侧（{outer:?}），偏差 {d}",
+                    if is_rev { "反向" } else { "正向" }
+                );
+            }
         }
     }

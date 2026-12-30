@@ -9,7 +9,7 @@ use crate::{
     rect_pts_closed, PdfApp,
 };
 use eframe::egui;
-use kurisupdf::annotations::{BlendMode, LineStyle, Pt, Shape, Style, TextMarkKind};
+use kurisupdf::annotations::{AnchorStyle, BlendMode, LineStyle, Pt, Shape, Style, TextMarkKind};
 use kurisupdf::geometry;
 
 /// 每个标注 id 一条缓存；页面平移/缩放/标准 90° 视图旋转都不需要重建。
@@ -53,7 +53,9 @@ impl ShapeMeshCache {
 
 /// 这些形状只有矢量几何（无文字/图片/正片叠底），可整体走缓存。
 pub(crate) fn cacheable_shape(shape: &Shape, style: &Style) -> bool {
-    if style.fill.is_some() && style.fill_blend == BlendMode::Multiply {
+    if style.fill.is_some()
+        && (style.fill_blend == BlendMode::Multiply || style.blend == BlendMode::Multiply)
+    {
         return false;
     }
     match shape {
@@ -145,6 +147,41 @@ fn push_arrow_head(
     out.push(egui::Shape::line_segment([p2, to], stroke));
 }
 
+fn push_endpoint_marker(
+    out: &mut Vec<egui::Shape>,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    kind: AnchorStyle,
+    stroke: egui::Stroke,
+) {
+    let r = (stroke.width * 1.6).max(2.5);
+    match kind {
+        AnchorStyle::None => {}
+        AnchorStyle::Dot => out.push(egui::Shape::circle_filled(to, r, stroke.color)),
+        AnchorStyle::Square => out.push(egui::Shape::rect_filled(
+            egui::Rect::from_center_size(to, egui::vec2(r * 2.0, r * 2.0)),
+            0.0,
+            stroke.color,
+        )),
+        AnchorStyle::Arrow => push_arrow_head(out, from, to, stroke),
+    }
+}
+
+fn push_line_endpoints(
+    out: &mut Vec<egui::Shape>,
+    pts: &[egui::Pos2],
+    start: AnchorStyle,
+    end: AnchorStyle,
+    stroke: egui::Stroke,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let n = pts.len();
+    push_endpoint_marker(out, pts[1], pts[0], start, stroke);
+    push_endpoint_marker(out, pts[n - 2], pts[n - 1], end, stroke);
+}
+
 impl PdfApp {
     /// 页面局部像素坐标：`(x * s, (h_pt - y) * s)`（与 `rot_in_page` 的输入一致）。
     fn local_pos(&self, pt: Pt, h_pt: f32) -> egui::Pos2 {
@@ -205,22 +242,28 @@ impl PdfApp {
                 }
                 push_path(&mut out, pts, true, stroke, dash);
             }
-            Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+            Shape::Line { a, b, bulge } => {
                 let mut pts: Vec<egui::Pos2> = Vec::with_capacity(Shape::ARC_SAMPLES + 1);
                 Shape::for_each_arc_pt(*a, *b, *bulge, |p| pts.push(loc(p)));
                 push_path(&mut out, pts, false, stroke, dash);
-                if matches!(shape, Shape::Arrow { .. }) {
-                    push_arrow_head(&mut out, loc(*a), loc(*b), stroke);
-                }
             }
-            Shape::Polyline { .. } => {
+            Shape::Arrow { a, b, bulge, start_anchor, end_anchor } => {
+                let mut pts: Vec<egui::Pos2> = Vec::with_capacity(Shape::ARC_SAMPLES + 1);
+                Shape::for_each_arc_pt(*a, *b, *bulge, |p| pts.push(loc(p)));
+                let pts = dedup_pos(pts);
+                push_path(&mut out, pts.clone(), false, stroke, dash);
+                push_line_endpoints(&mut out, &pts, *start_anchor, *end_anchor, stroke);
+            }
+            Shape::Polyline { start_anchor, end_anchor, .. } => {
                 let mut pts: Vec<egui::Pos2> = Vec::new();
                 for i in 0..shape.edge_count() {
                     if let Some((a, b, bulge)) = shape.edge(i) {
                         Shape::for_each_arc_pt(a, b, bulge, |p| pts.push(loc(p)));
                     }
                 }
-                push_path(&mut out, dedup_pos(pts), false, stroke, dash);
+                let pts = dedup_pos(pts);
+                push_path(&mut out, pts.clone(), false, stroke, dash);
+                push_line_endpoints(&mut out, &pts, *start_anchor, *end_anchor, stroke);
             }
             Shape::Polygon { .. } => {
                 if let Some(fc) = fill_color {
@@ -253,12 +296,7 @@ impl PdfApp {
                     let r = egui::Rect::from_two_pos(loc(*a), loc(*b));
                     match kind {
                         TextMarkKind::Highlight => {
-                            let c = egui::Color32::from_rgba_unmultiplied(
-                                color.r(),
-                                color.g(),
-                                color.b(),
-                                (style.opacity as u32 * 110 / 255) as u8,
-                            );
+                            let c = self.color_with_base_alpha(style, 110);
                             out.push(egui::Shape::rect_filled(r, 0.0, c));
                         }
                         TextMarkKind::Strikeout => {
@@ -300,12 +338,7 @@ impl PdfApp {
                     return (out, None);
                 }
                 let stroke_m = egui::Stroke::new((style.width * s).clamp(0.5, 24.0), color);
-                let fill_m = egui::Color32::from_rgba_unmultiplied(
-                    color.r(),
-                    color.g(),
-                    color.b(),
-                    40,
-                );
+                let fill_m = self.color_with_base_alpha(style, 40);
                 if let Some(mesh) = geometry::fill_mesh(&pts, fill_m, false) {
                     out.push(egui::Shape::mesh(mesh));
                 }

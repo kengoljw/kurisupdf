@@ -2,8 +2,8 @@
 
 use crate::shortcuts;
 use crate::{
-    num_cursor, prefs_path, shape_kind_label, trim_num, PageDialogMode, PwdMode, ScaleMode,
-    KEYMAP, STANDARD_SCALES,
+    num_cursor, prefs_path, shape_kind_label, trim_num, PageDialogMode, PaperSize, PwdMode,
+    ScaleMode, KEYMAP, STANDARD_SCALES,
 };
 use eframe::egui;
 use kurisupdf::annotations::{fmt_value, units_to_mm, MeasureUnit, Pt, Shape, SubSel, TextAlign, Tool};
@@ -660,6 +660,72 @@ impl PdfApp {
             if self.doc.is_none() && !self.tabs.is_empty() {
                 self.close_tab(self.active_tab);
             }
+        }
+    }
+
+    /// 新建空白 PDF 对话框：选 A0~A4 图幅和纵向/横向，确认后按尺寸生成单页。
+    pub(crate) fn blank_pdf_dialog_window(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.blank_pdf_dialog.as_ref() else {
+            return;
+        };
+        let mut paper = d.paper;
+        let mut landscape = d.landscape;
+        let mut open = true;
+        let mut ok = false;
+        let mut cancel = false;
+        egui::Window::new("新建空白 PDF")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(egui::pos2(470.0, 220.0))
+            .show(ctx, |ui| {
+                ui.label("图幅");
+                ui.horizontal(|ui| {
+                    for opt in PaperSize::ALL {
+                        if ui.selectable_label(opt == paper, opt.label()).clicked() {
+                            paper = opt;
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+                ui.label("方向");
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(!landscape, "纵向").clicked() {
+                        landscape = false;
+                    }
+                    if ui.selectable_label(landscape, "横向").clicked() {
+                        landscape = true;
+                    }
+                });
+                let (pw, ph) = paper.portrait_mm();
+                let (mw, mh) = if landscape { (ph, pw) } else { (pw, ph) };
+                let (wpt, hpt) = paper.size_pt(landscape);
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "页面尺寸：{mw:.0} × {mh:.0} mm（{wpt:.0} × {hpt:.0} pt）"
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("确定").clicked() {
+                        ok = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if ok {
+            self.blank_pdf_dialog = None;
+            self.create_blank_pdf(ctx, paper, landscape);
+        } else if cancel || !open {
+            self.blank_pdf_dialog = None;
+        } else if let Some(d) = &mut self.blank_pdf_dialog {
+            d.paper = paper;
+            d.landscape = landscape;
         }
     }
 

@@ -102,7 +102,7 @@ pub(super) fn shape_hit(shape: &Shape, font_size: f32, pt: Pt, tol: f32) -> bool
                 .any(|i| shape.dist_to_edge(i, pt).map(|d| d <= tol).unwrap_or(false))
                 || point_in_polygon(points, pt)
         }
-        Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+        Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge, .. } => {
             Shape::sample_arc(*a, *b, *bulge)
                 .windows(2)
                 .any(|w| dist_point_segment(w[0], w[1], pt) <= tol)

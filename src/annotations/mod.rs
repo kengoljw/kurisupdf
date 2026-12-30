@@ -8,6 +8,11 @@ fn bool_true() -> bool {
     true
 }
 
+/// 旧项目文件里的箭头（没有端点字段时）终点默认仍是箭头。
+fn default_arrow_end_anchor() -> AnchorStyle {
+    AnchorStyle::Arrow
+}
+
 mod style;
 mod shape;
 mod store;
@@ -189,8 +194,23 @@ pub enum Shape {
     Rect { a: Pt, b: Pt },
     Ellipse { a: Pt, b: Pt },
     Line { a: Pt, b: Pt, bulge: f32 },
-    Arrow { a: Pt, b: Pt, bulge: f32 },
-    Polyline { points: Vec<Pt>, bulges: Vec<f32> },
+    Arrow {
+        a: Pt,
+        b: Pt,
+        bulge: f32,
+        #[serde(default)]
+        start_anchor: AnchorStyle,
+        #[serde(default = "default_arrow_end_anchor")]
+        end_anchor: AnchorStyle,
+    },
+    Polyline {
+        points: Vec<Pt>,
+        bulges: Vec<f32>,
+        #[serde(default)]
+        start_anchor: AnchorStyle,
+        #[serde(default)]
+        end_anchor: AnchorStyle,
+    },
     Polygon { points: Vec<Pt>, bulges: Vec<f32> },
     /// 标签：`pos` 是文字框左上角，`anchor` 是引线指的图纸位置。
     /// `elbow` 存在时表示两次点击创建的标签：引线从 `anchor` 斜到 `elbow`，再水平连到文字框。
@@ -1227,6 +1247,8 @@ mod tests {
         let line = Shape::Polyline {
             points: vec![Pt::new(0.0, 0.0), Pt::new(30.0, 0.0), Pt::new(30.0, 40.0)],
             bulges: vec![0.0; 3],
+            start_anchor: AnchorStyle::None,
+            end_anchor: AnchorStyle::None,
         };
         assert!((shape_length_pt(&line).unwrap() - 70.0).abs() < 1e-3);
         let poly = Shape::Polygon {
@@ -1416,6 +1438,7 @@ mod tests {
         st.text_align = TextAlign::Right;
         st.text_frame = true;
         st.text_font = TextFont::Hei;
+        st.dim_offset_mm = 12.5;
 
         let text = st.to_conf();
         let back = Style::from_conf(&text);
@@ -1438,10 +1461,26 @@ mod tests {
         assert_eq!(back.text_frame, st.text_frame);
         assert_eq!(back.text_italic, st.text_italic);
         assert_eq!(back.text_align, st.text_align);
+        assert!((back.dim_offset_mm - st.dim_offset_mm).abs() < 1e-4);
 
         let mut no_fill = Style::default();
         no_fill.fill = None;
         assert_eq!(Style::from_conf(&no_fill.to_conf()).fill, None);
+    }
+
+    #[test]
+    fn effective_blend_unifies_overlay_and_fill_blend() {
+        let mut st = Style::default();
+        assert_eq!(st.effective_blend(), BlendMode::Normal);
+        st.fill_blend = BlendMode::Multiply;
+        assert_eq!(st.effective_blend(), BlendMode::Multiply, "旧文件/导入只设 fill_blend 也要显示多重");
+        st.set_blend(BlendMode::Multiply);
+        assert_eq!(st.blend, BlendMode::Multiply);
+        assert_eq!(st.fill_blend, BlendMode::Multiply);
+        st.set_blend(BlendMode::Normal);
+        assert_eq!(st.blend, BlendMode::Normal);
+        assert_eq!(st.fill_blend, BlendMode::Normal);
+        assert_eq!(st.effective_blend(), BlendMode::Normal);
     }
 
     #[test]

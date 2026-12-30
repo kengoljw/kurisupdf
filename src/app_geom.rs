@@ -1,7 +1,7 @@
 //! 纯几何/绘制辅助与手型光标。
 
 use eframe::egui;
-use kurisupdf::annotations::{LineStyle, Pt, Shape, Style, Tool};
+use kurisupdf::annotations::{AnchorStyle, LineStyle, Pt, Shape, Style, Tool};
 
 /// 手型工具自定义光标位图：系统无「张开的手」，winit 映射 Grab 为四向箭头，故内嵌 PNG。
 pub(crate) struct HandCursors {
@@ -51,32 +51,35 @@ pub(crate) fn cursor_image(png: &[u8]) -> egui::CustomCursorImage {
 pub(crate) const PROPS_W: f32 = 238.0;
 pub(crate) const PICKER_ROOM: f32 = 420.0;
 
-/// 计算属性条位置：不压图形、不出窗口，并尽量给拾色器留出下方空间；返回 (方位, 位置)。
+/// 计算属性条位置：默认贴在图形右上角，不压图形、不出窗口，并尽量给拾色器留出下方空间；返回 (方位, 位置)。
 pub(crate) fn place_panel(
     viewport: egui::Rect,
     shape_rect: egui::Rect,
     size: egui::Vec2,
-    slot: usize,
+    _slot: usize,
 ) -> (usize, egui::Pos2) {
     let gap = 10.0;
+    // 首选右上角（与对象上沿对齐，贴在右侧），其次斜上方/上方/左侧/下方。
     let candidates = [
-        egui::pos2(shape_rect.left(), shape_rect.top() - size.y - gap),
         egui::pos2(shape_rect.right() + gap, shape_rect.top()),
+        egui::pos2(shape_rect.right() + gap, shape_rect.top() - size.y - gap),
+        egui::pos2(shape_rect.left(), shape_rect.top() - size.y - gap),
         egui::pos2(shape_rect.left() - size.x - gap, shape_rect.top()),
         egui::pos2(shape_rect.left(), shape_rect.bottom() + gap),
+        egui::pos2(shape_rect.left() - size.x - gap, shape_rect.top() - size.y - gap),
+        egui::pos2(shape_rect.left() - size.x - gap, shape_rect.bottom() + gap),
+        egui::pos2(shape_rect.right() + gap, shape_rect.bottom() + gap),
     ];
     let inside = |p: egui::Pos2| viewport.contains_rect(egui::Rect::from_min_size(p, size));
     let clear = |p: egui::Pos2| !egui::Rect::from_min_size(p, size).intersects(shape_rect);
     let room_below = |p: egui::Pos2| p.y + size.y + PICKER_ROOM <= viewport.bottom();
 
-    for k in 0..4 {
-        let i = (slot + k) % 4;
+    for i in 0..candidates.len() {
         if inside(candidates[i]) && clear(candidates[i]) && room_below(candidates[i]) {
             return (i, candidates[i]);
         }
     }
-    for k in 0..4 {
-        let i = (slot + k) % 4;
+    for i in 0..candidates.len() {
         if inside(candidates[i]) && clear(candidates[i]) {
             return (i, candidates[i]);
         }
@@ -417,6 +420,48 @@ pub(crate) fn dedup_pos(pts: Vec<egui::Pos2>) -> Vec<egui::Pos2> {
         }
     }
     out
+}
+
+/// 画一个端点形状：`to` 是端点，`from` 是沿线的相邻点（给箭头定方向）。
+/// 与标签引线端点的画法保持一致，线/箭头/折线的端点图标也复用这里。
+pub(crate) fn paint_endpoint_marker(
+    painter: &egui::Painter,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    kind: AnchorStyle,
+    stroke: egui::Stroke,
+) {
+    let r = (stroke.width * 1.6).max(2.5);
+    match kind {
+        AnchorStyle::None => {}
+        AnchorStyle::Dot => {
+            painter.circle_filled(to, r, stroke.color);
+        }
+        AnchorStyle::Square => {
+            painter.rect_filled(
+                egui::Rect::from_center_size(to, egui::vec2(r * 2.0, r * 2.0)),
+                0.0,
+                stroke.color,
+            );
+        }
+        AnchorStyle::Arrow => paint_arrow_head(painter, from, to, stroke),
+    }
+}
+
+/// 给一条已采样的折线/弧线画始末端点形状（`pts` 需至少两点）。
+pub(crate) fn paint_line_endpoints(
+    painter: &egui::Painter,
+    pts: &[egui::Pos2],
+    start: AnchorStyle,
+    end: AnchorStyle,
+    stroke: egui::Stroke,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let n = pts.len();
+    paint_endpoint_marker(painter, pts[1], pts[0], start, stroke);
+    paint_endpoint_marker(painter, pts[n - 2], pts[n - 1], end, stroke);
 }
 
 pub(crate) fn paint_arrow_head(

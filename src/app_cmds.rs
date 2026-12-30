@@ -765,7 +765,7 @@ impl PdfApp {
                     item(
                         ui,
                         "page_new",
-                        "新建空白 PDF…（A4 单页）",
+                        "新建空白 PDF…（选图幅/方向）",
                         Cmd::NewBlankPdf,
                         true, &mut out);
                     item(

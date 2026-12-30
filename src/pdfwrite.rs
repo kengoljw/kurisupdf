@@ -17,10 +17,24 @@ pub struct WriteReport {
 
 fn rgb(style: &Style) -> Vec<Object> {
     vec![
-        Object::Real(style.stroke[0] as f32 / 255.0),
-        Object::Real(style.stroke[1] as f32 / 255.0),
-        Object::Real(style.stroke[2] as f32 / 255.0),
+        Object::from(style.stroke[0] as f32 / 255.0),
+        Object::from(style.stroke[1] as f32 / 255.0),
+        Object::from(style.stroke[2] as f32 / 255.0),
     ]
+}
+
+/// 闭合几何标注的内填色 /IC：重新打开时据此恢复填充色与多重叠加。
+fn set_fill_ic(d: &mut lopdf::Dictionary, style: &Style) {
+    if let Some(f) = style.fill {
+        d.set(
+            "IC",
+            Object::Array(vec![
+                Object::from(f[0] as f32 / 255.0),
+                Object::from(f[1] as f32 / 255.0),
+                Object::from(f[2] as f32 / 255.0),
+            ]),
+        );
+    }
 }
 
 /// PDF 文本串：非 ASCII 必须用 UTF-16BE 带 BOM，否则其他阅读器会按 PDFDocEncoding 显示成乱码。
@@ -40,28 +54,28 @@ fn rect_of(shape: &Shape) -> Vec<Object> {
     // 点坐标只有位置没有尺寸：给一个放得下文字的矩形
     if let Shape::Coord { p } = shape {
         return vec![
-            Object::Real(p.x - 2.0),
-            Object::Real(p.y - 8.0),
-            Object::Real(p.x + 70.0),
-            Object::Real(p.y + 8.0),
+            Object::from(p.x - 2.0),
+            Object::from(p.y - 8.0),
+            Object::from(p.x + 70.0),
+            Object::from(p.y + 8.0),
         ];
     }
     let (a, b) = shape.bounds();
     let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
     let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
     vec![
-        Object::Real(x0),
-        Object::Real(y0),
-        Object::Real(x1.max(x0 + 0.1)),
-        Object::Real(y1.max(y0 + 0.1)),
+        Object::from(x0),
+        Object::from(y0),
+        Object::from(x1.max(x0 + 0.1)),
+        Object::from(y1.max(y0 + 0.1)),
     ]
 }
 
 fn verts(points: &[crate::annotations::Pt]) -> Vec<Object> {
     let mut v = Vec::with_capacity(points.len() * 2);
     for p in points {
-        v.push(Object::Real(p.x));
-        v.push(Object::Real(p.y));
+        v.push(Object::from(p.x));
+        v.push(Object::from(p.y));
     }
     v
 }
@@ -123,7 +137,7 @@ fn text_appearance(
     let mut v = [0.0f32; 4];
     for (i, o) in rect.iter().take(4).enumerate() {
         v[i] = match o {
-            Object::Real(f) => *f,
+            Object::Real(f) => *f as f32,
             Object::Integer(n) => *n as f32,
             _ => return None,
         };
@@ -175,7 +189,7 @@ fn text_appearance(
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Form",
-            "BBox" => vec![0.into(), 0.into(), Object::Real(w), Object::Real(h)],
+            "BBox" => vec![0.into(), 0.into(), Object::from(w), Object::from(h)],
             "Resources" => dictionary! { "Font" => dictionary! { cjk.res_name => cjk.font_ref.clone() } },
         },
         ops.into_bytes(),
@@ -188,7 +202,7 @@ fn rect_vals(rect: &[Object]) -> (f32, f32, f32, f32) {
         .iter()
         .take(4)
         .map(|o| match o {
-            Object::Real(f) => *f,
+            Object::Real(f) => *f as f32,
             Object::Integer(n) => *n as f32,
             _ => 0.0,
         })
@@ -268,14 +282,17 @@ fn text_box_appearance(
         }
     }
     ops.push_str("Q\n");
-    let mut gs = dictionary! { "CA" => Object::Real(1.0) };
+    let mut gs = dictionary! { "CA" => Object::from(1.0) };
     if has_fill {
-        gs.set("ca", Object::Real(fa));
+        gs.set("ca", Object::from(fa));
+    }
+    if style.effective_blend() == crate::annotations::BlendMode::Multiply {
+        gs.set("BM", "Multiply");
     }
     let ap_dict = dictionary! {
         "Type" => "XObject",
         "Subtype" => "Form",
-        "BBox" => vec![0.into(), 0.into(), Object::Real(w), Object::Real(h)],
+        "BBox" => vec![0.into(), 0.into(), Object::from(w), Object::from(h)],
         "Resources" => dictionary! {
             "Font" => dictionary! { cjk.res_name => cjk.font_ref.clone() },
             "ExtGState" => dictionary! { "GS0" => gs },
@@ -427,17 +444,27 @@ fn label_appearance(
     let ap_dict = dictionary! {
         "Type" => "XObject",
         "Subtype" => "Form",
-        "BBox" => vec![0.into(), 0.into(), Object::Real(w), Object::Real(h)],
+        "BBox" => vec![0.into(), 0.into(), Object::from(w), Object::from(h)],
         "Resources" => dictionary! {
             "Font" => dictionary! { cjk.res_name => cjk.font_ref.clone() },
             "ExtGState" => dictionary! {
-                "GS0" => dictionary! { "ca" => Object::Real(fa), "CA" => Object::Real(1.0) },
+                "GS0" => dictionary! { "ca" => Object::from(fa), "CA" => Object::from(1.0) },
             },
         },
     };
     let stream = Stream::new(ap_dict, ops.into_bytes());
     let id = doc.add_object(stream);
     (Object::Reference(id), [minx, miny, maxx, maxy])
+}
+
+fn pdf_line_end_name(kind: crate::annotations::AnchorStyle) -> &'static [u8] {
+    use crate::annotations::AnchorStyle;
+    match kind {
+        AnchorStyle::None => b"None",
+        AnchorStyle::Dot => b"Circle",
+        AnchorStyle::Arrow => b"OpenArrow",
+        AnchorStyle::Square => b"Square",
+    }
 }
 
 fn geometry_appearance(
@@ -457,17 +484,102 @@ fn geometry_appearance(
         style.stroke[1] as f32 / 255.0,
         style.stroke[2] as f32 / 255.0,
     );
+    let multiply = style.effective_blend() == crate::annotations::BlendMode::Multiply;
+    let fill = style.fill;
+    let fill_alpha = style.fill_alpha as f32 / 255.0;
+    let need_gs = multiply || fill.is_some();
     let mut ops = String::new();
     ops.push_str("q\n");
+    if need_gs {
+        ops.push_str("/GS0 gs\n");
+    }
     ops.push_str(&format!("{:.3} {:.3} {:.3} RG\n", r, g, b));
     ops.push_str(&format!("{:.2} w\n", style.width.max(0.1)));
     ops.push_str("1 j 1 J\n");
-    let fill = style.fill;
     let mut path = String::new();
     let mut fill_path: Option<String> = None;
+    let mut closed_path = false;
+    let mut marker_ops = String::new();
+    let marker_radius = (style.width as f32 * 1.6).max(2.5);
+    let add_endpoint = |path: &mut String,
+                        marker_ops: &mut String,
+                        from: crate::annotations::Pt,
+                        to: crate::annotations::Pt,
+                        kind: crate::annotations::AnchorStyle| {
+        use crate::annotations::AnchorStyle;
+        match kind {
+            AnchorStyle::None => {}
+            AnchorStyle::Arrow => {
+                let dx = to.x - from.x;
+                let dy = to.y - from.y;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len < 1e-4 {
+                    return;
+                }
+                let unit = (dx / len, dy / len);
+                let perp = (-unit.1, unit.0);
+                let head = (len * 0.18).clamp(6.0, 18.0);
+                for sign in [1.0f32, -1.0] {
+                    let wing = (
+                        to.x - unit.0 * head + perp.0 * head * 0.5 * sign,
+                        to.y - unit.1 * head + perp.1 * head * 0.5 * sign,
+                    );
+                    path.push_str(&format!(
+                        "{:.2} {:.2} m {:.2} {:.2} l
+",
+                        lx(to.x),
+                        ly(to.y),
+                        lx(wing.0),
+                        ly(wing.1)
+                    ));
+                }
+            }
+            AnchorStyle::Dot => {
+                let k = marker_radius * 0.552_284_8;
+                let p = |x: f32, y: f32| format!("{:.2} {:.2}", lx(x), ly(y));
+                marker_ops.push_str(&format!("{r:.3} {g:.3} {b:.3} rg
+"));
+                marker_ops.push_str(&format!(
+                    "{} m
+{} {} {} c
+{} {} {} c
+{} {} {} c
+{} {} {} c
+f
+",
+                    p(to.x + marker_radius, to.y),
+                    p(to.x + marker_radius, to.y + k),
+                    p(to.x + k, to.y + marker_radius),
+                    p(to.x, to.y + marker_radius),
+                    p(to.x - k, to.y + marker_radius),
+                    p(to.x - marker_radius, to.y + k),
+                    p(to.x - marker_radius, to.y),
+                    p(to.x - marker_radius, to.y - k),
+                    p(to.x - k, to.y - marker_radius),
+                    p(to.x, to.y - marker_radius),
+                    p(to.x + k, to.y - marker_radius),
+                    p(to.x + marker_radius, to.y - k),
+                    p(to.x + marker_radius, to.y),
+                ));
+            }
+            AnchorStyle::Square => {
+                marker_ops.push_str(&format!("{r:.3} {g:.3} {b:.3} rg
+"));
+                marker_ops.push_str(&format!(
+                    "{:.2} {:.2} {:.2} {:.2} re f
+",
+                    lx(to.x - marker_radius),
+                    ly(to.y - marker_radius),
+                    marker_radius * 2.0,
+                    marker_radius * 2.0
+                ));
+            }
+        }
+    };
 
     match shape {
         Shape::Rect { a, b } => {
+            closed_path = true;
             let (ax, bx) = (a.x.min(b.x), a.x.max(b.x));
             let (ay, by) = (a.y.min(b.y), a.y.max(b.y));
             path.push_str(&format!(
@@ -479,6 +591,7 @@ fn geometry_appearance(
             ));
         }
         Shape::Ellipse { a, b } => {
+            closed_path = true;
             let cx = (a.x + b.x) * 0.5;
             let cy = (a.y + b.y) * 0.5;
             let rx = ((a.x - b.x).abs() * 0.5).max(0.1);
@@ -512,19 +625,15 @@ fn geometry_appearance(
             ));
             path.push_str("h\n");
         }
-        Shape::Line { a, b, .. } | Shape::Arrow { a, b, .. } => {
+        Shape::Line { a, b, .. } => {
             path.push_str(&format!("{:.2} {:.2} m\n{:.2} {:.2} l\n", lx(a.x), ly(a.y), lx(b.x), ly(b.y)));
-            if matches!(shape, Shape::Arrow { .. }) {
-                let ang = (b.y - a.y).atan2(b.x - a.x);
-                let len = (style.width as f32 * 4.0).max(8.0);
-                for da in [2.6f32, -2.6f32] {
-                    let ex = b.x + len * (ang + da).cos();
-                    let ey = b.y + len * (ang + da).sin();
-                    path.push_str(&format!("{:.2} {:.2} l\n{:.2} {:.2} m\n", lx(ex), ly(ey), lx(b.x), ly(b.y)));
-                }
-            }
         }
-        Shape::Polyline { points, .. } | Shape::Polygon { points, .. } => {
+        Shape::Arrow { a, b, start_anchor, end_anchor, .. } => {
+            path.push_str(&format!("{:.2} {:.2} m\n{:.2} {:.2} l\n", lx(a.x), ly(a.y), lx(b.x), ly(b.y)));
+            add_endpoint(&mut path, &mut marker_ops, *b, *a, *start_anchor);
+            add_endpoint(&mut path, &mut marker_ops, *a, *b, *end_anchor);
+        }
+        Shape::Polyline { points, start_anchor, end_anchor, .. } => {
             for (i, p) in points.iter().enumerate() {
                 path.push_str(&format!(
                     "{:.2} {:.2} {}\n",
@@ -533,9 +642,23 @@ fn geometry_appearance(
                     if i == 0 { "m" } else { "l" }
                 ));
             }
-            if matches!(shape, Shape::Polygon { .. }) {
-                path.push_str("h\n");
+            if points.len() >= 2 {
+                let n = points.len();
+                add_endpoint(&mut path, &mut marker_ops, points[1], points[0], *start_anchor);
+                add_endpoint(&mut path, &mut marker_ops, points[n - 2], points[n - 1], *end_anchor);
             }
+        }
+        Shape::Polygon { points, .. } => {
+            closed_path = true;
+            for (i, p) in points.iter().enumerate() {
+                path.push_str(&format!(
+                    "{:.2} {:.2} {}\n",
+                    lx(p.x),
+                    ly(p.y),
+                    if i == 0 { "m" } else { "l" }
+                ));
+            }
+            path.push_str("h\n");
         }
         Shape::Freehand { points } | Shape::MeasureLen { points } | Shape::MeasureArea { points, .. } => {
             for (i, p) in points.iter().enumerate() {
@@ -547,6 +670,7 @@ fn geometry_appearance(
                 ));
             }
             if matches!(shape, Shape::MeasureArea { .. }) {
+                closed_path = true;
                 path.push_str("h\n");
             }
         }
@@ -635,7 +759,18 @@ fn geometry_appearance(
             let (fr, fg, fb) = (f[0] as f32 / 255.0, f[1] as f32 / 255.0, f[2] as f32 / 255.0);
             ops.push_str(&format!("{:.3} {:.3} {:.3} rg\n", fr, fg, fb));
             ops.push_str(&path);
-            ops.push_str("B\n");
+            ops.push_str(if style.fill_even_odd { "B*\n" } else { "B\n" });
+            path.clear();
+        }
+    }
+    if !closed_path && fill_path.is_none() {
+        // 开放路径不填充。
+    } else if let Some(f) = fill {
+        if !path.is_empty() {
+            let (fr, fg, fb) = (f[0] as f32 / 255.0, f[1] as f32 / 255.0, f[2] as f32 / 255.0);
+            ops.push_str(&format!("{:.3} {:.3} {:.3} rg\n", fr, fg, fb));
+            ops.push_str(&path);
+            ops.push_str(if style.fill_even_odd { "B*\n" } else { "B\n" });
             path.clear();
         }
     }
@@ -644,13 +779,33 @@ fn geometry_appearance(
         ops.push_str("S\n");
     }
     ops.push_str("Q\n");
+    // 端点实心圆/方块是描边标记，不能跟着填充 alpha/混合模式变淡（单独一个图形状态）。
+    if !marker_ops.is_empty() {
+        ops.push_str("q\n");
+        ops.push_str(&marker_ops);
+        ops.push_str("Q\n");
+    }
     let _ = (w, h, cjk);
+    let resources = if need_gs {
+        let mut gs = dictionary! {};
+        if multiply {
+            gs.set("BM", "Multiply");
+        }
+        if fill.is_some() {
+            gs.set("ca", Object::from(fill_alpha));
+        }
+        dictionary! {
+            "ExtGState" => dictionary! { "GS0" => gs },
+        }
+    } else {
+        dictionary! {}
+    };
     let id = doc.add_object(Stream::new(
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Form",
-            "BBox" => vec![0.into(), 0.into(), Object::Real(w), Object::Real(h)],
-            "Resources" => dictionary! {},
+            "BBox" => vec![0.into(), 0.into(), Object::from(w), Object::from(h)],
+            "Resources" => resources,
         },
         ops.into_bytes(),
     ));
@@ -683,7 +838,7 @@ impl PageRot {
 
 fn obj_num_f32(o: &Object) -> Option<f32> {
     match o {
-        Object::Real(f) => Some(*f),
+        Object::Real(f) => Some(*f as f32),
         Object::Integer(n) => Some(*n as f32),
         _ => None,
     }
@@ -788,7 +943,7 @@ fn undo_page_rotation_on_ap(doc: &mut Document, ap: &Object, rot: u16) {
     let _ = stream.dict.remove(b"Filter");
     stream.dict.set(
         "BBox",
-        vec![0.into(), 0.into(), Object::Real(nw), Object::Real(nh)],
+        vec![0.into(), 0.into(), Object::from(nw), Object::from(nh)],
     );
 }
 
@@ -804,8 +959,8 @@ fn map_annot_dict_to_raw(doc: &mut Document, d: &mut lopdf::Dictionary, pr: &Pag
         while i + 1 < arr.len() {
             if let (Some(x), Some(y)) = (obj_num_f32(&arr[i]), obj_num_f32(&arr[i + 1])) {
                 let (rx, ry) = pr.to_raw(x, y);
-                out.push(Object::Real(rx));
-                out.push(Object::Real(ry));
+                out.push(Object::from(rx));
+                out.push(Object::from(ry));
             }
             i += 2;
         }
@@ -854,10 +1009,10 @@ fn map_annot_dict_to_raw(doc: &mut Document, d: &mut lopdf::Dictionary, pr: &Pag
                 let (x0, x1) = (xs.iter().cloned().fold(f32::MAX, f32::min), xs.iter().cloned().fold(f32::MIN, f32::max));
                 let (y0, y1) = (ys.iter().cloned().fold(f32::MAX, f32::min), ys.iter().cloned().fold(f32::MIN, f32::max));
                 quads.extend([
-                    Object::Real(x0), Object::Real(y1),
-                    Object::Real(x1), Object::Real(y1),
-                    Object::Real(x1), Object::Real(y0),
-                    Object::Real(x0), Object::Real(y0),
+                    Object::from(x0), Object::from(y1),
+                    Object::from(x1), Object::from(y1),
+                    Object::from(x1), Object::from(y0),
+                    Object::from(x0), Object::from(y0),
                 ]);
             }
             i += 8;
@@ -878,10 +1033,10 @@ fn map_annot_dict_to_raw(doc: &mut Document, d: &mut lopdf::Dictionary, pr: &Pag
                 d.set(
                     "Rect",
                     Object::Array(vec![
-                        Object::Real(ax.min(bx)),
-                        Object::Real(ay.min(by)),
-                        Object::Real(ax.max(bx)),
-                        Object::Real(ay.max(by)),
+                        Object::from(ax.min(bx)),
+                        Object::from(ay.min(by)),
+                        Object::from(ax.max(bx)),
+                        Object::from(ay.max(by)),
                     ]),
                 );
             }
@@ -907,13 +1062,13 @@ fn map_annot_dict_to_raw(doc: &mut Document, d: &mut lopdf::Dictionary, pr: &Pag
                 d.set(
                     "KurisuLabel",
                     Object::Array(vec![
-                        Object::Real(px),
-                        Object::Real(py),
-                        Object::Real(ax),
-                        Object::Real(ay),
-                        Object::Real(ex),
-                        Object::Real(ey),
-                        Object::Real(vals[6]),
+                        Object::from(px),
+                        Object::from(py),
+                        Object::from(ax),
+                        Object::from(ay),
+                        Object::from(ex),
+                        Object::from(ey),
+                        Object::from(vals[6]),
                     ]),
                 );
             }
@@ -1116,18 +1271,19 @@ pub fn write_annotations_opts(
             let pad = a.style.width.max(0.1) * 0.5 + 0.5;
             for (i, o) in rect.iter_mut().take(4).enumerate() {
                 if let Object::Real(v) = o {
-                    *v += if i < 2 { -pad } else { pad };
+                    let delta = if i < 2 { -pad } else { pad };
+                    *v += delta as f64;
                 }
             }
         }
         let mut d = dictionary! {
             "Type" => "Annot",
             "C" => Object::Array(rgb(&a.style)),
-            "CA" => Object::Real(a.style.opacity as f32 / 255.0),
+            "CA" => Object::from(a.style.opacity as f32 / 255.0),
             "Border" => Object::Array(vec![
                 Object::Integer(0),
                 Object::Integer(0),
-                Object::Real(a.style.width.max(0.1)),
+                Object::from(a.style.width.max(0.1)),
             ]),
             "F" => Object::Integer(4), // Print
             "Rect" => Object::Array(rect.clone()),
@@ -1145,65 +1301,90 @@ pub fn write_annotations_opts(
                     let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
                     // 顺序：左上、右上、右下、左下（y 向上）
                     quads.extend([
-                        Object::Real(x0),
-                        Object::Real(y1),
-                        Object::Real(x1),
-                        Object::Real(y1),
-                        Object::Real(x1),
-                        Object::Real(y0),
-                        Object::Real(x0),
-                        Object::Real(y0),
+                        Object::from(x0),
+                        Object::from(y1),
+                        Object::from(x1),
+                        Object::from(y1),
+                        Object::from(x1),
+                        Object::from(y0),
+                        Object::from(x0),
+                        Object::from(y0),
                     ]);
                 }
                 d.set("QuadPoints", Object::Array(quads));
                 d.set(
                     "IC",
                     Object::Array(vec![
-                        Object::Real(a.style.stroke[0] as f32 / 255.0),
-                        Object::Real(a.style.stroke[1] as f32 / 255.0),
-                        Object::Real(a.style.stroke[2] as f32 / 255.0),
+                        Object::from(a.style.stroke[0] as f32 / 255.0),
+                        Object::from(a.style.stroke[1] as f32 / 255.0),
+                        Object::from(a.style.stroke[2] as f32 / 255.0),
                     ]),
                 );
                 true
             }
             Shape::Rect { .. } => {
                 d.set("Subtype", Object::Name(b"Square".to_vec()));
+                set_fill_ic(&mut d, &a.style);
                 true
             }
             Shape::Ellipse { .. } => {
                 d.set("Subtype", Object::Name(b"Circle".to_vec()));
+                set_fill_ic(&mut d, &a.style);
                 true
             }
-            Shape::Line { a: p, b: q, .. } | Shape::Arrow { a: p, b: q, .. } => {
+            Shape::Line { a: p, b: q, .. } => {
                 d.set("Subtype", Object::Name(b"Line".to_vec()));
                 d.set(
                     "L",
                     Object::Array(vec![
-                        Object::Real(p.x),
-                        Object::Real(p.y),
-                        Object::Real(q.x),
-                        Object::Real(q.y),
+                        Object::from(p.x),
+                        Object::from(p.y),
+                        Object::from(q.x),
+                        Object::from(q.y),
                     ]),
                 );
-                if matches!(shape, Shape::Arrow { .. }) {
+                true
+            }
+            Shape::Arrow { a: p, b: q, start_anchor, end_anchor, .. } => {
+                d.set("Subtype", Object::Name(b"Line".to_vec()));
+                d.set(
+                    "L",
+                    Object::Array(vec![
+                        Object::from(p.x),
+                        Object::from(p.y),
+                        Object::from(q.x),
+                        Object::from(q.y),
+                    ]),
+                );
+                d.set(
+                    "LE",
+                    Object::Array(vec![
+                        Object::Name(pdf_line_end_name(*start_anchor).to_vec()),
+                        Object::Name(pdf_line_end_name(*end_anchor).to_vec()),
+                    ]),
+                );
+                true
+            }
+            Shape::Polyline { points, start_anchor, end_anchor, .. } => {
+                d.set("Subtype", Object::Name(b"PolyLine".to_vec()));
+                d.set("Vertices", Object::Array(verts(points)));
+                if !matches!(start_anchor, crate::annotations::AnchorStyle::None)
+                    || !matches!(end_anchor, crate::annotations::AnchorStyle::None)
+                {
                     d.set(
                         "LE",
                         Object::Array(vec![
-                            Object::Name(b"None".to_vec()),
-                            Object::Name(b"ClosedArrow".to_vec()),
+                            Object::Name(pdf_line_end_name(*start_anchor).to_vec()),
+                            Object::Name(pdf_line_end_name(*end_anchor).to_vec()),
                         ]),
                     );
                 }
                 true
             }
-            Shape::Polyline { points, .. } => {
-                d.set("Subtype", Object::Name(b"PolyLine".to_vec()));
-                d.set("Vertices", Object::Array(verts(points)));
-                true
-            }
             Shape::Polygon { points, .. } => {
                 d.set("Subtype", Object::Name(b"Polygon".to_vec()));
                 d.set("Vertices", Object::Array(verts(points)));
+                set_fill_ic(&mut d, &a.style);
                 true
             }
             // 插入的图片：嵌成 Image XObject（带 SMask 透明），用 /Stamp 外观流绘制。
@@ -1309,10 +1490,10 @@ pub fn write_annotations_opts(
                         "Type" => "XObject",
                         "Subtype" => "Form",
                         "BBox" => vec![
-                            Object::Real(mx0),
-                            Object::Real(my0),
-                            Object::Real(mx1),
-                            Object::Real(my1),
+                            Object::from(mx0),
+                            Object::from(my0),
+                            Object::from(mx1),
+                            Object::from(my1),
                         ],
                         "Resources" => dictionary! {
                             "XObject" => dictionary! { "Im0" => Object::Reference(img_id) },
@@ -1325,10 +1506,10 @@ pub fn write_annotations_opts(
                 // /Rect 和 BBox 等大（同一个中心），映射才是纯平移
                 let (rw, rh) = ((mx1 - mx0) * 0.5, (my1 - my0) * 0.5);
                 d.set("Rect", Object::Array(vec![
-                    Object::Real(cx - rw),
-                    Object::Real(cy - rh),
-                    Object::Real(cx + rw),
-                    Object::Real(cy + rh),
+                    Object::from(cx - rw),
+                    Object::from(cy - rh),
+                    Object::from(cx + rw),
+                    Object::from(cy + rh),
                 ]));
                 d.set("AP", dictionary! { "N" => Object::Reference(form_id) });
                 true
@@ -1375,9 +1556,9 @@ pub fn write_annotations_opts(
                                 d.set(
                                     "IC",
                                     Object::Array(vec![
-                                        Object::Real(a.style.stroke[0] as f32 / 255.0),
-                                        Object::Real(a.style.stroke[1] as f32 / 255.0),
-                                        Object::Real(a.style.stroke[2] as f32 / 255.0),
+                                        Object::from(a.style.stroke[0] as f32 / 255.0),
+                                        Object::from(a.style.stroke[1] as f32 / 255.0),
+                                        Object::from(a.style.stroke[2] as f32 / 255.0),
                                     ]),
                                 );
                             }
@@ -1404,15 +1585,15 @@ pub fn write_annotations_opts(
                             // 否则最后一个字（如 ±0.000 的最右 0）会被 BBox 裁掉。
                             let pad = 2.0f32;
                             let trect = vec![
-                                Object::Real(pos.x - tw * 0.5 - pad),
-                                Object::Real(pos.y - th * 0.5 - pad),
-                                Object::Real(pos.x + tw * 0.5 + pad),
-                                Object::Real(pos.y + th * 0.5 + pad),
+                                Object::from(pos.x - tw * 0.5 - pad),
+                                Object::from(pos.y - th * 0.5 - pad),
+                                Object::from(pos.x + tw * 0.5 + pad),
+                                Object::from(pos.y + th * 0.5 + pad),
                             ];
                             let mut td = dictionary! {
                                 "Type" => "Annot",
                                 "Subtype" => "FreeText",
-                                "CA" => Object::Real(a.style.opacity as f32 / 255.0),
+                                "CA" => Object::from(a.style.opacity as f32 / 255.0),
                                 "F" => Object::Integer(4),
                                 "Rect" => Object::Array(trect.clone()),
                                 "Contents" => pdf_text_obj(&shown),
@@ -1464,10 +1645,10 @@ pub fn write_annotations_opts(
                 d.set(
                     "L",
                     Object::Array(vec![
-                        Object::Real(p.x),
-                        Object::Real(p.y),
-                        Object::Real(q.x),
-                        Object::Real(q.y),
+                        Object::from(p.x),
+                        Object::from(p.y),
+                        Object::from(q.x),
+                        Object::from(q.y),
                     ]),
                 );
                 d.set("Contents", pdf_text_obj("尺寸标注"));
@@ -1485,10 +1666,10 @@ pub fn write_annotations_opts(
                 d.set(
                     "L",
                     Object::Array(vec![
-                        Object::Real(center.x),
-                        Object::Real(center.y),
-                        Object::Real(on.x),
-                        Object::Real(on.y),
+                        Object::from(center.x),
+                        Object::from(center.y),
+                        Object::from(on.x),
+                        Object::from(on.y),
                     ]),
                 );
                 d.set("Contents", pdf_text_obj("半径测量"));
@@ -1549,8 +1730,8 @@ pub fn write_annotations_opts(
                         "BBox" => vec![
                             0.into(),
                             0.into(),
-                            Object::Real(bw),
-                            Object::Real(bh),
+                            Object::from(bw),
+                            Object::from(bh),
                         ],
                         "Resources" => dictionary! {
                             "Font" => dictionary! { cjk.res_name => cjk.font_ref.clone() },
@@ -1564,10 +1745,10 @@ pub fn write_annotations_opts(
                 d.set(
                     "Rect",
                     Object::Array(vec![
-                        Object::Real(cx - bw * 0.5),
-                        Object::Real(cy - bh * 0.5),
-                        Object::Real(cx + bw * 0.5),
-                        Object::Real(cy + bh * 0.5),
+                        Object::from(cx - bw * 0.5),
+                        Object::from(cy - bh * 0.5),
+                        Object::from(cx + bw * 0.5),
+                        Object::from(cy + bh * 0.5),
                     ]),
                 );
                 d.set("AP", dictionary! { "N" => Object::Reference(form_id) });
@@ -1625,10 +1806,10 @@ pub fn write_annotations_opts(
                 let lines = shown.split('\n').count() as f32;
                 let th = lines * fs * a.style.line_spacing.clamp(0.8, 3.0) + 4.0;
                 let trect = vec![
-                    Object::Real(pos.x),
-                    Object::Real(pos.y - th),
-                    Object::Real(pos.x + tw + 4.0),
-                    Object::Real(pos.y),
+                    Object::from(pos.x),
+                    Object::from(pos.y - th),
+                    Object::from(pos.x + tw + 4.0),
+                    Object::from(pos.y),
                 ];
                 d.set("Rect", Object::Array(trect.clone()));
                 d.set("Subtype", Object::Name(b"FreeText".to_vec()));
@@ -1677,9 +1858,9 @@ pub fn write_annotations_opts(
                     d.set(
                         "IC",
                         Object::Array(vec![
-                            Object::Real(fc[0] as f32 / 255.0),
-                            Object::Real(fc[1] as f32 / 255.0),
-                            Object::Real(fc[2] as f32 / 255.0),
+                            Object::from(fc[0] as f32 / 255.0),
+                            Object::from(fc[1] as f32 / 255.0),
+                            Object::from(fc[2] as f32 / 255.0),
                         ]),
                     );
                 }
@@ -1689,7 +1870,7 @@ pub fn write_annotations_opts(
                         "BS",
                         dictionary! {
                             "S" => "S",
-                            "W" => Object::Real(a.style.width.max(0.1)),
+                            "W" => Object::from(a.style.width.max(0.1)),
                         },
                     );
                 }
@@ -1731,7 +1912,7 @@ pub fn write_annotations_opts(
                     }
                 };
                 let (ap, arect) = label_appearance(&mut doc, &shown, &a.style, box_rect, &leader, &cjk);
-                d.set("Rect", Object::Array(arect.iter().map(|v| Object::Real(*v)).collect()));
+                d.set("Rect", Object::Array(arect.iter().map(|v| Object::from(*v)).collect()));
                 d.set("Subtype", Object::Name(b"FreeText".to_vec()));
                 d.set("Contents", pdf_text_obj(&shown));
                 d.set("AP", dictionary! { "N" => ap });
@@ -1753,14 +1934,14 @@ pub fn write_annotations_opts(
                 let _ = d.remove(b"C");
                 // 自定义数据：KurisuPDF 重新打开时恢复成可编辑的两次点击标签（引线 + 文本框）。
                 let mut lbl = vec![
-                    Object::Real(pos.x),
-                    Object::Real(pos.y),
-                    Object::Real(anchor.x),
-                    Object::Real(anchor.y),
+                    Object::from(pos.x),
+                    Object::from(pos.y),
+                    Object::from(anchor.x),
+                    Object::from(anchor.y),
                 ];
                 if let Some(el) = elbow {
-                    lbl.push(Object::Real(el.x));
-                    lbl.push(Object::Real(el.y));
+                    lbl.push(Object::from(el.x));
+                    lbl.push(Object::from(el.y));
                     lbl.push(Object::Integer(1));
                 } else {
                     lbl.push(Object::Integer(0));
@@ -2566,7 +2747,7 @@ mod clip_tests {
                 continue;
             }
             let num = |o: &Object| match o {
-                Object::Real(v) => *v,
+                Object::Real(v) => *v as f32,
                 Object::Integer(v) => *v as f32,
                 _ => 0.0,
             };
@@ -2594,6 +2775,208 @@ mod clip_tests {
             }
         }
         assert!(poly_w.is_some() && text_w.is_some(), "应同时导出 PolyLine 与 FreeText");
+        let _ = std::fs::remove_file(&dst);
+    }
+}
+
+#[cfg(test)]
+mod endpoint_export_tests {
+    use super::*;
+    use crate::annotations::{AnchorStyle, Annotation, Pt, Shape, Style};
+
+    fn annot(id: u64, shape: Shape) -> Annotation {
+        Annotation {
+            id,
+            page: 0,
+            shape,
+            style: Style::default(),
+            content: String::new(),
+            from_pdf: false,
+            visible: true,
+            locked: false,
+            rot: 0.0,
+            label_off: Pt::default(),
+            symbol_texts: vec![],
+            symbol_size_locked: false,
+        }
+    }
+
+    #[test]
+    fn arrow_and_polyline_endpoints_export_line_endings_and_markers() {
+        let src = Path::new("test_bookmarks.pdf");
+        if !src.exists() {
+            return;
+        }
+        let dst = std::env::temp_dir().join(format!(
+            "kurisu-endpoint-export-{}-{}.pdf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let items = vec![
+            annot(
+                1,
+                Shape::Arrow {
+                    a: Pt::new(60.0, 600.0),
+                    b: Pt::new(160.0, 640.0),
+                    bulge: 0.0,
+                    start_anchor: AnchorStyle::Dot,
+                    end_anchor: AnchorStyle::Arrow,
+                },
+            ),
+            annot(
+                2,
+                Shape::Polyline {
+                    points: vec![Pt::new(60.0, 520.0), Pt::new(150.0, 540.0), Pt::new(220.0, 500.0)],
+                    bulges: vec![0.0; 3],
+                    start_anchor: AnchorStyle::Square,
+                    end_anchor: AnchorStyle::Dot,
+                },
+            ),
+        ];
+        let lib = crate::symbols::SymbolLibrary::default();
+        let seq = crate::annotations::SeqConfig::default();
+        write_annotations(src, &dst, &items, &Default::default(), None, None, &lib, &seq)
+            .expect("写端点标注");
+        let doc = Document::load(&dst).expect("打开导出 PDF");
+        let pages = doc.get_pages();
+        let page = doc.get_dictionary(*pages.get(&1).unwrap()).unwrap();
+        let annots = page.get(b"Annots").unwrap().as_array().unwrap();
+        let mut le_lines: Vec<Vec<String>> = Vec::new();
+        let mut saw_square_fill = false;
+        let mut saw_dot_curve = false;
+        for a in annots {
+            let d = doc.get_dictionary(a.as_reference().unwrap()).unwrap();
+            let sub = d.get(b"Subtype").unwrap().as_name().unwrap();
+            if sub != b"Line" && sub != b"PolyLine" {
+                continue;
+            }
+            if let Ok(le) = d.get(b"LE") {
+                let names = le
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|o| String::from_utf8_lossy(o.as_name().unwrap()).into_owned())
+                    .collect::<Vec<_>>();
+                le_lines.push(names);
+            }
+            let ap = d.get(b"AP").unwrap().as_dict().unwrap();
+            let n = ap.get(b"N").unwrap().as_reference().unwrap();
+            if let Object::Stream(s) = doc.get_object(n).unwrap() {
+                let ops = String::from_utf8_lossy(&s.content);
+                if ops.contains("re f") {
+                    saw_square_fill = true;
+                }
+                if ops.contains("c\n") && ops.contains("rg\n") {
+                    saw_dot_curve = true;
+                }
+            }
+        }
+        assert!(le_lines.iter().any(|v| v == &["Circle", "OpenArrow"]), "箭头/端点 /LE 应写入：{le_lines:?}");
+        assert!(le_lines.iter().any(|v| v == &["Square", "Circle"]), "折线端点 /LE 应写入：{le_lines:?}");
+        assert!(saw_square_fill, "方块端点应在外观流里画成填充矩形");
+        assert!(saw_dot_curve, "圆点端点应在外观流里画成填充圆");
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn filled_polygon_exports_multiply_fill_and_interior_color() {
+        let src = Path::new("test_bookmarks.pdf");
+        if !src.exists() {
+            return;
+        }
+        let dst = std::env::temp_dir().join(format!(
+            "kurisu-multiply-export-{}-{}.pdf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut a = annot(
+            1,
+            Shape::Polygon {
+                points: vec![
+                    Pt::new(80.0, 560.0),
+                    Pt::new(260.0, 560.0),
+                    Pt::new(260.0, 680.0),
+                    Pt::new(80.0, 680.0),
+                ],
+                bulges: vec![0.0; 4],
+            },
+        );
+        a.style.fill = Some([240, 120, 80]);
+        a.style.fill_alpha = 60;
+        a.style.set_blend(crate::annotations::BlendMode::Multiply);
+        let lib = crate::symbols::SymbolLibrary::default();
+        let seq = crate::annotations::SeqConfig::default();
+        write_annotations(
+            src,
+            &dst,
+            &[a],
+            &Default::default(),
+            None,
+            None,
+            &lib,
+            &seq,
+        )
+        .expect("写多重填充多边形");
+        let doc = Document::load(&dst).expect("打开导出 PDF");
+        let pages = doc.get_pages();
+        let page = doc.get_dictionary(*pages.get(&1).unwrap()).unwrap();
+        let annots = page.get(b"Annots").unwrap().as_array().unwrap();
+        let d = doc
+            .get_dictionary(annots[0].as_reference().unwrap())
+            .unwrap();
+        assert!(d.get(b"IC").is_ok(), "填充多边形应写入 /IC 供重新打开恢复填充");
+        let ap = d.get(b"AP").unwrap().as_dict().unwrap();
+        let n = ap.get(b"N").unwrap().as_reference().unwrap();
+        let Object::Stream(stream) = doc.get_object(n).unwrap() else {
+            panic!("外观流应是 Stream");
+        };
+        let ops = String::from_utf8_lossy(&stream.content);
+        assert!(ops.contains("/GS0 gs"), "应引用 ExtGState：{ops}");
+        assert!(ops.contains("B"), "闭合填充应使用填充+描边操作：{ops}");
+        assert!(
+            ops.contains("0.941 0.471 0.314 rg"),
+            "外观流应画出填充色：{ops}"
+        );
+        let res = stream.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let gs = res
+            .get(b"ExtGState")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"GS0")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert_eq!(
+            gs.get(b"BM").unwrap().as_name().unwrap(),
+            b"Multiply",
+            "ExtGState 应带 /BM /Multiply"
+        );
+        let ca = match gs.get(b"ca").unwrap() {
+            Object::Real(v) => *v,
+            _ => panic!("ca 应为实数"),
+        };
+        assert!((ca - 60.0 / 255.0).abs() < 0.01, "ca 应等于填充透明度：{ca}");
+        // 重新读取时 /IC、/BM、/ca 能恢复填充色、多重模式和填充透明度。
+        let pages = crate::annotations::read_annot_info(&dst).expect("重新读取导出 PDF");
+        let info = pages
+            .iter()
+            .flat_map(|p| p.annots.iter())
+            .find(|i| i.fill.is_some())
+            .expect("重新读取应识别到 /IC 填充色");
+        assert_eq!(info.fill, Some([240, 120, 80]));
+        assert!(info.multiply, "重新读取应识别 /BM /Multiply");
+        let ap_alpha = info.ap_alpha.expect("重新读取应识别 /ca");
+        assert!(
+            (ap_alpha - 60.0 / 255.0).abs() < 0.01,
+            "重新读取应恢复填充透明度：{ap_alpha}"
+        );
         let _ = std::fs::remove_file(&dst);
     }
 }

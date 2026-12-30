@@ -22,6 +22,7 @@ mod app_paint;
 mod app_ui;
 mod clipboard;
 mod console;
+mod multiply_gl;
 mod compare;
 mod demo;
 mod diag;
@@ -65,8 +66,8 @@ pub(crate) static ANNOT_DEMO_SEEDED: std::sync::atomic::AtomicBool = std::sync::
 
 /// 属性面板高度估算（像素）：必须用常数，否则尺寸↔位置互相影响会每帧抖动、背景框画到外面；每加一行控件要同步。
 pub(crate) fn props_panel_height(has_text_row: bool, extra_line: bool) -> f32 {
-    // 基础行：颜色/线型、线宽、不透明、字号、旋转、图层、底部命令按钮
-    // （节点操作浮条在画布节点旁，不算进主面板高度）
+    // 基础行：线宽、不透明、旋转、底部命令按钮（颜色/线型/叠加/填充规则/端点/图层等图标）；
+    // 文字/标签另有字号行与文字属性行；节点操作浮条在画布节点旁，不算进主面板高度。
     let mut h = 230.0;
     if has_text_row {
         // 加粗/倾斜/对齐行 + 字体行 + 行距行
@@ -867,8 +868,12 @@ pub mod dimstd {
     pub const WITNESS_OVER_MM: f32 = 2.0;
     pub const TICK_MM: f32 = 2.5;
     pub const TEXT_GAP_MM: f32 = 1.0;
-    /// 尺寸线离图形 8mm：太近会和轮廓并成双线，建筑图相邻尺寸线一般隔 7~10mm。
-    pub const DIM_LINE_GAP_MM: f32 = 8.0;
+    /// 图样轮廓线以外的尺寸线距轮廓线不宜小于 10mm（GB/T 50001）；
+    /// 平行排列的尺寸线间距宜为 7~10mm，并保持一致。
+    pub const DIM_LINE_GAP_MM: f32 = 10.0;
+    /// 尺寸线偏移允许范围（mm）：首道尺寸线不小于 10mm；上限留给复杂图纸手动避让。
+    pub const DIM_LINE_MIN_MM: f32 = 10.0;
+    pub const DIM_LINE_MAX_MM: f32 = 50.0;
 }
 
 /// 预渲染的图标尺寸（每个都单独超采样生成，见 assets/make_app_icon.py）。
@@ -1190,6 +1195,68 @@ pub(crate) struct PageDialog {
     error: Option<String>,
 }
 
+/// 新建空白 PDF 可选图幅（GB/T 50001 常用 A0~A4，毫米）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaperSize {
+    A0,
+    A1,
+    A2,
+    A3,
+    A4,
+}
+
+impl PaperSize {
+    pub const ALL: [PaperSize; 5] = [
+        PaperSize::A0,
+        PaperSize::A1,
+        PaperSize::A2,
+        PaperSize::A3,
+        PaperSize::A4,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PaperSize::A0 => "A0",
+            PaperSize::A1 => "A1",
+            PaperSize::A2 => "A2",
+            PaperSize::A3 => "A3",
+            PaperSize::A4 => "A4",
+        }
+    }
+
+    /// 纵向尺寸（宽, 高），毫米。
+    pub fn portrait_mm(self) -> (f32, f32) {
+        match self {
+            PaperSize::A0 => (841.0, 1189.0),
+            PaperSize::A1 => (594.0, 841.0),
+            PaperSize::A2 => (420.0, 594.0),
+            PaperSize::A3 => (297.0, 420.0),
+            PaperSize::A4 => (210.0, 297.0),
+        }
+    }
+
+    /// 页面尺寸（PDF 点），按方向交换宽高。
+    pub fn size_pt(self, landscape: bool) -> (f32, f32) {
+        let (w, h) = self.portrait_mm();
+        let (w, h) = if landscape { (h, w) } else { (w, h) };
+        (w * 72.0 / 25.4, h * 72.0 / 25.4)
+    }
+}
+
+pub(crate) struct BlankPdfDialog {
+    pub(crate) paper: PaperSize,
+    pub(crate) landscape: bool,
+}
+
+impl Default for BlankPdfDialog {
+    fn default() -> Self {
+        Self {
+            paper: PaperSize::A4,
+            landscape: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PwdMode {
     Unlock,
@@ -1301,6 +1368,9 @@ struct PdfApp {
     props_rect: Option<egui::Rect>,
     editor_rect: Option<egui::Rect>,
     menu_rect: Option<egui::Rect>,
+    /// 鼠标悬停在折线/线段上时的总长浮签（3 秒后自动消失）。
+    hover_len_hint: Option<HoverLenHint>,
+    hover_len_hovered: Option<u64>,
     show_pdf_annots: bool,
     calib_first: Option<(usize, Pt)>,
     scale_ref: Option<ScaleRefPick>,
@@ -1391,6 +1461,7 @@ struct PdfApp {
     key_capture: Option<shortcuts::Action>,
     pwd_dialog: Option<PwdDialog>,
     page_dialog: Option<PageDialog>,
+    blank_pdf_dialog: Option<BlankPdfDialog>,
     theme_applied: Option<bool>,
     ui_scale: f32,
     ppp: f32,
@@ -1417,6 +1488,12 @@ struct PdfApp {
     watermark_text: String,
     fixed_label_text: String,
     page_number_enabled: bool,
+}
+
+pub(crate) struct HoverLenHint {
+    pub(crate) text: String,
+    pub(crate) pos: egui::Pos2,
+    pub(crate) entered: std::time::Instant,
 }
 
 pub(crate) struct DragState {

@@ -293,7 +293,7 @@ impl PdfApp {
             if pressed {
                 match &mut self.annot.draft {
                     Some(draft) if draft.page == page => match &mut draft.shape {
-                        Shape::Polyline { points, bulges }
+                        Shape::Polyline { points, bulges, .. }
                         | Shape::Polygon { points, bulges }
                         | Shape::MeasureArea { points, bulges } => {
                             points.push(pt);
@@ -357,13 +357,11 @@ impl PdfApp {
                             self.annot.select_only(id);
                         }
                         self.annot.selected = Some(id);
-                        let (style, kind, from_pdf) = match self.annot.get(id) {
-                            Some(a) => (a.style.clone(), shape_kind_label(&a.shape), a.from_pdf),
-                            None => (self.annot.style.clone(), "", true),
+                        let (style, kind) = match self.annot.get(id) {
+                            Some(a) => (a.style.clone(), shape_kind_label(&a.shape)),
+                            None => (self.annot.style.clone(), ""),
                         };
-                        if !from_pdf {
-                            self.annot.style = style;
-                        }
+                        self.annot.style = style;
                         if !kind.is_empty() {
                             if stack.len() > 1 {
                                 let n = stack.len();
@@ -507,6 +505,8 @@ impl PdfApp {
                             a: pt,
                             b: pt,
                             bulge: 0.0,
+                            start_anchor: annotations::AnchorStyle::None,
+                            end_anchor: annotations::AnchorStyle::Arrow,
                         },
                         _ => return false,
                     };
@@ -717,9 +717,7 @@ impl PdfApp {
                     self.toast(format!("已框选 {n} 个"));
                     if let Some(id) = self.annot.selected {
                         if let Some(a) = self.annot.get(id) {
-                            if !a.from_pdf {
-                                self.annot.style = a.style.clone();
-                            }
+                            self.annot.style = a.style.clone();
                         }
                     }
                 }
@@ -1090,7 +1088,7 @@ impl PdfApp {
             return;
         }
         match &mut draft.shape {
-            Shape::Polyline { points, bulges }
+            Shape::Polyline { points, bulges, .. }
             | Shape::Polygon { points, bulges }
             | Shape::MeasureArea { points, bulges } => {
                 if points.len() >= 2
@@ -1119,7 +1117,7 @@ impl PdfApp {
             // 不变量：bulges 与 points 等长
             debug_assert!(
                 match &draft.shape {
-                    Shape::Polyline { points, bulges } | Shape::Polygon { points, bulges } => {
+                    Shape::Polyline { points, bulges, .. } | Shape::Polygon { points, bulges } => {
                         bulges.len() <= points.len()
                     }
                     _ => true,

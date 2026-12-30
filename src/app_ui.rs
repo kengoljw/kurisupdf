@@ -555,6 +555,7 @@ impl PdfApp {
         self.close_confirm_window(&ctx);
         self.pwd_window(&ctx);
         self.page_dialog_window(&ctx);
+        self.blank_pdf_dialog_window(&ctx);
         if std::env::var("KURISU_MENU_PREVIEW").is_ok() {
             egui::Window::new("右键菜单预览")
                 .default_pos(egui::pos2(340.0, 130.0))

@@ -396,6 +396,8 @@ impl PdfApp {
                     Shape::Polyline {
                         points: pts.clone(),
                         bulges: vec![0.0; pts.len()],
+                        start_anchor: kurisupdf::annotations::AnchorStyle::None,
+                        end_anchor: kurisupdf::annotations::AnchorStyle::None,
                     }
                 };
                 self.annot.add(page, shape, style.clone());

@@ -132,6 +132,8 @@ impl Shape {
         Shape::Polyline {
             points,
             bulges: vec![0.0; n],
+            start_anchor: AnchorStyle::None,
+            end_anchor: AnchorStyle::None,
         }
     }
 
@@ -237,14 +239,18 @@ impl Shape {
                 b: r(*b),
                 bulge: *bulge,
             },
-            Shape::Arrow { a, b, bulge } => Shape::Arrow {
+            Shape::Arrow { a, b, bulge, start_anchor, end_anchor } => Shape::Arrow {
                 a: r(*a),
                 b: r(*b),
                 bulge: *bulge,
+                start_anchor: *start_anchor,
+                end_anchor: *end_anchor,
             },
-            Shape::Polyline { points, bulges } => Shape::Polyline {
+            Shape::Polyline { points, bulges, start_anchor, end_anchor } => Shape::Polyline {
                 points: rp(points),
                 bulges: bulges.clone(),
+                start_anchor: *start_anchor,
+                end_anchor: *end_anchor,
             },
             Shape::Polygon { points, bulges } => Shape::Polygon {
                 points: rp(points),
@@ -578,7 +584,7 @@ impl Shape {
     /// 返回边 i 的 (起点, 终点, 弧高)。
     pub fn edge(&self, i: usize) -> Option<(Pt, Pt, f32)> {
         match self {
-            Shape::Polyline { points, bulges } => {
+            Shape::Polyline { points, bulges, .. } => {
                 if i + 1 < points.len() {
                     Some((points[i], points[i + 1], bulges.get(i).copied().unwrap_or(0.0)))
                 } else {
@@ -694,7 +700,7 @@ impl Shape {
 
     pub fn set_edge_bulge(&mut self, i: usize, bulge: f32) -> bool {
         match self {
-            Shape::Polyline { bulges, points } => {
+            Shape::Polyline { bulges, points, .. } => {
                 if i + 1 < points.len() && i < bulges.len() {
                     bulges[i] = bulge;
                     true
@@ -736,7 +742,7 @@ impl Shape {
             .unwrap_or(a.lerp(&b, 0.5));
 
         match self {
-            Shape::Polyline { points, bulges } => {
+            Shape::Polyline { points, bulges, .. } => {
                 let n = points.len();
                 if edge + 1 < n {
                     // 规整长度，兼容 bulges 短于 points 的旧数据，避免越界
@@ -781,7 +787,7 @@ impl Shape {
 
     pub fn remove_vertex(&mut self, idx: usize) -> bool {
         match self {
-            Shape::Polyline { points, bulges } => {
+            Shape::Polyline { points, bulges, .. } => {
                 if points.len() > 2 && idx < points.len() {
                     if bulges.len() < points.len() {
                         bulges.resize(points.len(), 0.0);
@@ -817,7 +823,7 @@ impl Shape {
 
     pub fn arc_handle(&self) -> Option<Pt> {
         match self {
-            Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+            Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge, .. } => {
                 let mid = a.lerp(b, 0.5);
                 let (dx, dy) = (b.x - a.x, b.y - a.y);
                 let len = (dx * dx + dy * dy).sqrt().max(1e-6);
@@ -831,7 +837,7 @@ impl Shape {
 
     pub fn set_arc_from_handle(&mut self, handle: Pt) -> bool {
         match self {
-            Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+            Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge, .. } => {
                 let mid = a.lerp(b, 0.5);
                 let (dx, dy) = (b.x - a.x, b.y - a.y);
                 let len = (dx * dx + dy * dy).sqrt().max(1e-6);

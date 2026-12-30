@@ -8,10 +8,14 @@ const LIGHT_PANEL: egui::Color32 = paler(egui::Color32::from_rgb(0xE7, 0xD3, 0xB
 const LIGHT_WINDOW: egui::Color32 = paler(egui::Color32::from_rgb(0xF3, 0xE6, 0xD8), PALE);
 const CHESTNUT_DEEP: egui::Color32 = egui::Color32::from_rgb(0x9C, 0x4A, 0x28);
 const CHESTNUT_LINK: egui::Color32 = egui::Color32::from_rgb(0x86, 0x5A, 0x2C);
+/// 滑竿轨道：浅栗色，和浅色窗/面板拉开对比，整条总长一眼可见。
+const LIGHT_SLIDER_RAIL: egui::Color32 = egui::Color32::from_rgb(0xC9, 0xA0, 0x7C);
 
 const DARK_CANVAS: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x13, 0x10);
 const CHESTNUT_BRIGHT: egui::Color32 = egui::Color32::from_rgb(0xC8, 0x7A, 0x4E);
 const CHESTNUT_AMBER: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xA0, 0x6A);
+/// 深色主题下的滑竿轨道（浅栗色提亮，避免和深色窗口融在一起）。
+const DARK_SLIDER_RAIL: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x4A, 0x33);
 
 const fn mix_white(v: u8, n: u32) -> u8 {
     (((v as u32) * (8 - n) + 255 * n) / 8) as u8
@@ -62,7 +66,8 @@ fn visuals_light() -> egui::Visuals {
     v.widgets.noninteractive.fg_stroke =
         egui::Stroke::new(1.0, egui::Color32::from_rgb(0x6B, 0x52, 0x3C));
 
-    v.widgets.inactive.bg_fill = paler(egui::Color32::from_rgb(0xE0, 0xCB, 0xB4), PALE);
+    // egui 的滑竿轨道取自 widgets.inactive.bg_fill：用浅栗色填充整条轨道
+    v.widgets.inactive.bg_fill = LIGHT_SLIDER_RAIL;
     v.widgets.inactive.weak_bg_fill = paler(egui::Color32::from_rgb(0xEA, 0xD8, 0xC4), PALE);
     v.widgets.inactive.bg_stroke =
         egui::Stroke::new(1.0, paler(egui::Color32::from_rgb(0xD0, 0xB8, 0x9E), PALE));
@@ -112,7 +117,8 @@ fn visuals_dark() -> egui::Visuals {
     v.widgets.noninteractive.fg_stroke =
         egui::Stroke::new(1.0, egui::Color32::from_rgb(0xC2, 0xA8, 0x90));
 
-    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(0x38, 0x29, 0x1F);
+    // 滑竿轨道（深色主题）：浅栗色提亮，整条总长清晰可见
+    v.widgets.inactive.bg_fill = DARK_SLIDER_RAIL;
     v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(0x33, 0x25, 0x1C);
     v.widgets.inactive.bg_stroke =
         egui::Stroke::new(1.0, egui::Color32::from_rgb(0x43, 0x31, 0x26));

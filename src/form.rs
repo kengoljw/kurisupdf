@@ -649,7 +649,7 @@ fn text_appearance_stream(
             "Type" => "XObject",
             "Subtype" => "Form",
             "FormType" => 1,
-            "BBox" => vec![0.into(), 0.into(), Object::Real(w), Object::Real(h)],
+            "BBox" => vec![0.into(), 0.into(), Object::from(w), Object::from(h)],
             "Resources" => dictionary! {
                 "Font" => dictionary! { "Helv" => font_ref.clone() },
             },
@@ -711,7 +711,7 @@ fn check_appearance_stream(w: f32, h: f32, on: bool, radio: bool) -> Stream {
             "Type" => "XObject",
             "Subtype" => "Form",
             "FormType" => 1,
-            "BBox" => vec![0.into(), 0.into(), Object::Real(w), Object::Real(h)],
+            "BBox" => vec![0.into(), 0.into(), Object::from(w), Object::from(h)],
         },
         ops.into_bytes(),
     )

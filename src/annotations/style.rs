@@ -78,8 +78,9 @@ impl LineStyle {
 
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AnchorStyle {
+    #[default]
     None,
     Dot,
     Arrow,
@@ -433,6 +434,14 @@ pub struct Style {
     /// 长度标注按米写（默认毫米取整）；建筑图两种写法：`12480` / `12.5m`。
     #[serde(default)]
     pub len_meters: bool,
+    /// 长度尺寸标注（折线/线段）的尺寸线偏移，毫米。默认 10mm（GB/T 50001）。
+    #[serde(default = "default_dim_offset_mm")]
+    pub dim_offset_mm: f32,
+}
+
+/// 长度尺寸标注默认偏移（毫米，GB/T 50001：图样轮廓线以外的尺寸线距轮廓线不宜小于 10mm）。
+pub fn default_dim_offset_mm() -> f32 {
+    10.0
 }
 
 /// 默认行距倍数。
@@ -469,6 +478,7 @@ impl Default for Style {
             text_frame: false,
             text_font: TextFont::Sans,
             len_meters: false,
+            dim_offset_mm: default_dim_offset_mm(),
         }
     }
 }
@@ -483,6 +493,22 @@ pub fn dimension_line_mid(a: Pt, b: Pt, gap: f32) -> Pt {
 }
 
 impl Style {
+    /// 面板“叠加”行显示/生效的混合模式：整体叠加或填充叠加任一为 Multiple 就按多重处理，
+    /// 兼容 PDF 导入的高亮/填充只设了 `fill_blend` 的情况。
+    pub fn effective_blend(&self) -> BlendMode {
+        if self.blend == BlendMode::Multiply || self.fill_blend == BlendMode::Multiply {
+            BlendMode::Multiply
+        } else {
+            BlendMode::Normal
+        }
+    }
+
+    /// 切换整体叠加模式时同步填充混合，避免整体“常规”而填充仍“多重”的冲突。
+    pub fn set_blend(&mut self, mode: BlendMode) {
+        self.blend = mode;
+        self.fill_blend = mode;
+    }
+
     /// 序列化成 key=value 文本（用于「存为默认」）。
     pub fn to_conf(&self) -> String {
         let fill = match self.fill {
@@ -490,7 +516,7 @@ impl Style {
             None => "none".to_string(),
         };
         format!(
-            "stroke={},{},{}\nfill={fill}\nfill_alpha={}\nwidth={}\nline_style={}\nopacity={}\nblend={}\nfont_size={}\ncloud_scale={}\nscreen_fixed={}\nfill_even_odd={}\nfill_blend={}\nlabel_anchor={}\nlabel_pin={}\ntext_bold={}\ntext_font={}\ntext_italic={}\ntext_align={}\ndecimals={}\ntext_frame={}\nlen_meters={}\n",
+            "stroke={},{},{}\nfill={fill}\nfill_alpha={}\nwidth={}\nline_style={}\nopacity={}\nblend={}\nfont_size={}\ncloud_scale={}\nscreen_fixed={}\nfill_even_odd={}\nfill_blend={}\nlabel_anchor={}\nlabel_pin={}\ntext_bold={}\ntext_font={}\ntext_italic={}\ntext_align={}\ndecimals={}\ntext_frame={}\nlen_meters={}\ndim_offset_mm={}\n",
             self.stroke[0],
             self.stroke[1],
             self.stroke[2],
@@ -513,6 +539,7 @@ impl Style {
             self.decimals,
             self.text_frame as u8,
             self.len_meters as u8,
+            self.dim_offset_mm,
         )
     }
 
@@ -558,6 +585,7 @@ impl Style {
                 "text_font" => st.text_font = TextFont::from_index(v.parse().unwrap_or(0)),
                 "text_frame" => st.text_frame = v != "0",
                 "len_meters" => st.len_meters = v != "0",
+                "dim_offset_mm" => st.dim_offset_mm = v.parse().unwrap_or(st.dim_offset_mm),
                 "text_italic" => st.text_italic = v != "0",
                 "text_align" => st.text_align = TextAlign::from_index(v.parse().unwrap_or(0)),
                 "decimals" => st.decimals = v.parse().unwrap_or(st.decimals),
@@ -685,11 +713,11 @@ pub fn shape_length_pt(shape: &Shape) -> Option<f32> {
     };
 
     match shape {
-        Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge } => {
+        Shape::Line { a, b, bulge } | Shape::Arrow { a, b, bulge, .. } => {
             let seg = Shape::sample_arc(*a, *b, *bulge);
             Some(seg.windows(2).map(|w| w[0].dist(&w[1])).sum())
         }
-        Shape::Polyline { points, bulges } => Some(polyline_len(points, bulges, false)),
+        Shape::Polyline { points, bulges, .. } => Some(polyline_len(points, bulges, false)),
         Shape::Polygon { points, bulges } => Some(polyline_len(points, bulges, true)),
         Shape::MeasureLen { points } => Some(polyline_len(points, &[], false)),
         Shape::MeasureArea { points, bulges } => Some(polyline_len(points, bulges, true)),

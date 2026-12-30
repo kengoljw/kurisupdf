@@ -20,8 +20,8 @@ AnnotStore { items, tool, style, default_style, selected, sub, draft, next_id, m
 |---|---|---|
 | `Rect { a, b }` | 轴对齐矩形 | **四个角**（a、(b.x,a.y)、b、(a.x,b.y)；几何仍是 a/b 两个对角） |
 | `Ellipse { a, b }` | 椭圆（a,b 为包围盒角点） | a, b |
-| `Line { a, b, bulge }` / `Arrow { a, b, bulge }` | 线段 / 箭头，`bulge` 为弧高（0=直线） | a, b + 弧手柄 |
-| `Polyline { points, bulges }` / `Polygon { points, bulges }` | 折线 / 闭合多边形 | 每个顶点 |
+| `Line { a, b, bulge }` / `Arrow { a, b, bulge, start_anchor, end_anchor }` | 线段 / 箭头，`bulge` 为弧高（0=直线）；箭头默认终点为 `Arrow`，旧 json 缺字段自动兼容 | a, b + 弧手柄 |
+| `Polyline { points, bulges, start_anchor, end_anchor }` / `Polygon { points, bulges }` | 折线 / 闭合多边形；折线始末点可选 无/圆点/箭头/方块 | 每个顶点 |
 | `Label { pos, anchor, text }` | 标签：文字框左上角 + 引线指向点 | pos, anchor |
 | `Text { pos, text }` / `Freehand { points }` | 纯文字 / 自由绘制 | pos / 所有点 |
 | `MeasureLen { points }` / `MeasureArea { points, bulges }` | 测长（多点折线）/ 测面积（闭合多边形） | 每个顶点 |
@@ -52,7 +52,7 @@ AnnotStore { items, tool, style, default_style, selected, sub, draft, next_id, m
 |---|---|
 | `stroke: [u8;3]` / `fill: Option<[u8;3]>` + `fill_alpha` | 描边/文字色；填充与透明度 |
 | `fill_blend` / `fill_even_odd` | `Normal` 覆盖 / `Multiply` 正片叠底（真逐像素）；false=非零环绕，true=奇偶 |
-| `width` / `line_style` / `opacity` / `blend` | 线宽、线型（实/虚/点/点划）、整体不透明度（填充会与 `fill_alpha` 相乘）；`blend` 叠加模式（正常/滤色/叠加/正片叠底）只对描边近似调色，**不是真混合** |
+| `width` / `line_style` / `opacity` / `blend` | 线宽、线型（实/虚/点/点划/云线）、整体不透明度（填充会与 `fill_alpha` 相乘）；`blend` 叠加模式：面板提供「常规 / 多重（正片叠底）」两项，填充用页面纹理逐像素相乘，描边/文字仍走近似调色；闭合图形填充写回 `/IC` 和外观流 `B`/`B*`（含 `/ca` 填充透明度），叠加模式写回 `/BM /Multiply` |
 | `font_size` / `text_bold` / `text_italic` / `text_align` / `text_font` | 文字；字体：默认 / 细体 / 宋体 / 仿宋 / 黑体 / 楷体（`TextFont`） |
 | `len_meters` / `text_frame` / `label_anchor` / `label_pin` | `false`=毫米取整不带单位，`true`=米一位小数 + `m`；文字边框（`stroke` + `width`，填充用 `fill`）；标签引线端点样式、引脚位置 |
 | `cloud_scale` / `screen_fixed` | 云线波浪大小；线宽/字号固定为屏幕像素 |

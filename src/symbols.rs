@@ -223,7 +223,7 @@ impl SymbolDef {
                         .collect();
                     paths.push(SymbolPath::outline(pts, a.style.fill.is_some()));
                 }
-                Shape::Line { a: p, b: q, bulge } | Shape::Arrow { a: p, b: q, bulge } => {
+                Shape::Line { a: p, b: q, bulge } | Shape::Arrow { a: p, b: q, bulge, .. } => {
                     let pts = Shape::sample_arc(*p, *q, *bulge);
                     paths.push(SymbolPath::line(pts.into_iter().map(u).collect()));
                 }

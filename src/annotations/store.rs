@@ -461,6 +461,7 @@ impl AnnotStore {
             mix(a.style.text_frame as u64);
             mix(a.style.text_font.as_index() as u64);
             mix(a.style.len_meters as u64);
+            mix(a.style.dim_offset_mm.to_bits() as u64);
             mix(a.style.fill.map(|f| f[0] as u64).unwrap_or(0) * 31 + a.style.fill_alpha as u64);
             if let Some(t) = a.shape.text() {
                 for b in t.bytes() {
