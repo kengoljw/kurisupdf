@@ -11,6 +11,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "roadmap-vector-import.md"
 MAIN = ROOT / "docs" / "roadmap.md"
+G5 = ROOT / "docs" / "dev-roadmap-g5.md"
 DENY = ROOT / "deny.toml"
 HEAD = ["topic: DOCIMPORT-VECTOR", "触发：", "复检：90 天"]
 
@@ -23,7 +24,7 @@ def checks():
     for h in HEAD:
         if not any(l.startswith(h) for l in first):
             return None, f"文档头缺固定行：{h}"
-    for anchor in ["14.1", "14.4", "P0", "MPL-2.0", "回滚", "八环自证"]:
+    for anchor in ["15.1", "15.4", "V0", "MPL-2.0", "回滚", "八环自证", "暂缓"]:
         if anchor not in text:
             return None, f"缺锚点：{anchor}"
     if "AGPL" not in text or "进程外" not in text:
@@ -32,8 +33,16 @@ def checks():
         main_text = MAIN.read_text(encoding="utf-8")
         if "roadmap-vector-import.md" not in main_text:
             return None, "主 roadmap.md 缺本路线图指针"
+        if "15.1–15.13" not in main_text:
+            return None, "主 roadmap.md 缺 15.x 阶段登记"
     else:
         return None, "主 roadmap.md 不存在"
+    if G5.exists():
+        g5_text = G5.read_text(encoding="utf-8")
+        if "roadmap-vector-import.md" not in g5_text or "P9" not in g5_text:
+            return None, "dev-roadmap-g5.md 缺 P9 / 矢量路线图指针（合并未落地）"
+    else:
+        return None, "dev-roadmap-g5.md 不存在（合并目标缺失）"
     if DENY.exists():
         allow = DENY.read_text(encoding="utf-8")
         if '"MPL-2.0"' not in allow:

@@ -1,6 +1,6 @@
 # 路线图
 
-状态：✅ 完成 / 🟡 部分 / ⬜ 未开始。历史推进过程见 `docs/decisions.md`。设计文件（PSD/AI/SVG/EPS）导入路线见 [roadmap-vector-import.md](roadmap-vector-import.md)。
+状态：✅ 完成 / 🟡 部分 / ⬜ 未开始。历史推进过程见 `docs/decisions.md`。
 
 ## 已完成
 
@@ -105,6 +105,22 @@
 - 模型 `Shape::Image { asset: String, a: Pt, b: Pt }`，`asset` 为内容哈希；图片存 `<pdf>.kurisu-assets/<hash>.png`，侧车只存 id（绿色版拷文件夹仍可用）。
 - 屏幕：`a→b` 放置框可拖动/缩放/旋转，正片叠底（`BlendMode::Multiply`），另有「正常覆盖」；粘贴/拖入图片直接落位（`Ctrl+V` 图片分支）。
 - 写回：PNG 作 Image XObject（`/FlateDecode` + `/SMask` 保留透明）挂页资源，`/Stamp` 外观流绘制（`q <矩阵> cm /Img Do Q`，`/BM /Multiply` 用于叠加）。
+
+## 下一阶段（2026-12-30 起）
+
+总交接文档：[dev-roadmap-g5.md](dev-roadmap-g5.md)（MinerU 借鉴 P1–P8 + 设计文件导入 P9）。
+
+| 编号 | 内容 | 状态 |
+|---|---|---|
+| 14.1 | 页面文字结构化导出（Markdown / 带坐标 JSON） | 🟡 WIP `textexport.rs` 已入库 |
+| 14.2 | 图纸库跨文件离线全文搜索 | 🟡 WIP `library.rs` 已入库待接线 |
+| 14.3 | 轻量多格式导入 docx/pptx/xlsx/txt/md → 可批注 PDF | 🟡 WIP `docimport.rs` 已入库 |
+| 14.4 | OCR（Windows 自带，零打包） | ⬜ |
+| 14.5 | 审阅报告（HTML：标注 + 页截图 + 附近原文） | ⬜ |
+| 14.6 | 扫描件倾斜矫正（预览可撤） | ⬜ |
+| 14.7 | 矢量表格抽取 CSV / Markdown | ⬜ |
+| 14.8 | 收尾（性能 / 打包 / 文档 / 回归） | ⬜ |
+| 15.1–15.13 | 设计文件导入 PSD/AI/SVG/EPS（读取 · 显示 · 批注导出），详规 [roadmap-vector-import.md](roadmap-vector-import.md) | ⬜ 暂缓（2026-12-30 用户指示） |
 
 ## 已知风险 / 已知限制
 

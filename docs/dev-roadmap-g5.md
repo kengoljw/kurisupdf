@@ -277,9 +277,40 @@ roadmap 旧结论“OCR 需几十 MB 模型破坏绿色版”依然成立；因�
 
 ---
 
+## P9 设计文件导入（PSD/AI/SVG/EPS，暂缓）
+
+> 2026-12-30 用户立项并要求**暂缓实施**；本节为摘要，权威详规（选型/保真口径/15.1–15.13 阶段/样张/回滚）见 [roadmap-vector-import.md](roadmap-vector-import.md)。
+
+### 目标与边界
+- **做**：PSD/AI/SVG/EPS（及经桥接的 EMF/WMF/CDR 等）读入 → 当一页图纸显示（缩放/缩略图/多开标签）→ 用现有十四种标注/测量批注 → 另存 PDF / 逐页 PNG / 打印 / 侧车输出。
+- **不做**：矢量节点编辑、图层内容修改、文字重排；CDR/DWG 原生解析进后置池。
+- 只读 + 批注 + 导出，与 P3（文档→文字 PDF）共用 `open_any_path` 统一分派。
+
+### 选型摘要
+| 格式 | 首选 | 说明 |
+|---|---|---|
+| SVG | `resvg`（usvg + tiny-skia） | MPL-2.0，纯 Rust 无 C 依赖 |
+| PSD | `psd` crate | MIT；图层树 + 自合成，文字/形状层栅格化 |
+| AI | PDF 兼容版直接走 pdfium | 仅扩扩展名 + 魔数判断，零新依赖 |
+| EPS | Ghostscript 进程外 | AGPL，绝不进 Cargo；未装则给引导 |
+| EMF/WMF/CDR/CGM | Inkscape CLI 桥转 PDF/SVG | GPL，进程外；转换结果缓存 |
+
+### 三档（暂缓，等用户发话）
+| 档 | 内容 |
+|---|---|
+| V0 最小可用 | 15.1 导入分派地基 `vecimport`；15.2 SVG；15.3 PSD 图层合成；15.4 输出打通 |
+| V1 格式扩展 | 15.5 AI 直开 + Gerber 段尽力解析；15.6 EPS；15.7 Inkscape 桥；15.8 SVG 矢量级渲染；15.9 DXF/DWG spike |
+| V2 增强 | 15.10 智能对象占位；15.11 导出倍率/批量；15.12 图层显隐；15.13 批量转换 CLI |
+
+### 与其他阶段的依赖
+- 依赖 P3 落地的 `PdfApp::open_any_path(path, ctx)`：`docimport`（文档→文字 PDF）与 `vecimport`（设计文件→渲染页）两个分支；
+- 复用 10.1 渲染失败可见提示、11.1 区域图深度缩放、`pagecache`/`regioncache` 缓存、`pdfwrite` 图片页导出路径——显示/批注/导出链路零改动。
+
+---
+
 ## P8 收尾清单
 
-- [ ] 更新 `docs/roadmap.md`：把 14.x 阶段标 ✅/🟡 并记录关键决策；新增 `docs/decisions.md` 条目（为何不引模型/为何 Windows OCR 等）。
+- [ ] 更新 `docs/roadmap.md`：把 14.x 阶段标 ✅/🟡 并记录关键决策（15.x 暂缓不动）；新增 `docs/decisions.md` 条目（为何不引模型/为何 Windows OCR 等）。
 - [ ] `cargo fmt` / `cargo clippy --offline`（若项目已用）无新增严重告警。
 - [ ] 全量测试：`cargo test --offline`；库测试；如有脚本自验收：`scripts/package.ps1` 打包 + 自检。
 - [ ] 回归：打开/批注/测量/写回/表单/加密/多标签/会话恢复/对比/灰度/多格式导入/导出搜索各走一遍。
@@ -295,6 +326,7 @@ roadmap 旧结论“OCR 需几十 MB 模型破坏绿色版”依然成立；因�
 | 文字聚块/导出（WIP 已完成） | `src/textexport.rs` |
 | 多格式解析/生成 PDF（WIP 已完成） | `src/docimport.rs`、`src/pdfcjk.rs`（`CjkFont`）、`src/pdfedit.rs`（`insert_blank_page`/`page_ids`） |
 | 图纸库搜索（WIP 待接线） | `src/library.rs` |
+| 设计文件导入（暂缓） | `docs/roadmap-vector-import.md`（15.x 详规）；将来 `src/vecimport.rs`（P9） |
 | 菜单/命令 | `src/main.rs`（`Cmd`/`PdfApp` 字段）、`src/app_cmds.rs`（`menu_body`/`run_cmd`） |
 | 窗口每帧轮询 | `src/app_ui.rs`（`export_rx` 轮询、各 `*_window(&ctx)` 调用） |
 | 文件操作/导出 | `src/app_files.rs`（CSV/图片/合并/模板占位） |
@@ -324,7 +356,7 @@ cargo test --lib --offline
 # 确认 lib/bin/pdfium.dll 或 PDFIUM_LIB_PATH 可用
 ```
 
-然后按 P1 → P2 → P3 顺序推进；每完成一项：
+然后按 P1 → P2 → P3 顺序推进（P9 暂缓，等用户发话）；每完成一项：
 - 补/跑对应单测与全量测试；
 - 在 `docs/roadmap.md` 或本文对应条目标记状态；
 
