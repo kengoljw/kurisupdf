@@ -449,6 +449,99 @@ pub fn default_line_spacing() -> f32 {
     1.2
 }
 
+/// 文字列表类型：有序（1. 2. 3.）/ 无序（•）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextListKind {
+    Ordered,
+    Unordered,
+}
+
+const LIST_BULLET: &str = "•";
+
+/// 拆出行首缩进、去掉列表标记后的正文，以及已有标记类型（无标记为 None）。
+fn parse_list_line(line: &str) -> (&str, &str, Option<TextListKind>) {
+    let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let (indent, rest) = line.split_at(indent_len);
+    if let Some(r) = rest.strip_prefix(LIST_BULLET) {
+        return (indent, r.strip_prefix(' ').unwrap_or(r), Some(TextListKind::Unordered));
+    }
+    for prefix in ["- ", "* "] {
+        if let Some(r) = rest.strip_prefix(prefix) {
+            return (indent, r, Some(TextListKind::Unordered));
+        }
+    }
+    // 有序标记：行首数字后跟 . / 、 / )，再接空格（或到行尾）。
+    let digits_end = rest
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_digit())
+        .last()
+        .map(|(i, c)| i + c.len_utf8());
+    if let Some(end) = digits_end {
+        let after = &rest[end..];
+        for sep in [".", "、", ")"] {
+            if let Some(r) = after.strip_prefix(sep) {
+                if sep == "、" || r.is_empty() || r.starts_with(' ') || r.starts_with('\t') {
+                    return (
+                        indent,
+                        r.strip_prefix(' ').unwrap_or(r),
+                        Some(TextListKind::Ordered),
+                    );
+                }
+            }
+        }
+    }
+    (indent, rest, None)
+}
+
+/// 当前文字是否所有非空行都已经是 `kind` 列表（按钮高亮 / 再次点击取消）。
+pub fn list_kind_active(text: &str, kind: TextListKind) -> bool {
+    let mut any = false;
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        any = true;
+        if parse_list_line(line).2 != Some(kind) {
+            return false;
+        }
+    }
+    any
+}
+
+/// 切换列表：未全部是目标列表时先去掉旧标记再加目标标记（有序自动 1..n）；
+/// 已全部是目标列表时去掉标记。空行与缩进保留。
+pub fn toggle_list(text: &str, kind: TextListKind) -> String {
+    let active = list_kind_active(text, kind);
+    let mut out: Vec<String> = Vec::new();
+    let mut n = 0usize;
+    for raw in text.split('\n') {
+        let cr = raw.ends_with('\r');
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.trim().is_empty() {
+            out.push(raw.to_string());
+            continue;
+        }
+        let (indent, content, _) = parse_list_line(line);
+        let body = if active {
+            format!("{indent}{content}")
+        } else {
+            n += 1;
+            let marker = match kind {
+                TextListKind::Ordered => format!("{n}."),
+                TextListKind::Unordered => LIST_BULLET.to_string(),
+            };
+            if content.is_empty() {
+                format!("{indent}{marker}")
+            } else {
+                format!("{indent}{marker} {content}")
+            }
+        };
+        out.push(if cr { format!("{body}\r") } else { body });
+    }
+    out.join("\n")
+}
+
 impl Default for Style {
     fn default() -> Self {
         Self {
@@ -839,4 +932,36 @@ pub fn measure_csv(
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_list_adds_and_removes_markers() {
+        let t = "第一行\n\n第二行";
+        let ord = toggle_list(t, TextListKind::Ordered);
+        assert_eq!(ord, "1. 第一行\n\n2. 第二行");
+        assert!(list_kind_active(&ord, TextListKind::Ordered));
+        // 再次点击取消，回到原文
+        assert_eq!(toggle_list(&ord, TextListKind::Ordered), t);
+
+        // 有序切无序：去掉旧编号重新加 •，编号重新从 1 开始
+        let un = toggle_list(&ord, TextListKind::Unordered);
+        assert_eq!(un, "• 第一行\n\n• 第二行");
+        assert!(list_kind_active(&un, TextListKind::Unordered));
+        assert!(!list_kind_active(&un, TextListKind::Ordered));
+
+        // 手写的 "- " / "1、" 也识别并统一成目标格式
+        let hand = "  - 甲\n2、乙";
+        assert_eq!(toggle_list(hand, TextListKind::Ordered), "  1. 甲\n2. 乙");
+        assert_eq!(toggle_list(hand, TextListKind::Unordered), "  • 甲\n• 乙");
+    }
+
+    #[test]
+    fn list_toggle_preserves_crlf() {
+        let t = "A\r\nB";
+        assert_eq!(toggle_list(t, TextListKind::Ordered), "1. A\r\n2. B");
+    }
 }

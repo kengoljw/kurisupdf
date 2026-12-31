@@ -1755,4 +1755,24 @@ mod seq_tests {
         s.items.push(a);
         assert_eq!(s.user_hash(), before, "PDF 自带标注不影响用户哈希");
     }
+    /// 文字绕文字框中心旋转（不是绕左上角单点，否则转了等于没转）。
+    #[test]
+    fn text_rotation_center_uses_text_box() {
+        let mut s = AnnotStore::new();
+        let id = s.add(
+            0,
+            Shape::Text {
+                pos: Pt::new(100.0, 200.0),
+                text: "AB".into(),
+            },
+            Style::default(),
+        );
+        let a = s.get(id).unwrap();
+        let (p0, p1) = a.shape.text_box(a.style.font_size).unwrap();
+        let c = a.center();
+        assert!((c.x - (p0.x + p1.x) * 0.5).abs() < 1e-3);
+        assert!((c.y - (p0.y + p1.y) * 0.5).abs() < 1e-3);
+        assert!(c.x > 100.0 && c.y < 200.0, "中心应在文字框内：{c:?}");
+    }
+
 }

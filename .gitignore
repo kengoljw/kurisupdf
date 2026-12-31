@@ -31,6 +31,7 @@
 /m1.py
 /__pycache__/
 /assets/__pycache__/
+/scripts/__pycache__/
 
 # 编辑器
 .vscode/

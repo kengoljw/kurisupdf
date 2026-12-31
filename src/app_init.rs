@@ -69,6 +69,9 @@ impl PdfApp {
         let symbol_defaults = prefs_path()
             .map(|p| kurisupdf::prefs::load_symbol_defaults(&p))
             .unwrap_or_default();
+        let overlay_prefs = prefs_path()
+            .map(|p| kurisupdf::prefs::load_overlay_prefs(&p))
+            .unwrap_or_default();
         crate::app_files::cleanup_stale_newpdf_temps();
 
         Self {
@@ -146,6 +149,7 @@ impl PdfApp {
             text_editor: None,
             snap_frames: 0,
             props_rect: None,
+            props_pos: None,
             editor_rect: None,
             menu_rect: None,
             hover_len_hint: None,
@@ -240,10 +244,10 @@ impl PdfApp {
             props_slot: 0,
             textsel: textsel::TextSel::default(),
             chars_cache: HashMap::new(),
-            watermark_enabled: false,
-            watermark_text: String::new(),
-            fixed_label_text: String::new(),
-            page_number_enabled: false,
+            watermark_enabled: overlay_prefs.watermark_enabled,
+            watermark_text: overlay_prefs.watermark_text,
+            fixed_label_text: overlay_prefs.fixed_label_text,
+            page_number_enabled: overlay_prefs.page_number_enabled,
             pending_open: None,
             pending_open_mem: None,
             pending_open_queue: std::collections::VecDeque::new(),

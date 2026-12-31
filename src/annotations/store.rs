@@ -31,7 +31,14 @@ pub struct Annotation {
 impl Annotation {
     /// 旋转中心：未旋转包围盒中心，保证旋转稳定。
     pub fn center(&self) -> Pt {
-        let (a, b) = self.shape.bounds();
+        // 文字形状的 bounds 只有一个点；用估算文字框中心，旋转和选中手柄才围着文字转。
+        let (a, b) = if matches!(self.shape, Shape::Text { .. }) {
+            self.shape
+                .text_box(self.style.font_size)
+                .unwrap_or_else(|| self.shape.bounds())
+        } else {
+            self.shape.bounds()
+        };
         Pt::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
     }
 

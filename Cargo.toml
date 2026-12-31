@@ -1,6 +1,6 @@
 [package]
 name = "kurisupdf"
-version = "0.1.28"
+version = "0.1.29"
 edition = "2021"
 description = "kurisupdf — 绿色版 PDF 图纸批注与测量工具"
 license = "Apache-2.0"
@@ -40,5 +40,8 @@ md-5 = "0.11.0"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+# 关闭 thin LTO 并开启增量编译：2 核小机器上打包从 6 分多降到分钟级，
+# 运行性能差异可忽略（重活由 PDFium 完成）。
+lto = false
+incremental = true
 

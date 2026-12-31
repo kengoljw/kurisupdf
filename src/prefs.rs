@@ -194,6 +194,63 @@ pub fn save_symbol_default(
     std::fs::write(path, lines.join("\n") + "\n").map_err(|e| format!("写配置失败：{e}"))
 }
 
+/// 水印 / 页码 / 右上角固定标签的全局开关与文字。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverlayPrefs {
+    pub watermark_enabled: bool,
+    pub watermark_text: String,
+    pub page_number_enabled: bool,
+    pub fixed_label_text: String,
+}
+
+const OVERLAY_KEYS: [&str; 4] = [
+    "overlay_watermark",
+    "overlay_watermark_text",
+    "overlay_page_number",
+    "overlay_fixed_label",
+];
+
+/// 读叠加层设置；缺失/坏值回默认（全关、空文字）。
+pub fn load_overlay_prefs(path: &Path) -> OverlayPrefs {
+    let mut out = OverlayPrefs::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    for line in text.lines() {
+        let line = line.trim_end();
+        if let Some(v) = line.strip_prefix("overlay_watermark=") {
+            out.watermark_enabled = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = line.strip_prefix("overlay_watermark_text=") {
+            out.watermark_text = v.to_owned();
+        } else if let Some(v) = line.strip_prefix("overlay_page_number=") {
+            out.page_number_enabled = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = line.strip_prefix("overlay_fixed_label=") {
+            out.fixed_label_text = v.to_owned();
+        }
+    }
+    out
+}
+
+/// 保存叠加层设置；保留配置文件里的其它行，只替换/追加本功能相关的键。
+pub fn save_overlay_prefs(path: &Path, p: &OverlayPrefs) -> Result<(), String> {
+    let old = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = old
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !OVERLAY_KEYS.iter().any(|k| t.starts_with(&format!("{k}=")))
+        })
+        .map(str::to_owned)
+        .collect();
+    let one = |b: bool| if b { "1" } else { "0" };
+    let clean = |s: &str| s.replace(['\r', '\n'], " ");
+    lines.push(format!("overlay_watermark={}", one(p.watermark_enabled)));
+    lines.push(format!("overlay_watermark_text={}", clean(&p.watermark_text)));
+    lines.push(format!("overlay_page_number={}", one(p.page_number_enabled)));
+    lines.push(format!("overlay_fixed_label={}", clean(&p.fixed_label_text)));
+    std::fs::write(path, lines.join("\n") + "\n").map_err(|e| format!("写配置失败：{e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +330,26 @@ mod tests {
         save_symbol_default(&path, "yq-elevation", None).unwrap();
         assert!(load_symbol_defaults(&path).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlay_prefs_roundtrip_and_keep_other_lines() {
+        let path = std::env::temp_dir().join(format!(
+            "kurisu-overlay-prefs-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::write(&path, "zoom_presets=50,100\noverlay_watermark=0\n");
+        let p = OverlayPrefs {
+            watermark_enabled: true,
+            watermark_text: "招标附件-2".into(),
+            page_number_enabled: true,
+            fixed_label_text: "招标附件-2".into(),
+        };
+        save_overlay_prefs(&path, &p).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("zoom_presets=50,100"));
+        assert_eq!(load_overlay_prefs(&path), p);
+        let _ = std::fs::remove_file(&path);
     }
 }

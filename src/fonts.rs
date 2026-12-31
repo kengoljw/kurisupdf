@@ -202,6 +202,13 @@ fn setup_text_families(fonts: &mut egui::FontDefinitions) {
 }
 
 pub fn setup_chinese_fonts(ctx: &egui::Context) {
+    // 字体文件很大，进程内只读取/解析一次；多个测试/多个上下文复用同一份 FontData（Arc 共享）。
+    static CACHED: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
+    let defs = CACHED.get_or_init(build_chinese_fonts);
+    ctx.set_fonts(defs.clone());
+}
+
+fn build_chinese_fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let mut loaded = false;
 
@@ -224,5 +231,5 @@ pub fn setup_chinese_fonts(ctx: &egui::Context) {
     setup_text_families(&mut fonts);
 
     let _ = loaded;
-    ctx.set_fonts(fonts);
+    fonts
 }

@@ -99,6 +99,7 @@ impl PdfApp {
         self.page_tops_cache.borrow_mut().take();
         self.reset_views_for_doc();
         self.props_rect = None;
+        self.props_pos = None;
         self.editor_rect = None;
         self.menu_rect = None;
         // 换文档/关标签：旧的区域图、放大镜、缓存不能留给新文档（否则会盖在另一份图纸上）

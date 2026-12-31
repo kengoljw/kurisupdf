@@ -13,6 +13,7 @@ use crate::{pack_groups, Cmd, MenuKind, TKind, ORDINARY_TOOLS};
 use crate::DragKind;
 use crate::PAGE_GAP;
 use crate::rot_in_page;
+use crate::over_floating;
 
 impl PdfApp {
     pub(crate) fn viewer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -149,17 +150,30 @@ impl PdfApp {
             self.pointer_down = ctx.input(|i| i.pointer.primary_down());
             self.last_modifiers = ctx.input(|i| i.modifiers);
 
+            // 滚轮/缩放落在任何浮动窗（属性/设置/图库/图章/搜索/表单…）上时归窗口里的滚动区管，
+            // 画布不能抢——否则窗口里的滚动区还没轮到画，画布就已经先把 PDF 滚走了。
+            let canvas_layer = ui.layer_id();
+            let over_ui_for_scroll = hover
+                .map(|pos| {
+                    ctx.layer_id_at(pos)
+                        .map(|l| l != canvas_layer)
+                        .unwrap_or(false)
+                        || over_floating(
+                            &[self.props_rect, self.editor_rect, self.menu_rect],
+                            Some(pos),
+                        )
+                })
+                .unwrap_or(false);
+
             let mut need_repaint = false;
-            if zoom != 1.0 {
-                self.zoom_at(zoom, hover, panel_min);
-                need_repaint = true;
-            } else if ctrl && scroll.y != 0.0 {
-                self.zoom_at((scroll.y * 0.002).exp(), hover, panel_min);
-                need_repaint = true;
-            } else if scroll.y != 0.0 {
-                // 滚轮悬在浮动窗口（图库/图章）上时，缩放/平移归窗口里的滚动区管，画布别抢
-                let scroll_owned_by_overlay = self.show_symbols || self.show_stamps;
-                if !scroll_owned_by_overlay {
+            if !over_ui_for_scroll {
+                if zoom != 1.0 {
+                    self.zoom_at(zoom, hover, panel_min);
+                    need_repaint = true;
+                } else if ctrl && scroll.y != 0.0 {
+                    self.zoom_at((scroll.y * 0.002).exp(), hover, panel_min);
+                    need_repaint = true;
+                } else if scroll.y != 0.0 {
                     if self.continuous_mode {
                         self.scroll_y -= scroll.y;
                         self.clamp_scroll(avail.height());
@@ -176,9 +190,7 @@ impl PdfApp {
                     }
                     need_repaint = true;
                 }
-            }
-            if scroll.x != 0.0 && self.continuous_mode {
-                if !(self.show_symbols || self.show_stamps) {
+                if scroll.x != 0.0 && self.continuous_mode {
                     self.offset.x += scroll.x;
                     need_repaint = true;
                 }
@@ -855,6 +867,7 @@ impl PdfApp {
                 }
             }
         }
+        self.draw_page_overlays(painter, page, rect);
     }
 
     pub(crate) fn paint_region_hint(&self, painter: &egui::Painter, avail: egui::Rect, time: f64) {
@@ -935,6 +948,71 @@ impl PdfApp {
                     }
                 }
             }
+            self.draw_page_overlays(painter, page, rect);
+        }
+    }
+
+    /// 每页叠加层：文字水印、页码、右上角固定标签（屏幕显示，不写入 PDF）。
+    pub(crate) fn draw_page_overlays(&self, painter: &egui::Painter, page: usize, rect: egui::Rect) {
+        if !rect.is_positive() {
+            return;
+        }
+        let w = rect.width();
+        let h = rect.height();
+        let min_dim = w.min(h);
+        // 水印：居中斜向半透明文字，按页宽自动缩到能放下；随缩放一起变化。
+        let wm = self.watermark_text.trim();
+        if self.watermark_enabled && !wm.is_empty() {
+            let color = egui::Color32::from_rgba_unmultiplied(110, 110, 110, 64);
+            let mut size = (min_dim * 0.13).clamp(12.0, 180.0);
+            let font = |s: f32| egui::FontId::new(s, egui::FontFamily::Proportional);
+            let mut galley = painter.layout_no_wrap(wm.to_owned(), font(size), color);
+            let max_w = (w * 0.78).max(8.0);
+            if galley.size().x > max_w {
+                size = (size * max_w / galley.size().x).max(6.0);
+                galley = painter.layout_no_wrap(wm.to_owned(), font(size), color);
+            }
+            let angle = -0.55f32;
+            let rot = egui::emath::Rot2::from_angle(angle);
+            let offset = rot * egui::vec2(-galley.size().x * 0.5, -galley.size().y * 0.5);
+            let mut shape = egui::epaint::TextShape::new(rect.center() + offset, galley, color);
+            shape.angle = angle;
+            shape.override_text_color = Some(color);
+            painter.add(shape);
+        }
+        // 页码：右下角。
+        if self.page_number_enabled {
+            let total = self.page_dims.len().max(1);
+            let text = format!("第 {} 页 / 共 {} 页", page + 1, total);
+            let color = egui::Color32::from_rgba_unmultiplied(70, 70, 70, 220);
+            let size = (min_dim * 0.026).clamp(9.0, 42.0);
+            let margin = (min_dim * 0.035).clamp(6.0, 72.0);
+            painter.text(
+                egui::pos2(rect.right() - margin, rect.bottom() - margin),
+                egui::Align2::RIGHT_BOTTOM,
+                text,
+                egui::FontId::new(size, egui::FontFamily::Proportional),
+                color,
+            );
+        }
+        // 右上角固定标签：右上角对齐，过长时自动缩字号。
+        let label = self.fixed_label_text.trim();
+        if !label.is_empty() {
+            let color = egui::Color32::from_rgba_unmultiplied(70, 70, 70, 220);
+            let mut size = (min_dim * 0.026).clamp(9.0, 42.0);
+            let font = |s: f32| egui::FontId::new(s, egui::FontFamily::Proportional);
+            let mut galley = painter.layout_no_wrap(label.to_owned(), font(size), color);
+            let max_w = (w * 0.72).max(8.0);
+            if galley.size().x > max_w {
+                size = (size * max_w / galley.size().x).max(6.0);
+                galley = painter.layout_no_wrap(label.to_owned(), font(size), color);
+            }
+            let margin = (min_dim * 0.035).clamp(6.0, 72.0);
+            let top_left = egui::pos2(
+                rect.right() - margin - galley.size().x,
+                rect.top() + margin,
+            );
+            painter.galley(top_left, galley, color);
         }
     }
 

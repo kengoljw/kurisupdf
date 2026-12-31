@@ -70,7 +70,7 @@ pub(crate) fn props_panel_height(has_text_row: bool, extra_line: bool) -> f32 {
     // 文字/标签另有字号行与文字属性行；节点操作浮条在画布节点旁，不算进主面板高度。
     let mut h = 230.0;
     if has_text_row {
-        // 加粗/倾斜/对齐行 + 字体行 + 行距行
+        // 行距滑竿行 + 文字样式行（加粗/倾斜/编号/下划线/列表/字体/边框）；标签另有一行锚点/钉位
         h += 76.0;
     }
     if extra_line {
@@ -1366,6 +1366,7 @@ struct PdfApp {
     text_editor: Option<TextEditor>,
     snap_frames: u32,
     props_rect: Option<egui::Rect>,
+    props_pos: Option<egui::Pos2>,
     editor_rect: Option<egui::Rect>,
     menu_rect: Option<egui::Rect>,
     /// 鼠标悬停在折线/线段上时的总长浮签（3 秒后自动消失）。

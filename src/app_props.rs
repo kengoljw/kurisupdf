@@ -6,7 +6,7 @@ use crate::{
 };
 use eframe::egui;
 use kurisupdf::annotations::{
-    AnchorStyle, BlendMode, LayerMove, LineStyle, PinPos, Pt, Shape, SubSel, TextAlign, TextFont, Tool,
+    list_kind_active, toggle_list, AnchorStyle, BlendMode, LayerMove, LineStyle, PinPos, Pt, Shape, SubSel, TextFont, TextListKind, Tool,
 };
 
 impl PdfApp {
@@ -15,14 +15,17 @@ impl PdfApp {
         // 候选列表优先：两个浮层叠着会互相挡，属性条先让位。
         if self.pick_list.is_some() {
             self.props_rect = None;
+            self.props_pos = None;
             return;
         }
         let Some(id) = self.annot.selected else {
             self.props_rect = None;
+            self.props_pos = None;
             return;
         };
         let Some(a) = self.annot.get(id) else {
             self.props_rect = None;
+            self.props_pos = None;
             return;
         };
 
@@ -62,6 +65,7 @@ impl PdfApp {
 
         if hidden {
             self.props_rect = None;
+            self.props_pos = None;
             return;
         }
 
@@ -164,8 +168,18 @@ impl PdfApp {
                 egui::Rect::from_center_size(viewport.center(), egui::vec2(2.0, 2.0))
             })
             .expand(8.0);
-        // 默认始终贴在标注对象右上角；放不下才按候选位置避让（不沿用旧槽位）。
-        let (slot, pos) = place_panel(viewport, shape_rect, size, 0);
+        // 默认始终贴在标注对象右上角；放不下才按候选位置避让。
+        // 但指针在面板上或正在拖面板里的控件（滑竿/数字框）时锁住位置：
+        // 否则改字号后文字框变化会让面板重排，面板从鼠标下滑走，滑竿就调不动了。
+        let keep_pos = self
+            .props_pos
+            .filter(|_| over_panel || ctx.egui_is_using_pointer());
+        let (slot, pos) = if let Some(p) = keep_pos {
+            (self.props_slot, p)
+        } else {
+            let (slot, pos) = place_panel(viewport, shape_rect, size, 0);
+            (slot, pos)
+        };
         self.props_slot = slot;
 
         let mut open = true;
@@ -410,14 +424,17 @@ impl PdfApp {
 
         if let Some(inner) = win {
             self.props_rect = Some(inner.response.rect);
+            self.props_pos = Some(pos);
         }
         if close {
             self.annot.delete_selected();
             self.props_rect = None;
+            self.props_pos = None;
         } else if !open {
             self.annot.selected = None;
             self.annot.sub = SubSel::None;
             self.props_rect = None;
+            self.props_pos = None;
             self.annot.style = self.annot.default_style.clone();
         }
     }
@@ -511,6 +528,43 @@ impl PdfApp {
         }
     }
 
+    /// 给选中的文字标注切换有序/无序列表（改文字内容，可撤销）。
+    fn apply_text_list(&mut self, kind: TextListKind) {
+        let ids = self.annot.selected_ids();
+        let mut updates: Vec<(u64, String)> = Vec::new();
+        for id in ids {
+            if let Some(a) = self.annot.get(id) {
+                if a.locked {
+                    continue;
+                }
+                if let Some(t) = a.shape.text() {
+                    let new = toggle_list(t, kind);
+                    if new != *t {
+                        updates.push((id, new));
+                    }
+                }
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        self.begin_edit();
+        for (id, new) in &updates {
+            if let Some(a) = self.annot.get_mut(*id) {
+                if let Some(t) = a.shape.text_mut() {
+                    *t = new.clone();
+                }
+            }
+        }
+        // 正在内联编辑时同步编辑框内容，避免下一帧被旧 ed.text 覆盖回去。
+        if let Some(ed) = &mut self.text_editor {
+            if let Some((_, new)) = updates.iter().find(|(id, _)| *id == ed.id) {
+                ed.text = new.clone();
+            }
+        }
+        self.mark_annotations_dirty();
+    }
+
     /// 属性窗内容：纯控件（色块 / 图标 / 下拉框），说明全部放在悬停提示里。
     pub(crate) fn props_body(
         &mut self,
@@ -530,8 +584,17 @@ impl PdfApp {
         // 不再需要先点数字再弹滑竿。
         ui.horizontal(|ui| {
             let mut lw = self.annot.style.width;
-            if prop_num(ui, "线宽", &mut lw, 0.3..=20.0, 0.2, 1, "", "线宽 (pt)：点击数字直接输入，或拖动滑竿") {
+            let tip = if is_text {
+                "线宽 (pt)：点击数字直接输入，或拖动滑竿；文字/标签调整线宽会自动开启边框"
+            } else {
+                "线宽 (pt)：点击数字直接输入，或拖动滑竿"
+            };
+            if prop_num(ui, "线宽", &mut lw, 0.3..=20.0, 0.2, 1, "", tip) {
                 self.annot.style.width = lw;
+                // 文字/标签没开边框时线宽看不出效果；调线宽就顺手把边框打开，所见即所得。
+                if is_text {
+                    self.annot.style.text_frame = true;
+                }
                 self.annot.apply_style_to_selected();
             }
         });
@@ -553,6 +616,23 @@ impl PdfApp {
                 let mut fs = self.annot.style.font_size;
                 if prop_num(ui, "字号", &mut fs, 6.0..=96.0, 1.0, 0, "", "字号 (pt)：点击数字直接输入，或拖动滑竿") {
                     self.annot.style.font_size = fs;
+                    self.annot.apply_style_to_selected();
+                }
+            });
+            // 行距并入上面的滑竿区，和字号/旋转同一套“数字 + 滑竿”控件。
+            ui.horizontal(|ui| {
+                let mut ls = self.annot.style.line_spacing;
+                if prop_num(
+                    ui,
+                    "行距",
+                    &mut ls,
+                    0.8..=3.0,
+                    0.05,
+                    2,
+                    "",
+                    "多行文字的行间距倍数（1.0 = 单倍）",
+                ) {
+                    self.annot.style.line_spacing = ls;
                     self.annot.apply_style_to_selected();
                 }
             });
@@ -601,8 +681,62 @@ impl PdfApp {
             });
         }
 
+        if is_label {
+            ui.horizontal(|ui| {
+                let mut anchor = self.annot.style.label_anchor;
+                egui::ComboBox::from_id_salt("label_anchor")
+                    .selected_text(anchor.label())
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for opt in AnchorStyle::ALL {
+                            ui.selectable_value(&mut anchor, opt, opt.label());
+                        }
+                    });
+                if anchor != self.annot.style.label_anchor {
+                    self.annot.style.label_anchor = anchor;
+                    self.annot.apply_style_to_selected();
+                }
+                let mut pin = self.annot.style.label_pin;
+                egui::ComboBox::from_id_salt("label_pin")
+                    .selected_text(pin.label())
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for opt in PinPos::ALL {
+                            ui.selectable_value(&mut pin, opt, opt.label());
+                        }
+                    });
+                if pin != self.annot.style.label_pin {
+                    self.annot.style.label_pin = pin;
+                    self.annot.apply_style_to_selected();
+                }
+            });
+        }
+
+        if is_image {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("按参考点缩放…")
+                    .on_hover_text(
+                        "点三下：基点 → 参考点 1 → 参考点 2；两点之间的距离＝图片新宽度",
+                    )
+                    .clicked()
+                {
+                    // 多选时只缩放「主选中」那一个：三点定的是它的宽度。
+                    if let Some(id) = self.annot.selected {
+                        self.begin_scale_ref(id);
+                    }
+                }
+                ui.label(
+                    egui::RichText::new("三点定宽")
+                        .small()
+                        .weak(),
+                );
+            });
+        }
+
         if is_text {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 if ui
                     .add(egui::Button::new("B").selected(self.annot.style.text_bold).small())
                     .on_hover_text("加粗")
@@ -639,18 +773,22 @@ impl PdfApp {
                     self.annot.style.text_underline = !self.annot.style.text_underline;
                     self.annot.apply_style_to_selected();
                 }
-                let mut al = self.annot.style.text_align;
-                egui::ComboBox::from_id_salt("text_align")
-                    .selected_text(al.label())
-                    .width(64.0)
-                    .show_ui(ui, |ui| {
-                        for opt in TextAlign::ALL {
-                            ui.selectable_value(&mut al, opt, opt.label());
-                        }
-                    });
-                if al != self.annot.style.text_align {
-                    self.annot.style.text_align = al;
-                    self.annot.apply_style_to_selected();
+                // 有序/无序列表：按行给文字加/去标记，再次点击取消。
+                let text_now = self
+                    .annot
+                    .selected
+                    .and_then(|id| self.annot.get(id))
+                    .and_then(|a| a.shape.text())
+                    .cloned()
+                    .unwrap_or_default();
+                for (kind, icon, tip) in [
+                    (TextListKind::Ordered, "list_ordered", "有序列表：每行加 1. 2. 3.（再点取消）"),
+                    (TextListKind::Unordered, "list_bullets", "无序列表：每行加 •（再点取消）"),
+                ] {
+                    let on = list_kind_active(&text_now, kind);
+                    if icons::button(ui, icon, tip, true, on, 20.0).clicked() {
+                        self.apply_text_list(kind);
+                    }
                 }
                 if ui
                     .add(egui::Button::new("T").small())
@@ -664,112 +802,37 @@ impl PdfApp {
                         }
                     }
                 }
-            });
-        }
-
-        if is_label {
-            ui.horizontal(|ui| {
-                let mut anchor = self.annot.style.label_anchor;
-                egui::ComboBox::from_id_salt("label_anchor")
-                    .selected_text(anchor.label())
-                    .width(64.0)
-                    .show_ui(ui, |ui| {
-                        for opt in AnchorStyle::ALL {
-                            ui.selectable_value(&mut anchor, opt, opt.label());
+                // 字体：图标按钮，点开下拉选字体族。
+                let font = self.annot.style.text_font;
+                let tip = format!("字体：{}（点击选择）", font.label());
+                let resp = icons::button(ui, "font", &tip, true, font != TextFont::Sans, 20.0);
+                let mut chosen: Option<TextFont> = None;
+                egui::Popup::menu(&resp).show(|ui| {
+                    for opt in TextFont::ALL {
+                        if ui.selectable_label(opt == font, opt.label()).clicked() {
+                            chosen = Some(opt);
                         }
-                    });
-                if anchor != self.annot.style.label_anchor {
-                    self.annot.style.label_anchor = anchor;
+                    }
+                });
+                if let Some(f) = chosen {
+                    self.annot.style.text_font = f;
                     self.annot.apply_style_to_selected();
                 }
-                let mut pin = self.annot.style.label_pin;
-                egui::ComboBox::from_id_salt("label_pin")
-                    .selected_text(pin.label())
-                    .width(64.0)
-                    .show_ui(ui, |ui| {
-                        for opt in PinPos::ALL {
-                            ui.selectable_value(&mut pin, opt, opt.label());
-                        }
-                    });
-                if pin != self.annot.style.label_pin {
-                    self.annot.style.label_pin = pin;
+                // 文字边框开关：图标按钮，悬停说明颜色 = 描边色、粗细 = 线宽。
+                if icons::button(
+                    ui,
+                    "text_frame",
+                    "文字边框：开/关（颜色 = 描边色，粗细 = 线宽）",
+                    true,
+                    self.annot.style.text_frame,
+                    20.0,
+                )
+                .clicked()
+                {
+                    self.annot.style.text_frame = !self.annot.style.text_frame;
                     self.annot.apply_style_to_selected();
                 }
             });
-        }
-
-        {
-            if is_image {
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("按参考点缩放…")
-                        .on_hover_text(
-                            "点三下：基点 → 参考点 1 → 参考点 2；两点之间的距离＝图片新宽度",
-                        )
-                        .clicked()
-                    {
-                        // 多选时只缩放「主选中」那一个：三点定的是它的宽度。
-                        if let Some(id) = self.annot.selected {
-                            self.begin_scale_ref(id);
-                        }
-                    }
-                    ui.label(
-                        egui::RichText::new("三点定宽")
-                            .small()
-                            .weak(),
-                    );
-                });
-            }
-            if is_text {
-                ui.horizontal(|ui| {
-                    ui.label("字体").on_hover_text(
-                        "标注文字用哪族字体：默认（无衬线）/ 细体 / 宋体 / 仿宋 / 黑体 / 楷体",
-                    );
-                    let mut font = self.annot.style.text_font;
-                    egui::ComboBox::from_id_salt("text_font")
-                        .selected_text(font.label())
-                        .width(64.0)
-                        .show_ui(ui, |ui| {
-                            for opt in TextFont::ALL {
-                                ui.selectable_value(&mut font, opt, opt.label());
-                            }
-                        });
-                    if font != self.annot.style.text_font {
-                        self.annot.style.text_font = font;
-                        self.annot.apply_style_to_selected();
-                    }
-                    let mut frame = self.annot.style.text_frame;
-                    if ui
-                        .checkbox(&mut frame, "边框")
-                        .on_hover_text("给文字画边框：颜色 = 描边色，粗细 = 线宽")
-                        .changed()
-                    {
-                        self.annot.style.text_frame = frame;
-                        self.annot.apply_style_to_selected();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("行距").on_hover_text("多行文字的行间距倍数");
-                    let mut ls = self.annot.style.line_spacing;
-                    if num_cursor(&ui.add_sized(
-                        egui::vec2(52.0, 20.0),
-                        egui::DragValue::new(&mut ls)
-                            .speed(0.05)
-                            .range(0.8..=3.0)
-                            .max_decimals(2),
-                    ))
-                    .changed()
-                    {
-                        self.annot.style.line_spacing = ls;
-                        self.annot.apply_style_to_selected();
-                    }
-                    ui.label(
-                        egui::RichText::new("多行文字才看得出来")
-                            .small()
-                            .weak(),
-                    );
-                });
-            }
             if is_cloud {
                 ui.horizontal(|ui| {
                     prop_label(ui, "云线");

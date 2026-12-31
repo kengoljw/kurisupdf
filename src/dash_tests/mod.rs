@@ -302,6 +302,7 @@
             drag: None,
             bench: None,
             props_rect: None,
+            props_pos: None,
             editor_rect: None,
             menu_rect: None,
             hover_len_hint: None,

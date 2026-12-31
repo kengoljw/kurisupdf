@@ -503,8 +503,15 @@ impl PdfApp {
         let stroke = egui::Stroke::new(w, color);
         let dash = dash_param(style.line_style, w);
         // 旋转直接烘焙进几何再画（轴对齐画法才不会歪）；包围盒只在需要时算，弧线多边形逐边采样太贵。
+        // 文字形状的 bounds 只有一个点，改用文字框，旋转中心才是文字中心。
         let bb = if rot != 0.0 || selected {
-            Some(shape.bounds())
+            Some(if matches!(shape, Shape::Text { .. }) {
+                shape
+                    .text_box(style.font_size)
+                    .unwrap_or_else(|| shape.bounds())
+            } else {
+                shape.bounds()
+            })
         } else {
             None
         };
@@ -810,7 +817,7 @@ impl PdfApp {
                         None => text.clone(),
                     };
                     // 正在内联编辑时仍画文字框/底色（尺寸随实时文字变化），只把字形交给编辑浮层
-                    self.paint_text(painter, sp, &shown, style, color, !hide_text);
+                    self.paint_text(painter, sp, &shown, style, color, !hide_text, rot);
                 }
             }
             Shape::MeasureLen { points } => {
@@ -986,6 +993,27 @@ impl PdfApp {
         }
     }
 
+    pub(crate) fn paint_underline_rot(
+        painter: &egui::Painter,
+        galley: &std::sync::Arc<egui::Galley>,
+        origin: egui::Pos2,
+        rot2: egui::emath::Rot2,
+        color: egui::Color32,
+        width: f32,
+    ) {
+        for row in &galley.rows {
+            let r = row.rect_without_leading_space();
+            if r.width() <= 0.5 || row.glyphs.is_empty() {
+                continue;
+            }
+            let y = r.bottom() - 1.5;
+            let a = origin + rot2 * egui::vec2(r.left(), y);
+            let b = origin + rot2 * egui::vec2(r.right(), y);
+            painter.line_segment([a, b], egui::Stroke::new(width.max(1.0), color));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_text(
         &self,
         painter: &egui::Painter,
@@ -994,6 +1022,7 @@ impl PdfApp {
         style: &Style,
         color: egui::Color32,
         draw_text: bool,
+        rot: f32,
     ) {
         // 直排文字（竖排）：每个字符按 90° 顺时针旋转，从上向下堆叠，列从右到左。
         if style.text_vertical {
@@ -1029,29 +1058,71 @@ impl PdfApp {
             TextAlign::Right => -w,
         };
         let p = pos + egui::vec2(dx, 0.0);
+        // egui 的 TextShape.angle 正=屏幕顺时针；PDF 旋转正=数学逆时针，屏幕上看是逆时针，故取 -rot。
+        let rot2 = egui::emath::Rot2::from_angle(-rot);
         // 文字框填充用 fill、边框用 stroke+width（与其它形状同一套属性）。
         let pad = egui::vec2(4.0, 2.0);
-        let frame = egui::Rect::from_min_size(p, galley.size()).expand2(pad);
-        if let Some(fc) = self.fill_color(style) {
-            painter.rect_filled(frame, 2.0, fc);
-        }
-        if style.text_frame {
-            let w = if style.screen_fixed {
-                style.width
-            } else {
-                (style.width * self.scale).clamp(0.5, 24.0)
-            };
-            painter.rect_stroke(frame, 2.0, egui::Stroke::new(w, color), egui::StrokeKind::Middle);
+        if rot == 0.0 {
+            let frame = egui::Rect::from_min_size(p, galley.size()).expand2(pad);
+            if let Some(fc) = self.fill_color(style) {
+                painter.rect_filled(frame, 2.0, fc);
+            }
+            if style.text_frame {
+                let w = if style.screen_fixed {
+                    style.width
+                } else {
+                    (style.width * self.scale).clamp(0.5, 24.0)
+                };
+                painter.rect_stroke(
+                    frame,
+                    2.0,
+                    egui::Stroke::new(w, color),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        } else {
+            let gs = galley.size();
+            let corners = [
+                egui::pos2(-pad.x, -pad.y),
+                egui::pos2(gs.x + pad.x, -pad.y),
+                egui::pos2(gs.x + pad.x, gs.y + pad.y),
+                egui::pos2(-pad.x, gs.y + pad.y),
+            ]
+            .map(|v| p + rot2 * egui::vec2(v.x, v.y));
+            if let Some(fc) = self.fill_color(style) {
+                painter.add(egui::Shape::convex_polygon(corners.to_vec(), fc, egui::Stroke::NONE));
+            }
+            if style.text_frame {
+                let w = if style.screen_fixed {
+                    style.width
+                } else {
+                    (style.width * self.scale).clamp(0.5, 24.0)
+                };
+                painter.add(egui::Shape::closed_line(
+                    corners.to_vec(),
+                    egui::Stroke::new(w, color),
+                ));
+            }
         }
         if !draw_text {
             return;
         }
-        painter.galley(p, galley.clone(), color);
+        let make_shape = |offset: egui::Vec2| {
+            let mut shape = egui::epaint::TextShape::new(
+                p + rot2 * offset,
+                galley.clone(),
+                color,
+            );
+            shape.override_text_color = Some(color);
+            shape.angle = -rot;
+            shape
+        };
+        painter.add(make_shape(egui::Vec2::ZERO));
         if style.text_bold {
-            painter.galley(p + egui::vec2(0.7, 0.0), galley.clone(), color);
+            painter.add(make_shape(egui::vec2(0.7, 0.0)));
         }
         if style.text_underline {
-            Self::paint_underline(painter, &galley, p, color, 1.2);
+            Self::paint_underline_rot(painter, &galley, p, rot2, color, 1.2);
         }
     }
 

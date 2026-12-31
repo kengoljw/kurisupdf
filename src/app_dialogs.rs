@@ -344,6 +344,11 @@ impl PdfApp {
             .default_pos(egui::pos2(320.0, 120.0))
             .show(ctx, |ui| {
                 ui.set_min_width(420.0);
+                let max_h = (ctx.content_rect().height() * 0.6).max(180.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 egui::Grid::new("help_grid")
                     .num_columns(2)
                     .spacing([18.0, 4.0])
@@ -382,6 +387,7 @@ impl PdfApp {
                             ui.end_row();
                         }
                     });
+                    });
             });
         self.show_help = open;
     }
@@ -403,6 +409,19 @@ impl PdfApp {
     }
 
     pub(crate) fn text_editor_window(&mut self, ctx: &egui::Context) {
+        // 输入状态下点到编辑框外面（含属性窗里的旋转/字号/列表等控件）就先把文字写回并退出编辑：
+        // 否则编辑浮层会继续用旧尺寸/横排覆盖画布，看起来像旋转/列表命令无效。
+        if self.text_editor.is_some() {
+            let pressed = ctx.input(|i| i.pointer.primary_pressed());
+            let pos = ctx.input(|i| i.pointer.interact_pos());
+            if pressed {
+                if let (Some(er), Some(pos)) = (self.editor_rect, pos) {
+                    if !er.contains(pos) {
+                        self.commit_text_editor();
+                    }
+                }
+            }
+        }
         let Some(mut ed) = self.text_editor.take() else {
             return;
         };
@@ -1096,6 +1115,11 @@ impl PdfApp {
             .default_pos(egui::pos2(430.0, 150.0))
             .default_width(300.0)
             .show(ctx, |ui| {
+                let max_h = (ctx.content_rect().height() * 0.6).max(180.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("点一个章，再点图纸落位；可连续盖，Esc 取消")
                         .small()
@@ -1145,6 +1169,7 @@ impl PdfApp {
                 if ui.button("取消待盖章").clicked() {
                     close_pending = true;
                 }
+                    });
             });
         if let Some(t) = chosen {
             self.stamp_text = t.clone();
@@ -1478,6 +1503,7 @@ impl PdfApp {
             (scr.center().x - win_w * 0.5).clamp(scr.left() + 16.0, scr.right() - win_w - 16.0),
             (scr.top() + 96.0).max(scr.top() + 40.0),
         );
+        let max_h = ((scr.bottom() - pos.y) - 56.0).max(200.0);
         egui::Window::new("设置")
             .open(&mut open)
             .resizable(false)
@@ -1485,6 +1511,10 @@ impl PdfApp {
             .default_pos(pos)
             .default_width(win_w)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 ui.label(egui::RichText::new("比例尺").small().weak());
                 ui.radio_value(
                     &mut self.scale_mode,
@@ -1627,20 +1657,40 @@ impl PdfApp {
                 ui.add_space(4.0);
                 ui.separator();
                 ui.label(egui::RichText::new("水印 / 页码 / 固定标签").small().weak());
-                ui.checkbox(&mut self.watermark_enabled, "水印")
-                    .on_hover_text("在每页画布上叠加半透明文字水印（开发中）");
+                let mut overlay_changed = false;
+                overlay_changed |= ui
+                    .checkbox(&mut self.watermark_enabled, "水印")
+                    .on_hover_text("在每页画布中央叠加半透明斜向文字水印（仅屏幕显示，不修改 PDF）")
+                    .changed();
                 if self.watermark_enabled {
                     ui.horizontal(|ui| {
                         ui.label("水印文字");
-                        ui.add(egui::TextEdit::singleline(&mut self.watermark_text).desired_width(160.0));
+                        overlay_changed |= ui
+                            .add(egui::TextEdit::singleline(&mut self.watermark_text).desired_width(160.0))
+                            .changed();
                     });
                 }
-                ui.checkbox(&mut self.page_number_enabled, "页码")
-                    .on_hover_text("在每页右下角显示页码（开发中）");
+                overlay_changed |= ui
+                    .checkbox(&mut self.page_number_enabled, "页码")
+                    .on_hover_text("在每页画布右下角显示「第 X 页 / 共 N 页」（仅屏幕显示，不修改 PDF）")
+                    .changed();
                 ui.horizontal(|ui| {
                     ui.label("右上角固定标签");
-                    ui.add(egui::TextEdit::singleline(&mut self.fixed_label_text).desired_width(160.0));
+                    overlay_changed |= ui
+                        .add(egui::TextEdit::singleline(&mut self.fixed_label_text).desired_width(160.0))
+                        .changed();
                 });
+                if overlay_changed {
+                    if let Some(p) = crate::prefs_path() {
+                        let prefs = kurisupdf::prefs::OverlayPrefs {
+                            watermark_enabled: self.watermark_enabled,
+                            watermark_text: self.watermark_text.clone(),
+                            page_number_enabled: self.page_number_enabled,
+                            fixed_label_text: self.fixed_label_text.clone(),
+                        };
+                        let _ = kurisupdf::prefs::save_overlay_prefs(&p, &prefs);
+                    }
+                }
 
                 ui.horizontal(|ui| {
                     ui.label("界面缩放");
@@ -1802,6 +1852,7 @@ impl PdfApp {
                         self.export_diagnostic(ppp);
                     }
                 });
+                    });
             });
         if !open {
             self.show_settings = false;

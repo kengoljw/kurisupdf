@@ -51,7 +51,7 @@ cargo test              # 320 个测试（含 9 个 #[ignore]，无 pdfium.dll �
 - release 版是 GUI 子系统：双击只有窗口；仍可当命令行用：`main()` 在 `--selftest` 分支先调 `console::attach_parent()`（有父控制台就挂回；PowerShell 重定向到管道时句柄已有，直接用）
 - GUI 子系统无控制台，panic 消息会丢；panic 钩子追加写到 `%TEMP%\kurisupdf-panic.log`（带 unix 时间戳）
 
-`Cargo.toml` 里 `[profile.release] opt-level = 3, lto = "thin"`。`.cargo/config.toml` 开 `target-feature=+crt-static`，exe 不依赖 `vcruntime140.dll`（`objdump -p` 导入表只有系统 DLL），拷到任意 Windows 10/11 即可跑。
+`Cargo.toml` 里 `[profile.release] opt-level = 3, lto = false, incremental = true`（关闭 thin LTO 以换取小机器上的分钟级增量打包，运行期重活由 PDFium 承担）。`.cargo/config.toml` 开 `target-feature=+crt-static`，exe 不依赖 `vcruntime140.dll`（`objdump -p` 导入表只有系统 DLL），拷到任意 Windows 10/11 即可跑。
 
 ## 应用图标
 
@@ -84,4 +84,4 @@ powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1
 
 `encrypt_pdf` 输出形如 `已加密：加密后.pdf（2 页，AES-128）`、`pdfium 核对：无密码打不开=true，错密码打不开=true，正确密码可读页数=2（应为 2）`。自验收脚本用真实窗口截图，确认 GUI 在目标机器上能起来。
 
-脚本：`scripts/selftest.ps1`（构建+测试+系统边界自检+截图）；`assets/make_app_icon.py`（生成 `icon.png`/`icon.ico`，Amadeus 徽记 A）；`assets/make_cursors.py`（Tabler SVG 重生成手型光标位图）；`assets/svg_mask.py`（SVG 路径解析+描边栅格化，被上面引用）；`assets/compare_cursors.py`（多图标库对比出图 `assets/cursor_compare.png`）。Python 侧需要 `pillow` 与 `fonttools`。
+脚本：`scripts/selftest.ps1`（转发到 Python 的 `scripts/selftest.py`，构建+测试+系统边界自检+截图）、`scripts/package.ps1`（转发到 `scripts/package.py`，并行打包）；`assets/make_app_icon.py`（生成 `icon.png`/`icon.ico`，Amadeus 徽记 A）；`assets/make_cursors.py`（Tabler SVG 重生成手型光标位图）；`assets/svg_mask.py`（SVG 路径解析+描边栅格化，被上面引用）；`assets/compare_cursors.py`（多图标库对比出图 `assets/cursor_compare.png`）。Python 侧需要 `pillow` 与 `fonttools`。

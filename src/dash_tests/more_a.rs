@@ -652,7 +652,7 @@
             st.font_size = fs;
             let color = app.stroke_color(&st);
             let mut out = size_ctx.run_ui(egui::RawInput::default(), |ui| {
-                app.paint_text(ui.painter(), egui::pos2(10.0, 10.0), "尺", &st, color, true);
+                app.paint_text(ui.painter(), egui::pos2(10.0, 10.0), "尺", &st, color, true, 0.0);
             });
             let mut px = 0.0;
             fn go(shape: &egui::Shape, px: &mut f32) {
@@ -2766,3 +2766,94 @@ fn length_dimension_scale_follows_sheet_not_shape_width() {
             }
         }
     }
+
+    /// 旋转文字真正带角度绘制（以前只转左上角点，文字本身还是横的）。
+    #[test]
+    fn rotated_text_paints_with_rotation_angle() {
+        let app = test_app();
+        let ctx = egui::Context::default();
+        crate::fonts::setup_chinese_fonts(&ctx);
+        let mut st = Style::default();
+        st.font_size = 18.0;
+        let color = app.stroke_color(&st);
+        let ang = std::f32::consts::FRAC_PI_2;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.paint_text(ui.painter(), egui::pos2(40.0, 60.0), "尺", &st, color, true, ang);
+        });
+        out.textures_delta.clear();
+        let mut angles = Vec::new();
+        fn go(shape: &egui::Shape, out: &mut Vec<f32>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.angle),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        go(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            go(&c.shape, &mut angles);
+        }
+        assert!(
+            angles.iter().any(|a| (*a + ang).abs() < 1e-4),
+            "旋转文字应以 -rot 角度绘制，实际 = {angles:?}"
+        );
+    }
+
+    /// 水印 / 页码 / 右上角固定标签：开关与文字变化必须真正画到页面上。
+    #[test]
+    fn page_overlays_draw_watermark_page_number_and_label() {
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.angle)),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::fonts::setup_chinese_fonts(&ctx);
+        let mut app = test_app();
+        app.page_dims = vec![(600.0, 800.0); 3];
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(600.0, 800.0));
+        let mut off = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_page_overlays(ui.painter(), 1, rect);
+        });
+        off.textures_delta.clear();
+        let mut texts = Vec::new();
+        for c in &off.shapes {
+            collect(&c.shape, &mut texts);
+        }
+        assert!(texts.is_empty(), "默认关闭时不应画任何叠加层：{texts:?}");
+
+        app.watermark_enabled = true;
+        app.watermark_text = "招标附件-2".into();
+        app.page_number_enabled = true;
+        app.fixed_label_text = "招标附件-2".into();
+        let mut on = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_page_overlays(ui.painter(), 1, rect);
+        });
+        on.textures_delta.clear();
+        let mut texts = Vec::new();
+        for c in &on.shapes {
+            collect(&c.shape, &mut texts);
+        }
+        let wm = texts.iter().find(|(t, a)| t == "招标附件-2" && *a < -0.1);
+        assert!(wm.is_some(), "应画出斜向水印：{texts:?}");
+        let pn = texts.iter().find(|(t, _)| t.contains("第 2 页") && t.contains("共 3 页"));
+        assert!(pn.is_some(), "应画出右下角页码：{texts:?}");
+        let labels = texts.iter().filter(|(t, _)| t == "招标附件-2").count();
+        assert!(labels >= 2, "固定标签与水印都应出现：{texts:?}");
+    }
+
+/// 系统边界自检（供 scripts/package.py 调用的独立测试）：默认忽略，避免和其他剪贴板测试并发。
+#[test]
+#[ignore]
+fn selftest_boundaries() {
+    assert_eq!(crate::run_selftest(), 0);
+}
