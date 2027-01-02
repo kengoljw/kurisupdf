@@ -23,7 +23,7 @@ use kurisupdf::annotations::{
 };
 use kurisupdf::geometry;
 use crate::HoverLenHint;
-use crate::theme;
+use kurisu_ui::theme;
 
 impl PdfApp {
 

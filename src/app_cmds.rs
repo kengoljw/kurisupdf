@@ -1,6 +1,6 @@
 //! 键盘快捷键、工具栏命令分发、画布右键菜单。
 
-use crate::icons;
+use kurisu_ui::icons;
 use kurisupdf::layout;
 use crate::{
     needs_close_confirm, PageDialog, PageDialogMode, PwdDialog, PwdMode, trim_num, Cmd, MenuKind, ScaleMode, TKind, ICON_BTN, PAGE_GAP,

@@ -14,7 +14,7 @@
 - **TASK-02** [REQ-002] ~~确认 `/Rotate` 页面的回退行为~~ → 已改为直接支持：接口本身会转，删掉拒绝即可（ADR-37）。
   验收：旋转 90°/180° 的 PDF 打开、缩放、截图正常。
 - **TASK-03** [NFR-005] 用低内存环境（`KURISU_CACHE_MP=12`）跑 selftest，确认预算生效。
-  验收：`KURISU_CACHE_MP=12 powershell scripts/selftest.ps1` exit 0，峰值内存下降。
+  验收：`KURISU_CACHE_MP=12 pwsh -NoProfile -File scripts/selftest.ps1` exit 0，峰值内存下降。
 
 ## Phase 2 — 修复 review.md 的 P1/P2 缺陷（先修，再谈新功能）
 

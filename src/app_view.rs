@@ -8,7 +8,7 @@ use kurisupdf::annotations::{LineStyle, Pt, Shape};
 use kurisupdf::layout;
 use kurisupdf::annotations::Tool;
 use crate::doc_state::RegionTex;
-use crate::icons;
+use kurisu_ui::icons;
 use crate::{pack_groups, Cmd, MenuKind, TKind, ORDINARY_TOOLS};
 use crate::DragKind;
 use crate::PAGE_GAP;

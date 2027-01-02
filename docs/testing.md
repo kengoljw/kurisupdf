@@ -4,7 +4,7 @@
 
 ```bash
 cargo test
-powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 才算过
+pwsh -NoProfile -File scripts/selftest.ps1   # exit 0 才算过
 ```
 
 自验收脚本做四件事，缺一不可：

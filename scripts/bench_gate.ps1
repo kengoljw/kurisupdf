@@ -1,5 +1,5 @@
 ﻿# P-P4 性能基线门禁：跑 KURISU_BENCH 测帧，解析 BENCH 行，对比阈值。
-# 用法： powershell -ExecutionPolicy Bypass -File scripts/bench_gate.ps1 [-Pdf <path>] [-MaxAvgMs <f>] [-MaxMaxMs <f>]
+# 用法： pwsh -NoProfile -File scripts/bench_gate.ps1 [-Pdf <path>] [-MaxAvgMs <f>] [-MaxMaxMs <f>]
 # 退出码 0 = 通过；非 0 = 超阈值或 bench 未产出数据。
 param(
     [string]$Pdf = "test_bookmarks.pdf",

@@ -28,7 +28,7 @@
 # 1. 放好 PDFium（见 build.md）→ lib/bin/pdfium.dll
 cargo run -- 某个图纸.pdf
 cargo test
-powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1   # exit 0 即通过
+pwsh -NoProfile -File scripts/selftest.ps1   # exit 0 即通过
 ```
 
 ## 当前状态（2026-12）

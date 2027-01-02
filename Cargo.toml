@@ -31,12 +31,22 @@ lopdf = "0.48"
 flate2 = "1"
 lyon_tessellation = "1.0.23"
 lyon_path = "1.0.19"
+kurisu-ui = { path = "../kurisu-ui" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # PDF 加密（标准安全处理器 R4 + AES-128）：版本与 lopdf 依赖的保持一致，离线可用
 aes = "0.9.4"
 cbc = "0.2.1"
 md-5 = "0.11.0"
+
+[profile.dev]
+# 开发期：0 级优化（dev 默认）+ 精简调试信息 + 增量编译。
+# 实测 opt-level=1 全量编译 165s，opt-level=0 只要 59s，运行速度差异可忽略。
+# 调试需要完整变量信息时，把 debug 改回 2。
+opt-level = 0
+debug = "line-tables-only"
+codegen-units = 256
+incremental = true
 
 [profile.release]
 opt-level = 3

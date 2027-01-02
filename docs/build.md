@@ -79,7 +79,7 @@ cargo run --example encrypt_pdf -- 原文件.pdf 加密后.pdf 密码
 # 发布前检查
 cargo build --release
 cargo test
-powershell -ExecutionPolicy Bypass -File scripts/selftest.ps1
+pwsh -NoProfile -File scripts/selftest.ps1
 ```
 
 `encrypt_pdf` 输出形如 `已加密：加密后.pdf（2 页，AES-128）`、`pdfium 核对：无密码打不开=true，错密码打不开=true，正确密码可读页数=2（应为 2）`。自验收脚本用真实窗口截图，确认 GUI 在目标机器上能起来。

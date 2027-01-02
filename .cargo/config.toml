@@ -1,7 +1,12 @@
 # 静态链接 C 运行时：产出的 exe 不依赖 VC++ 运行库（vcruntime140.dll），
 # 拷到任意 Windows 10/11 上都能直接跑 —— 绿色软件的最后一块拼图。
 [build]
+jobs = 8
+rustc-wrapper = "sccache"
 rustflags = ["-C", "target-feature=+crt-static"]
 
+# 用 rust-lld 替代 MSVC link.exe（多线程链接，比默认快 2-5 倍）。
+# 需要组件：rustup component add llvm-tools-preview
 [target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
 rustflags = ["-C", "target-feature=+crt-static"]
