@@ -20,6 +20,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+    - uses: actions/checkout@v4
+      with:
+        path: kurisu-ui
 
       - uses: dtolnay/rust-toolchain@1.120.0
         with:
