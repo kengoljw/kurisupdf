@@ -45,7 +45,7 @@ use kurisupdf::annotations::{fmt_value, pt2_to_units, pt_to_units,
 };
 use kurisupdf::{layout, mem, pdfguard, pdfffi::Region, render};
 // 图标/主题只在库里编译一次，bin 复用（原来 bin 和 lib 各编一份，测试也重复跑）。
-pub(crate) use kurisupdf::{icons, theme};
+pub(crate) use kurisu_ui::{icons, theme};
 
 use eframe::egui;
 use pdfium_render::prelude::*;

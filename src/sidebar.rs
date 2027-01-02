@@ -462,7 +462,7 @@ impl Sidebar {
                                         .fit_to_exact_size(egui::vec2(w, h))
                                         .sense(egui::Sense::click_and_drag()),
                                 );
-                                let resp = kurisupdf::icons::on_hover_text_lazy(resp, || {
+                                let resp = kurisu_ui::icons::on_hover_text_lazy(resp, || {
                                     format!(
                                         "第 {} 页（点击查看，Ctrl/Shift 多选，拖动可调整页序）",
                                         page + 1
@@ -498,7 +498,7 @@ impl Sidebar {
                                     egui::FontId::proportional(15.0),
                                     visuals.weak_text_color(),
                                 );
-                                let resp = kurisupdf::icons::on_hover_text_lazy(resp, || {
+                                let resp = kurisu_ui::icons::on_hover_text_lazy(resp, || {
                                     format!(
                                         "第 {} 页（缩略图生成中，点击查看，Ctrl/Shift 多选，拖动可调整页序）",
                                         page + 1
@@ -714,7 +714,7 @@ impl Sidebar {
                     }
 
                     let label = ui.selectable_label(false, &title);
-                    let label = kurisupdf::icons::on_hover_text_lazy(label, || {
+                    let label = kurisu_ui::icons::on_hover_text_lazy(label, || {
                         format!("第 {} 页", page + 1)
                     });
                     if label.clicked() {
