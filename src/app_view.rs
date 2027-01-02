@@ -784,8 +784,8 @@ impl PdfApp {
         let c = vis.center();
         let r = 10.0;
         let dark = self.theme_dark;
-        let accent = crate::theme::hint_border(dark);
-        painter.circle_filled(c, r + 7.0, crate::theme::spinner_bg(dark));
+        let accent = kurisu_ui::theme::hint_border(dark);
+        painter.circle_filled(c, r + 7.0, kurisu_ui::theme::spinner_bg(dark));
         let base = t * 4.0;
         let mut pts = Vec::new();
         for i in 0..=8 {
@@ -800,7 +800,7 @@ impl PdfApp {
             egui::Align2::CENTER_TOP,
             "渲染中…",
             egui::FontId::proportional(11.0),
-            crate::theme::hint_subtext(dark),
+            kurisu_ui::theme::hint_subtext(dark),
         );
     }
 
@@ -815,8 +815,8 @@ impl PdfApp {
         let h = 74.0f32;
         let box_rect = egui::Rect::from_center_size(c, egui::vec2(w, h));
         let dark = self.theme_dark;
-        let edge = crate::theme::hint_border(dark);
-        painter.rect_filled(box_rect, 6.0, crate::theme::hint_bg(dark));
+        let edge = kurisu_ui::theme::hint_border(dark);
+        painter.rect_filled(box_rect, 6.0, kurisu_ui::theme::hint_bg(dark));
         painter.rect_stroke(
             box_rect,
             6.0,
@@ -828,14 +828,14 @@ impl PdfApp {
             egui::Align2::CENTER_CENTER,
             "这一页渲不出来",
             egui::FontId::proportional(14.0),
-            crate::theme::hint_text(dark),
+            kurisu_ui::theme::hint_text(dark),
         );
         painter.text(
             box_rect.center() + egui::vec2(0.0, 10.0),
             egui::Align2::CENTER_CENTER,
             "点一下重试（放大/缩放一次也行）",
             egui::FontId::proportional(11.5),
-            crate::theme::hint_subtext(dark),
+            kurisu_ui::theme::hint_subtext(dark),
         );
     }
 
@@ -881,14 +881,14 @@ impl PdfApp {
         let anchor = avail.right_top() + egui::vec2(-14.0, 12.0);
         let font = egui::FontId::proportional(12.0);
         let dark = self.theme_dark;
-        let text_color = crate::theme::region_hint_text(dark);
+        let text_color = kurisu_ui::theme::region_hint_text(dark);
         let galley = painter.layout_no_wrap(text, font, text_color);
         let pad = egui::vec2(8.0, 4.0);
         let rect = egui::Rect::from_min_size(
             anchor - egui::vec2(galley.size().x + pad.x * 2.0, 0.0),
             galley.size() + pad * 2.0,
         );
-        painter.rect_filled(rect, 4.0, crate::theme::region_hint_bg(dark));
+        painter.rect_filled(rect, 4.0, kurisu_ui::theme::region_hint_bg(dark));
         painter.galley(rect.min + pad, galley, text_color);
     }
 
